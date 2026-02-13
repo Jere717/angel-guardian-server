@@ -1,0 +1,13 @@
+{
+  "fcm_topic": "school_alerts",
+  "lan_port": 5005,
+  "broadcast_address": "<broadcast>",
+  "lan_retries": 1,
+  "lan_retry_delay_ms": 150,
+  "firebase_credentials_path": "firebase/serviceAccountKey.json",
+  "default_event_id": "evento-12345",
+  "default_title": "Alerta General",
+  "default_message": "Se requiere atencion inmediata en el punto de encuentro.",
+  "enable_lan": true,
+  "enable_fcm": true
+}
