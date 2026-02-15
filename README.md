@@ -1,136 +1,191 @@
-# PanelAlertasEscolares
+# Angel Guardian - Servidor (GUI + API)
 
-Sistema de alertas escolares por LAN y Firebase Cloud Messaging (FCM), con interfaz grafica y modo CLI.
+Servidor Python con FastAPI + PostgreSQL para el sistema de alertas escolares. Incluye:
+
+- API REST para activación de dispositivos.
+- GUI para envío de alertas (LAN/FCM).
+- Base de datos con usuarios, activaciones, dispositivos, lecturas y mensajes.
+
+---
 
 ## Requisitos
 
 - Python 3.10+ (probado con 3.12)
+- PostgreSQL 13+
 - Acceso a internet si usas FCM
-- En Windows, Python suele incluir Tkinter (GUI). En Linux puede requerir `python3-tk`.
+- En Linux: `python3-tk` para GUI
 
-## Entorno virtual
+---
 
-Crear y activar el entorno virtual:
+## Instalación
 
 ```bash
-python -m venv .venv
-
-# Windows (PowerShell)
-.\.venv\Scripts\Activate.ps1
-
-# Windows (CMD)
-.\.venv\Scripts\activate.bat
-
-# Linux / macOS
+python3 -m venv .venv
 source .venv/bin/activate
-```
-
-Instalar dependencias:
-
-```bash
-python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-Si `pip` no esta disponible:
+Si falta Tkinter (GUI):
 
 ```bash
-python -m ensurepip --upgrade
+sudo apt install -y python3-tk
 ```
 
-## Configuracion
+---
 
-- Usa `config.example.json` como base y guardalo como `config.json`.
-- Para FCM necesitas un JSON de credenciales (por defecto `firebase/serviceAccountKey.json`).
-- Tambien puedes sobreescribir por variables de entorno:
+## Configuración
+
+Copia `config.example.json` a `config.json` y edita según tu entorno:
+
+- `database_url`: conexión a PostgreSQL
+- `firebase_credentials_path`: credenciales FCM (JSON)
+- `broadcast_address`: `auto` para detectar broadcast
+
+Ejemplo mínimo:
+
+```json
+{
+  "database_url": "postgresql+psycopg2://angel_guardian_user:CLAVE@localhost:5432/angel_guardian",
+  "firebase_credentials_path": "firebase/serviceAccountKey.json",
+  "enable_fcm": true,
+  "enable_lan": true
+}
+```
+
+Variables de entorno opcionales:
+
+```
+DATABASE_URL=...
+FIREBASE_CREDENTIALS_PATH=...
+LAN_PORT=5005
+BROADCAST_ADDRESS=auto
+ENABLE_FCM=true|false
+ENABLE_LAN=true|false
+```
+
+---
+
+## Base de datos
+
+### A) Si es una instalación nueva
+
+1) Crear usuario y base:
 
 ```bash
-SAE_FIREBASE_CREDENTIALS=...  # ruta al JSON
-SAE_FCM_TOPIC=school_alerts
-SAE_LAN_PORT=5005
-SAE_BROADCAST_ADDRESS=<broadcast>
+sudo -u postgres psql
 ```
 
-## Ejecucion
+```sql
+CREATE USER angel_guardian_user WITH PASSWORD 'CLAVE';
+CREATE DATABASE angel_guardian OWNER angel_guardian_user;
+GRANT ALL PRIVILEGES ON DATABASE angel_guardian TO angel_guardian_user;
+\q
+```
 
-### Interfaz grafica (GUI)
+2) Configurar `database_url` en `config.json`.
+
+3) Al iniciar el servidor, **las tablas se crean automáticamente**.
+
+---
+
+### B) Si la base ya existía
+
+El servidor **no modifica tablas existentes**. Para agregar campos nuevos:
+
+#### 1) Agregar columnas faltantes (si no existen)
+
+```sql
+ALTER TABLE users ADD COLUMN dni VARCHAR(32);
+ALTER TABLE users ADD COLUMN first_name VARCHAR(80);
+ALTER TABLE users ADD COLUMN last_name VARCHAR(80);
+ALTER TABLE users ADD COLUMN initial_grade INTEGER;
+CREATE UNIQUE INDEX IF NOT EXISTS users_dni_unique ON users (dni);
+```
+
+#### 2) Si ya tenías la columna `grade`, renombrar
+
+```sql
+ALTER TABLE users RENAME COLUMN grade TO initial_grade;
+```
+
+Podés verificar columnas con:
+
+```sql
+\d users
+```
+
+---
+
+## Ejecutar servidor
+
+### GUI + API (modo recomendado)
 
 ```bash
-python main.py --gui
+python3 main.py
 ```
 
-Si no pasas argumentos, tambien abre la GUI por defecto:
+### Solo API
 
 ```bash
-python main.py
+python3 main.py --api
 ```
 
-### Linea de comandos (CLI)
+### Solo GUI
 
 ```bash
-python main.py --cli --title "Alerta" --message "Mensaje" --event-id "evento-123"
+python3 main.py --gui
 ```
 
-Opciones utiles:
+API disponible en:
 
-- `--no-fcm` o `--no-lan` para deshabilitar un canal.
-- `--fcm-only` o `--lan-only` para enviar por un solo canal.
-- `--credentials` para apuntar a otro JSON.
-- `--config` para usar otro archivo de configuracion.
+```
+http://<IP_DEL_SERVIDOR>:8000/docs
+```
 
-## Ejecutar en otra PC (solo Python instalado)
+---
 
-1. Copiar el proyecto completo (o clonar el repositorio).
-2. Crear y activar el entorno virtual.
-3. Instalar dependencias con `pip install -r requirements.txt`.
-4. Crear `config.json` desde `config.example.json`.
-5. Colocar el JSON de credenciales en `firebase/serviceAccountKey.json` (o usar `--credentials`).
-6. Ejecutar con `python main.py --gui` o `python main.py --cli`.
+## Uso en la misma PC
 
-Si no vas a usar FCM, puedes:
+- Servidor + Activador en la misma PC:
+  - API: `http://localhost:8000`
 
-- Desactivar en `config.json` (`"enable_fcm": false`), o
-- Ejecutar con `--no-fcm`.
+---
 
-## Crear .exe con interfaz grafica (PyInstaller)
+## Uso en PCs separadas (misma red)
 
-Recomendacion: compilar en Windows para obtener un `.exe` nativo.
-
-1. Crear y activar el entorno virtual.
-2. Instalar dependencias y PyInstaller:
+1) En la PC del servidor:
 
 ```bash
-pip install -r requirements.txt
-pip install pyinstaller
+python3 main.py
 ```
 
-3. Generar el ejecutable (sin consola):
+2) En el activador:
+   usar la IP privada del servidor, por ejemplo:
+
+```
+http://192.168.1.106:8000
+```
+
+Para ver IP del servidor:
 
 ```bash
-pyinstaller --noconsole --onefile --name PanelAlertasEscolares main.py
+ip a | rg "inet "
 ```
 
-El ejecutable quedara en `dist/PanelAlertasEscolares.exe`.
+---
 
-### Config y credenciales junto al .exe (recomendado)
+## Campos de usuario
 
-- Copia `config.json` y la carpeta `firebase/` junto al `.exe`.
-- Si necesitas usar otra ruta, usa `--config` y `--credentials`.
+- `dni`
+- `first_name`
+- `last_name`
+- `role`: student | staff
+- `initial_grade`: **solo para student (1–7)**
 
-### Incluir archivos dentro del .exe (opcional)
-
-Si deseas empaquetar `config.json` y credenciales dentro del ejecutable:
-
-```bash
-pyinstaller --noconsole --onefile --name PanelAlertasEscolares \
-  --add-data "config.json;." \
-  --add-data "firebase/serviceAccountKey.json;firebase" \
-  main.py
-```
-
-Nota: Esto incorpora el JSON de credenciales al `.exe`. Considera los riesgos de seguridad antes de distribuirlo.
+---
 
 ## Notas
 
-- `firebase_admin` es la unica dependencia externa. Si no esta instalada, el envio FCM se marca como "no disponible" y LAN sigue funcionando.
-- Si la GUI no abre en Linux, instala `python3-tk`.
+- FCM requiere credenciales válidas.
+- LAN usa broadcast detectado automáticamente (`broadcast_address = auto`).
+

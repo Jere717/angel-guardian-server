@@ -6,6 +6,7 @@ import socket
 import time
 
 from app.models import AlertPayload, build_channel_event_id
+from app.utils import resolve_broadcast_address_with_source
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ class LanSender:
         payload["correlationId"] = alert.event_id
         payload["channel"] = "LAN"
         message_bytes = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+        resolved_address, source = resolve_broadcast_address_with_source(self.broadcast_address)
 
         logger.info("LAN: Enviando alerta al puerto %s", self.port)
         udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -36,10 +38,14 @@ class LanSender:
         try:
             attempts = self.retries + 1
             for attempt in range(attempts):
-                udp_socket.sendto(message_bytes, (self.broadcast_address, self.port))
+                udp_socket.sendto(message_bytes, (resolved_address, self.port))
                 if attempt < attempts - 1:
                     logger.info("LAN: Reintentando envio (%s/%s)...", attempt + 1, attempts - 1)
                     time.sleep(self.retry_delay_ms / 1000.0)
-            logger.info("LAN: Paquete de broadcast enviado exitosamente.")
+            logger.info(
+                "LAN: Paquete de broadcast enviado exitosamente a %s (%s).",
+                resolved_address,
+                source,
+            )
         finally:
             udp_socket.close()

@@ -1,2 +1,8 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+psycopg2-binary
+pydantic
 firebase-admin
 auto-py-to-exe
+psutil

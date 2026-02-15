@@ -8,7 +8,13 @@ import os
 
 DEFAULT_CONFIG = {
     "fcm_topic": "school_alerts",
+    "fcm_topic_students": "school_alerts",
+    "fcm_topic_staff": "staff",
+    "fcm_topic_families": "familias",
     "lan_port": 5005,
+    "lan_port_students": 5005,
+    "lan_port_staff": 5006,
+    "lan_port_families": 5007,
     "broadcast_address": "<broadcast>",
     "lan_retries": 1,
     "lan_retry_delay_ms": 150,
@@ -23,8 +29,12 @@ DEFAULT_CONFIG = {
 
 @dataclass
 class AppConfig:
-    fcm_topic: str
-    lan_port: int
+    fcm_topic_students: str
+    fcm_topic_staff: str
+    fcm_topic_families: str
+    lan_port_students: int
+    lan_port_staff: int
+    lan_port_families: int
     broadcast_address: str
     lan_retries: int
     lan_retry_delay_ms: int
@@ -37,10 +47,27 @@ class AppConfig:
 
     @classmethod
     def from_dict(cls, data: dict) -> "AppConfig":
-        merged = {**DEFAULT_CONFIG, **(data or {})}
+        data = data or {}
+        merged = {**DEFAULT_CONFIG, **data}
+        legacy_topic = merged.get("fcm_topic", DEFAULT_CONFIG["fcm_topic"])
+        legacy_port = merged.get("lan_port", DEFAULT_CONFIG["lan_port"])
+        fcm_topic_students = merged["fcm_topic_students"]
+        if "fcm_topic_students" not in data and legacy_topic:
+            fcm_topic_students = str(legacy_topic)
+        fcm_topic_staff = merged["fcm_topic_staff"]
+        fcm_topic_families = merged["fcm_topic_families"]
+        lan_port_students = merged["lan_port_students"]
+        if "lan_port_students" not in data and legacy_port:
+            lan_port_students = int(legacy_port)
+        lan_port_staff = merged["lan_port_staff"]
+        lan_port_families = merged["lan_port_families"]
         return cls(
-            fcm_topic=str(merged["fcm_topic"]),
-            lan_port=int(merged["lan_port"]),
+            fcm_topic_students=str(fcm_topic_students),
+            fcm_topic_staff=str(fcm_topic_staff),
+            fcm_topic_families=str(fcm_topic_families),
+            lan_port_students=int(lan_port_students),
+            lan_port_staff=int(lan_port_staff),
+            lan_port_families=int(lan_port_families),
             broadcast_address=str(merged["broadcast_address"]),
             lan_retries=int(merged["lan_retries"]),
             lan_retry_delay_ms=int(merged["lan_retry_delay_ms"]),
@@ -54,8 +81,14 @@ class AppConfig:
 
     def to_dict(self) -> dict:
         return {
-            "fcm_topic": self.fcm_topic,
-            "lan_port": self.lan_port,
+            "fcm_topic": self.fcm_topic_students,
+            "fcm_topic_students": self.fcm_topic_students,
+            "fcm_topic_staff": self.fcm_topic_staff,
+            "fcm_topic_families": self.fcm_topic_families,
+            "lan_port": self.lan_port_students,
+            "lan_port_students": self.lan_port_students,
+            "lan_port_staff": self.lan_port_staff,
+            "lan_port_families": self.lan_port_families,
             "broadcast_address": self.broadcast_address,
             "lan_retries": self.lan_retries,
             "lan_retry_delay_ms": self.lan_retry_delay_ms,
@@ -80,15 +113,33 @@ def load_config(path: str) -> AppConfig:
     # Allow environment overrides without editing files
     env_credentials = os.getenv("SAE_FIREBASE_CREDENTIALS")
     env_topic = os.getenv("SAE_FCM_TOPIC")
+    env_topic_students = os.getenv("SAE_FCM_TOPIC_STUDENTS")
+    env_topic_staff = os.getenv("SAE_FCM_TOPIC_STAFF")
+    env_topic_families = os.getenv("SAE_FCM_TOPIC_FAMILIES")
     env_lan_port = os.getenv("SAE_LAN_PORT")
+    env_lan_port_students = os.getenv("SAE_LAN_PORT_STUDENTS")
+    env_lan_port_staff = os.getenv("SAE_LAN_PORT_STAFF")
+    env_lan_port_families = os.getenv("SAE_LAN_PORT_FAMILIES")
     env_broadcast = os.getenv("SAE_BROADCAST_ADDRESS")
 
     if env_credentials:
         data["firebase_credentials_path"] = env_credentials
     if env_topic:
         data["fcm_topic"] = env_topic
+    if env_topic_students:
+        data["fcm_topic_students"] = env_topic_students
+    if env_topic_staff:
+        data["fcm_topic_staff"] = env_topic_staff
+    if env_topic_families:
+        data["fcm_topic_families"] = env_topic_families
     if env_lan_port and env_lan_port.isdigit():
         data["lan_port"] = int(env_lan_port)
+    if env_lan_port_students and env_lan_port_students.isdigit():
+        data["lan_port_students"] = int(env_lan_port_students)
+    if env_lan_port_staff and env_lan_port_staff.isdigit():
+        data["lan_port_staff"] = int(env_lan_port_staff)
+    if env_lan_port_families and env_lan_port_families.isdigit():
+        data["lan_port_families"] = int(env_lan_port_families)
     if env_broadcast:
         data["broadcast_address"] = env_broadcast
 

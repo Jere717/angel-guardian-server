@@ -1,11 +1,21 @@
 {
-  "fcm_topic": "school_alerts",
-  "lan_port": 5005,
-  "broadcast_address": "<broadcast>",
+  "database_url": "postgresql+psycopg2://angel_guardian_user:angelguardian@localhost:5432/angel_guardian",
   "firebase_credentials_path": "firebase/serviceAccountKey.json",
+  "fcm_topic": "school_alerts",
+  "fcm_topic_students": "school_alerts",
+  "fcm_topic_staff": "staff",
+  "fcm_topic_families": "familias",
+  "lan_port": 5005,
+  "lan_port_students": 5005,
+  "lan_port_staff": 5006,
+  "lan_port_families": 5007,
+  "broadcast_address": "auto",
+  "lan_retries": 1,
+  "lan_retry_delay_ms": 150,
   "default_event_id": "evento-12345",
   "default_title": "Alerta General",
   "default_message": "Se requiere atencion inmediata en el punto de encuentro.",
   "enable_lan": true,
-  "enable_fcm": true
+  "enable_fcm": true,
+  "default_source": "server"
 }
