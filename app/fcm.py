@@ -54,6 +54,22 @@ def subscribe_token_to_topics(
     return {"status": "success", "results": results}
 
 
+def unsubscribe_token_from_topics(
+    token: str, topics: list[str], credentials_path: str
+) -> dict:
+    clean_topics = verify_topics(topics)
+    if not clean_topics:
+        return {"status": "skipped", "detail": "No topics provided"}
+
+    initialize_firebase(credentials_path)
+
+    results = []
+    for topic in clean_topics:
+        response = messaging.unsubscribe_from_topic([token], topic)
+        results.append({"topic": topic, "success": response.success_count})
+    return {"status": "success", "results": results}
+
+
 def send_notification_to_topics(
     title: str,
     body: str,

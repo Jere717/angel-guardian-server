@@ -297,15 +297,29 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
     device = crud.upsert_device(db, payload.user_id, payload.device_uuid, payload.fcm_token)
 
     topics = [_topic_for_role(user.role)]
+    cleanup_topics = [
+        settings.fcm_topic_students,
+        settings.fcm_topic_staff,
+        settings.fcm_topic_families,
+    ]
     subscription_result = {"status": "skipped", "detail": "FCM disabled"}
     if settings.enable_fcm:
+        token_tail = payload.fcm_token[-8:] if payload.fcm_token else "n/a"
+        try:
+            fcm.unsubscribe_token_from_topics(
+                payload.fcm_token,
+                cleanup_topics,
+                settings.firebase_credentials_path,
+            )
+            logger.info("FCM: token ..%s desuscripto de topics %s", token_tail, cleanup_topics)
+        except Exception as exc:  # pragma: no cover - external dependency
+            logger.warning("FCM: error al desuscribir token ..%s: %s", token_tail, exc)
         try:
             subscription_result = fcm.subscribe_token_to_topics(
                 payload.fcm_token,
                 topics,
                 settings.firebase_credentials_path,
             )
-            token_tail = payload.fcm_token[-8:] if payload.fcm_token else "n/a"
             logger.info("FCM: token ..%s suscripto a topics %s", token_tail, topics)
         except Exception as exc:  # pragma: no cover - external dependency
             subscription_result = {"status": "error", "detail": str(exc)}
