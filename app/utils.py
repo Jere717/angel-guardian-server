@@ -26,6 +26,9 @@ import ipaddress
 
 DEFAULT_DATABASE_URL = "postgresql+psycopg2://postgres:postgres@localhost:5432/angel_guardian"
 DEFAULT_CONFIG_PATH = "config.json"
+DEFAULT_SCHEDULE_POLL_SECONDS = 5
+DEFAULT_SCHEDULE_GRACE_SECONDS = 60
+DEFAULT_SCHEDULE_MAX_BATCH = 25
 
 TOPIC_PATTERN = re.compile(r"^[a-zA-Z0-9-_.~%]{1,900}$")
 
@@ -46,6 +49,9 @@ class Settings:
     enable_lan: bool
     enable_fcm: bool
     default_source: str
+    schedule_poll_seconds: int
+    schedule_grace_seconds: int
+    schedule_max_batch: int
 
 
 def _read_config(path: str) -> dict:
@@ -115,6 +121,25 @@ def load_settings() -> Settings:
     enable_fcm = _parse_bool(os.getenv("ENABLE_FCM"), bool(data.get("enable_fcm", True)))
     default_source = os.getenv("DEFAULT_SOURCE", data.get("default_source", "server"))
 
+    schedule_poll_seconds = int(
+        os.getenv(
+            "SCHEDULE_POLL_SECONDS",
+            data.get("schedule_poll_seconds", DEFAULT_SCHEDULE_POLL_SECONDS),
+        )
+    )
+    schedule_grace_seconds = int(
+        os.getenv(
+            "SCHEDULE_GRACE_SECONDS",
+            data.get("schedule_grace_seconds", DEFAULT_SCHEDULE_GRACE_SECONDS),
+        )
+    )
+    schedule_max_batch = int(
+        os.getenv(
+            "SCHEDULE_MAX_BATCH",
+            data.get("schedule_max_batch", DEFAULT_SCHEDULE_MAX_BATCH),
+        )
+    )
+
     return Settings(
         database_url=str(database_url),
         firebase_credentials_path=str(firebase_credentials_path),
@@ -130,6 +155,9 @@ def load_settings() -> Settings:
         enable_lan=enable_lan,
         enable_fcm=enable_fcm,
         default_source=str(default_source),
+        schedule_poll_seconds=max(1, int(schedule_poll_seconds)),
+        schedule_grace_seconds=max(0, int(schedule_grace_seconds)),
+        schedule_max_batch=max(1, int(schedule_max_batch)),
     )
 
 

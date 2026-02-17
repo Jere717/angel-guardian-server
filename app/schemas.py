@@ -56,6 +56,8 @@ class SendNotification(BaseModel):
     body: str = Field(..., min_length=1)
     topics: List[str] = Field(default_factory=list)
     send_lan: bool = Field(default=False, alias="sendLAN")
+    send_fcm: Optional[bool] = Field(default=True, alias="sendFCM")
+    lan_ports: List[int] = Field(default_factory=list, alias="lanPorts")
     model_config = ConfigDict(populate_by_name=True)
 
 
@@ -72,3 +74,15 @@ class ReadResult(BaseModel):
     user_id: int
     message_id: str
     read_at: datetime
+
+
+class ScheduleNotification(BaseModel):
+    title: str = Field(..., min_length=1, max_length=160)
+    body: str = Field(..., min_length=1)
+    send_at: datetime = Field(..., alias="sendAt")
+    topics: List[str] = Field(default_factory=list)
+    lan_ports: List[int] = Field(default_factory=list, alias="lanPorts")
+    send_lan: bool = Field(default=False, alias="sendLAN")
+    send_fcm: Optional[bool] = Field(default=True, alias="sendFCM")
+    send_all: bool = Field(default=False, alias="sendAll")
+    model_config = ConfigDict(populate_by_name=True)

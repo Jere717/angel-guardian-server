@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import json
 import logging
 import tkinter as tk
+from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, scrolledtext, ttk
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from app.config import AppConfig, load_config, save_config
 from app.dispatcher import dispatch_alert
@@ -32,10 +36,17 @@ class TkLogHandler(logging.Handler):
 
 
 class AlertGui:
-    def __init__(self, root: tk.Tk, config: AppConfig, config_path: str) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        config: AppConfig,
+        config_path: str,
+        api_base_url: str | None = None,
+    ) -> None:
         self.root = root
         self.config = config
         self.config_path = config_path
+        self.api_base_url_default = api_base_url or "http://127.0.0.1:8000"
 
         self._init_vars()
         self._build_styles()
@@ -55,9 +66,13 @@ class AlertGui:
         self.broadcast_var = tk.StringVar()
         self.broadcast_detected_var = tk.StringVar()
         self.credentials_var = tk.StringVar()
+        self.api_base_url_var = tk.StringVar()
         self.enable_lan_var = tk.BooleanVar(value=True)
         self.enable_fcm_var = tk.BooleanVar(value=True)
         self.use_default_title_var = tk.BooleanVar(value=True)
+        self.schedule_date_var = tk.StringVar()
+        self.schedule_time_var = tk.StringVar()
+        self.schedule_filter_var = tk.StringVar(value="todos")
         self._title_updating = False
         self._event_id_auto = True
         self._event_id_updating = False
@@ -68,6 +83,11 @@ class AlertGui:
         self._suppress_text_events = False
         self._last_title = ""
         self._last_message = ""
+        self._schedule_tree = None
+        self._action_buttons: list[ttk.Button] = []
+        self._action_in_progress = False
+        self._mouse_down = False
+        self._enable_on_release = False
 
     def _build_styles(self) -> None:
         self.root.title("Sistema de Alertas Escolares")
@@ -244,15 +264,21 @@ class AlertGui:
         targets.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(0, 12))
         self._build_targets(targets)
 
+        schedule_frame = ttk.Frame(main, padding=18, style="Card.TFrame")
+        schedule_frame.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(0, 12))
+        self._build_schedule_list(schedule_frame)
+
         log_frame = ttk.Frame(main, padding=18, style="Card.TFrame")
-        log_frame.grid(row=2, column=0, columnspan=2, sticky="nsew")
-        main.rowconfigure(2, weight=0)
+        log_frame.grid(row=3, column=0, columnspan=2, sticky="nsew")
+        main.rowconfigure(3, weight=0)
         self._build_log(log_frame)
 
     def _bind_mousewheel(self) -> None:
         self.root.bind_all("<MouseWheel>", self._on_mousewheel)
         self.root.bind_all("<Button-4>", self._on_mousewheel)
         self.root.bind_all("<Button-5>", self._on_mousewheel)
+        self.root.bind_all("<ButtonPress-1>", self._on_global_mouse_press, add="+")
+        self.root.bind_all("<ButtonRelease-1>", self._on_global_mouse_release, add="+")
 
     def _on_mousewheel(self, event: tk.Event) -> None:
         canvas = getattr(self, "_scroll_canvas", None)
@@ -266,6 +292,15 @@ class AlertGui:
             delta = int(-1 * (event.delta / 120)) if event.delta else 0
             if delta:
                 canvas.yview_scroll(delta, "units")
+
+    def _on_global_mouse_press(self, _event: tk.Event) -> None:
+        self._mouse_down = True
+
+    def _on_global_mouse_release(self, _event: tk.Event) -> None:
+        self._mouse_down = False
+        if self._enable_on_release and not self._action_in_progress:
+            self._enable_on_release = False
+            self._set_action_buttons_state("normal")
 
     def _build_left(self, frame: ttk.Frame) -> None:
         ttk.Label(frame, text="Detalles de la alerta", style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
@@ -346,8 +381,12 @@ class AlertGui:
         self._topic_entries = []
         self._lan_port_entries = []
 
+        schedule_controls = ttk.Frame(frame, padding=10, style="Card.TFrame")
+        schedule_controls.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 12))
+        self._build_schedule_controls(schedule_controls)
+
         cards = ttk.Frame(frame, style="Card.TFrame")
-        cards.grid(row=2, column=0, columnspan=3, sticky="ew")
+        cards.grid(row=3, column=0, columnspan=3, sticky="ew")
         for col in range(3):
             cards.columnconfigure(col, weight=1, uniform="roles")
 
@@ -387,13 +426,61 @@ class AlertGui:
         for idx, role in enumerate(role_defs):
             self._build_target_card(cards, idx, role)
 
-        ttk.Button(
-            frame, text="Enviar a todos", style="All.TButton", command=self._send_alert_all
-        ).grid(row=3, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        send_all_button = ttk.Button(
+            frame,
+            text="Enviar a todos",
+            style="All.TButton",
+            command=self._guard_action(self._send_alert_all),
+        )
+        send_all_button.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(12, 4))
+        self._register_action_button(send_all_button)
+
+        schedule_all_button = ttk.Button(
+            frame,
+            text="Programar para todos",
+            style="All.TButton",
+            command=self._guard_action(self._schedule_alert_all),
+        )
+        schedule_all_button.grid(row=5, column=0, columnspan=3, sticky="ew")
+        self._register_action_button(schedule_all_button)
 
         frame.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)
         frame.columnconfigure(2, weight=1)
+
+    def _build_schedule_controls(self, frame: ttk.Frame) -> None:
+        ttk.Label(frame, text="Programar envio", style="Section.TLabel").grid(
+            row=0, column=0, columnspan=6, sticky="w"
+        )
+
+        ttk.Label(frame, text="Fecha (YYYY-MM-DD)").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(frame, textvariable=self.schedule_date_var, width=14).grid(
+            row=1, column=1, sticky="w", padx=(6, 12), pady=(6, 0)
+        )
+        ttk.Label(frame, text="Hora (HH:MM)").grid(row=1, column=2, sticky="w", pady=(6, 0))
+        ttk.Entry(frame, textvariable=self.schedule_time_var, width=10).grid(
+            row=1, column=3, sticky="w", padx=(6, 0), pady=(6, 0)
+        )
+
+        ttk.Button(
+            frame,
+            text="Ahora +5m",
+            style="Ghost.TButton",
+            command=lambda: self._set_schedule_in(5),
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Button(
+            frame,
+            text="Ahora +15m",
+            style="Ghost.TButton",
+            command=lambda: self._set_schedule_in(15),
+        ).grid(row=2, column=2, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(frame, text="Hora local del servidor", style="Muted.TLabel").grid(
+            row=2, column=2, columnspan=2, sticky="e", pady=(6, 0)
+        )
+
+        for col in range(4):
+            frame.columnconfigure(col, weight=0)
+        frame.columnconfigure(3, weight=1)
 
     def _build_target_card(self, frame: ttk.Frame, column: int, role: dict) -> None:
         card = ttk.Frame(frame, padding=12, style=role["card_style"])
@@ -412,12 +499,23 @@ class AlertGui:
         port_entry.pack(fill="x")
         self._lan_port_entries.append(port_entry)
 
-        ttk.Button(
+        send_button = ttk.Button(
             card,
             text="Enviar",
             style=role["button_style"],
-            command=lambda key=role["key"]: self._send_alert_to_role(key),
-        ).pack(fill="x", pady=(10, 0))
+            command=self._guard_action(lambda key=role["key"]: self._send_alert_to_role(key)),
+        )
+        send_button.pack(fill="x", pady=(10, 4))
+        self._register_action_button(send_button)
+
+        schedule_button = ttk.Button(
+            card,
+            text="Programar",
+            style=role["button_style"],
+            command=self._guard_action(lambda key=role["key"]: self._schedule_alert_to_role(key)),
+        )
+        schedule_button.pack(fill="x")
+        self._register_action_button(schedule_button)
 
     def _build_log(self, frame: ttk.Frame) -> None:
         ttk.Label(frame, text="Actividad reciente", style="Section.TLabel").grid(row=0, column=0, sticky="w")
@@ -434,10 +532,112 @@ class AlertGui:
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(1, weight=1)
 
+    def _build_schedule_list(self, frame: ttk.Frame) -> None:
+        ttk.Label(frame, text="Envios programados", style="Section.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        control_frame = ttk.Frame(frame, style="Card.TFrame")
+        control_frame.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+
+        ttk.Label(control_frame, text="Estado").pack(side="left")
+        status_values = ["todos", "scheduled", "sending", "sent", "expired", "failed", "cancelled"]
+        status_combo = ttk.Combobox(
+            control_frame,
+            textvariable=self.schedule_filter_var,
+            values=status_values,
+            state="readonly",
+            width=12,
+        )
+        status_combo.pack(side="left", padx=(6, 12))
+        status_combo.bind("<<ComboboxSelected>>", lambda _event: self._refresh_schedules())
+        ttk.Button(
+            control_frame,
+            text="Refrescar",
+            style="Ghost.TButton",
+            command=self._refresh_schedules,
+        ).pack(side="left")
+
+        cancel_selected = ttk.Button(
+            control_frame,
+            text="Cancelar seleccionado",
+            style="Ghost.TButton",
+            command=self._guard_action(self._cancel_selected_schedule),
+        )
+        cancel_selected.pack(side="left", padx=(12, 0))
+        self._register_action_button(cancel_selected)
+
+        cancel_all = ttk.Button(
+            control_frame,
+            text="Cancelar todos",
+            style="Ghost.TButton",
+            command=self._guard_action(self._cancel_all_schedules),
+        )
+        cancel_all.pack(side="left", padx=(6, 0))
+        self._register_action_button(cancel_all)
+
+        columns = ("id", "status", "send_at", "targets", "title")
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=6)
+        tree.heading("id", text="ID")
+        tree.heading("status", text="Estado")
+        tree.heading("send_at", text="Enviar")
+        tree.heading("targets", text="Destinos")
+        tree.heading("title", text="Titulo")
+        tree.column("id", width=60, anchor="center")
+        tree.column("status", width=90, anchor="center")
+        tree.column("send_at", width=160, anchor="w")
+        tree.column("targets", width=260, anchor="w")
+        tree.column("title", width=240, anchor="w")
+        tree.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
+
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.grid(row=2, column=1, sticky="ns", pady=(8, 0))
+
+        tree.tag_configure("error", foreground=self.colors["staff"])
+        tree.tag_configure("expired", foreground=self.colors["staff_dark"])
+        tree.tag_configure("sent", foreground=self.colors["students_dark"])
+
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+
+        self._schedule_tree = tree
+
     def _configure_logging(self) -> None:
         handler = TkLogHandler(self.log_text)
         configure_logging(handler=handler)
         logging.getLogger(__name__).info("Interfaz grafica lista.")
+
+    def _register_action_button(self, button: ttk.Button) -> None:
+        self._action_buttons.append(button)
+
+    def _set_action_buttons_state(self, state: str) -> None:
+        for button in self._action_buttons:
+            try:
+                button.configure(state=state)
+            except tk.TclError:
+                continue
+
+    def _set_action_busy(self, busy: bool) -> None:
+        self._action_in_progress = busy
+        if busy:
+            self._set_action_buttons_state("disabled")
+            return
+        if self._mouse_down:
+            self._enable_on_release = True
+            return
+        self._set_action_buttons_state("normal")
+
+    def _guard_action(self, fn):
+        def _wrapped() -> None:
+            if self._action_in_progress:
+                return
+            self._set_action_busy(True)
+            try:
+                fn()
+            finally:
+                self._set_action_busy(False)
+
+        return _wrapped
 
     def _draw_header(self, event: tk.Event) -> None:
         canvas = self.header
@@ -483,6 +683,7 @@ class AlertGui:
         self.lan_port_families_var.set(str(self.config.lan_port_families))
         self.broadcast_var.set(self.config.broadcast_address)
         self.credentials_var.set(self.config.firebase_credentials_path)
+        self.api_base_url_var.set(self.config.api_base_url or self.api_base_url_default)
         self.enable_lan_var.set(self.config.enable_lan)
         self.enable_fcm_var.set(self.config.enable_fcm)
         self.use_default_title_var.set(True)
@@ -495,6 +696,8 @@ class AlertGui:
         self._toggle_lan()
         self._toggle_fcm()
         self._toggle_title()
+        self._set_schedule_in(5)
+        self._refresh_schedules(silent=True)
 
     def _generate_event_id(self) -> None:
         self._set_event_id(generate_event_id(), auto=True)
@@ -699,6 +902,290 @@ class AlertGui:
             label = f"Broadcast fallback: {resolved}"
         self.broadcast_detected_var.set(label)
 
+    def _set_schedule_in(self, minutes: int) -> None:
+        target = datetime.now().astimezone() + timedelta(minutes=minutes)
+        self.schedule_date_var.set(target.strftime("%Y-%m-%d"))
+        self.schedule_time_var.set(target.strftime("%H:%M"))
+
+    def _parse_schedule_datetime(self) -> datetime:
+        date_raw = self.schedule_date_var.get().strip()
+        time_raw = self.schedule_time_var.get().strip()
+        if not date_raw:
+            raise ValueError("La fecha es obligatoria (YYYY-MM-DD).")
+        if not time_raw:
+            raise ValueError("La hora es obligatoria (HH:MM).")
+
+        if "T" in date_raw:
+            combined = date_raw
+        else:
+            combined = f"{date_raw}T{time_raw}"
+
+        if combined.endswith("Z"):
+            combined = combined[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(combined)
+        except ValueError as exc:
+            raise ValueError("Formato de fecha u hora invalido.") from exc
+
+        if parsed.tzinfo is None:
+            local_tz = datetime.now().astimezone().tzinfo
+            parsed = parsed.replace(tzinfo=local_tz)
+        return parsed
+
+    def _get_api_base_url(self) -> str:
+        value = self.api_base_url_var.get().strip()
+        if value:
+            return value.rstrip("/")
+        if self.config.api_base_url:
+            return self.config.api_base_url.rstrip("/")
+        return self.api_base_url_default.rstrip("/")
+
+    def _api_request(self, method: str, path: str, payload: dict | None = None) -> dict:
+        base_url = self._get_api_base_url()
+        url = f"{base_url}{path}"
+        data = None
+        headers = {"Accept": "application/json"}
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = Request(url, data=data, method=method, headers=headers)
+        try:
+            with urlopen(request, timeout=6) as response:
+                body = response.read().decode("utf-8")
+        except HTTPError as exc:
+            raw = exc.read().decode("utf-8") if exc.fp else ""
+            message = raw or str(exc)
+            raise RuntimeError(message) from exc
+        except URLError as exc:
+            raise RuntimeError(f"No se pudo conectar a la API: {exc.reason}") from exc
+
+        try:
+            payload_json = json.loads(body) if body else {}
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Respuesta invalida de la API") from exc
+        return payload_json
+
+    def _build_schedule_payload(
+        self, topics: list[str], lan_ports: list[int], send_all: bool
+    ) -> dict:
+        send_at = self._parse_schedule_datetime()
+        now = datetime.now().astimezone()
+        if send_at < now:
+            proceed = messagebox.askyesno(
+                "Hora pasada",
+                "La fecha/hora ya paso. Se enviara apenas la API procese el envio.\n"
+                "Deseas continuar?",
+            )
+            if not proceed:
+                raise ValueError("Envio programado cancelado por el usuario.")
+        send_lan = self.enable_lan_var.get()
+        send_fcm = self.enable_fcm_var.get()
+        if not send_lan and not send_fcm:
+            raise ValueError("Debes habilitar LAN, FCM o ambos antes de programar.")
+
+        title = self._resolve_title_for_payload()
+        message = self._get_message_text().strip()
+        if not message:
+            messagebox.showwarning(
+                "Mensaje vacio",
+                "El mensaje esta vacio. Se programara igual.",
+            )
+
+        payload = {
+            "title": title,
+            "body": message,
+            "sendAt": send_at.isoformat(),
+            "sendLAN": send_lan,
+            "sendFCM": send_fcm,
+            "sendAll": send_all,
+        }
+        if not send_all:
+            payload["topics"] = topics
+            payload["lanPorts"] = lan_ports
+        return payload
+
+    def _schedule_alert_to_role(self, role_key: str) -> None:
+        try:
+            current_config = self._build_current_config()
+        except ValueError:
+            return
+
+        role_map = {
+            "students": (
+                "Estudiantes",
+                current_config.fcm_topic_students,
+                current_config.lan_port_students,
+            ),
+            "staff": (
+                "Staff",
+                current_config.fcm_topic_staff,
+                current_config.lan_port_staff,
+            ),
+            "families": (
+                "Familias",
+                current_config.fcm_topic_families,
+                current_config.lan_port_families,
+            ),
+        }
+        label, topic, port = role_map.get(
+            role_key,
+            (
+                "Estudiantes",
+                current_config.fcm_topic_students,
+                current_config.lan_port_students,
+            ),
+        )
+        try:
+            payload = self._build_schedule_payload([topic], [port], send_all=False)
+        except ValueError as exc:
+            messagebox.showerror("Programacion invalida", str(exc))
+            return
+
+        try:
+            response = self._api_request("POST", "/api/schedules", payload)
+        except RuntimeError as exc:
+            messagebox.showerror("API", str(exc))
+            return
+
+        if response.get("status") != "success":
+            messagebox.showerror("API", response.get("message", "No se pudo programar el envio"))
+            return
+
+        logging.getLogger(__name__).info("Envio programado para %s.", label)
+        self._refresh_schedules(silent=True)
+
+    def _schedule_alert_all(self) -> None:
+        try:
+            _current_config = self._build_current_config()
+        except ValueError:
+            return
+
+        try:
+            payload = self._build_schedule_payload([], [], send_all=True)
+        except ValueError as exc:
+            messagebox.showerror("Programacion invalida", str(exc))
+            return
+
+        try:
+            response = self._api_request("POST", "/api/schedules", payload)
+        except RuntimeError as exc:
+            messagebox.showerror("API", str(exc))
+            return
+
+        if response.get("status") != "success":
+            messagebox.showerror("API", response.get("message", "No se pudo programar el envio"))
+            return
+
+        logging.getLogger(__name__).info("Envio programado para todos los roles.")
+        self._refresh_schedules(silent=True)
+
+    def _format_schedule_targets(self, schedule: dict) -> str:
+        parts = []
+        if schedule.get("send_fcm"):
+            topics = schedule.get("topics") or []
+            text = ", ".join(topics) if topics else "default"
+            parts.append(f"FCM: {text}")
+        if schedule.get("send_lan"):
+            ports = schedule.get("lan_ports") or []
+            text = ", ".join(str(p) for p in ports) if ports else "auto"
+            parts.append(f"LAN: {text}")
+        return " | ".join(parts) if parts else "Sin canales"
+
+    def _refresh_schedules(self, silent: bool = False) -> None:
+        tree = self._schedule_tree
+        if tree is None:
+            return
+
+        status_value = self.schedule_filter_var.get().strip().lower()
+        query = ""
+        if status_value and status_value != "todos":
+            query = f"?status={status_value}"
+        else:
+            query = "?limit=100"
+        if "limit=" not in query:
+            query = f"{query}&limit=100"
+
+        try:
+            response = self._api_request("GET", f"/api/schedules{query}")
+        except RuntimeError as exc:
+            logging.getLogger(__name__).warning("API: %s", exc)
+            if not silent:
+                messagebox.showerror("API", str(exc))
+            return
+
+        if response.get("status") != "success":
+            if not silent:
+                messagebox.showerror("API", response.get("message", "No se pudo obtener la lista"))
+            return
+
+        items = response.get("data", {}).get("items", [])
+        for row in tree.get_children():
+            tree.delete(row)
+
+        for schedule in items:
+            schedule_id = schedule.get("schedule_id")
+            status = schedule.get("status", "")
+            send_at = schedule.get("send_at", "")
+            title = schedule.get("title", "")
+            targets = self._format_schedule_targets(schedule)
+            tag = ""
+            if status in {"expired", "failed"}:
+                tag = "error"
+            elif status == "sent":
+                tag = "sent"
+            if tag:
+                tree.insert("", "end", values=(schedule_id, status, send_at, targets, title), tags=(tag,))
+            else:
+                tree.insert("", "end", values=(schedule_id, status, send_at, targets, title))
+
+    def _cancel_selected_schedule(self) -> None:
+        tree = self._schedule_tree
+        if tree is None:
+            return
+        selected = tree.selection()
+        if not selected:
+            messagebox.showinfo("Cancelar envio", "Selecciona un envio para cancelar.")
+            return
+        values = tree.item(selected[0], "values")
+        if not values:
+            return
+        schedule_id = values[0]
+        proceed = messagebox.askyesno(
+            "Cancelar envio",
+            f"Cancelar envio programado ID {schedule_id}?",
+        )
+        if not proceed:
+            return
+        try:
+            response = self._api_request("DELETE", f"/api/schedules/{schedule_id}")
+        except RuntimeError as exc:
+            messagebox.showerror("API", str(exc))
+            return
+        if response.get("status") != "success":
+            messagebox.showerror("API", response.get("message", "No se pudo cancelar"))
+            return
+        logging.getLogger(__name__).info("Envio programado %s cancelado.", schedule_id)
+        self._refresh_schedules(silent=True)
+
+    def _cancel_all_schedules(self) -> None:
+        proceed = messagebox.askyesno(
+            "Cancelar envios",
+            "Cancelar TODOS los envios programados pendientes (scheduled)?",
+        )
+        if not proceed:
+            return
+        try:
+            response = self._api_request("POST", "/api/schedules/cancel?status=scheduled")
+        except RuntimeError as exc:
+            messagebox.showerror("API", str(exc))
+            return
+        if response.get("status") != "success":
+            messagebox.showerror("API", response.get("message", "No se pudo cancelar"))
+            return
+        count = response.get("data", {}).get("count", 0)
+        logging.getLogger(__name__).info("Envios cancelados: %s", count)
+        self._refresh_schedules(silent=True)
+
     def _build_current_config(self) -> AppConfig:
         enable_lan = self.enable_lan_var.get()
         enable_fcm = self.enable_fcm_var.get()
@@ -740,6 +1227,7 @@ class AlertGui:
                 "broadcast_address": self.broadcast_var.get().strip() or self.config.broadcast_address,
                 "firebase_credentials_path": self.credentials_var.get().strip()
                 or self.config.firebase_credentials_path,
+                "api_base_url": self.api_base_url_var.get().strip() or self.config.api_base_url,
                 "default_event_id": self.event_id_var.get().strip() or self.config.default_event_id,
                 "default_title": default_title,
                 "default_message": message,
@@ -882,6 +1370,7 @@ class AlertGui:
         self._credentials_entry = None
         self._browse_button = None
         self._broadcast_entry = None
+        self._api_url_entry = None
 
         ttk.Label(frame, text="Canales y configuracion", style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
         ttk.Label(frame, text="Controla LAN, FCM y credenciales.", style="Muted.TLabel").grid(
@@ -900,21 +1389,25 @@ class AlertGui:
             row=5, column=0, columnspan=3, sticky="w", pady=(4, 0)
         )
 
+        ttk.Label(frame, text="API URL (programados)").grid(row=6, column=0, sticky="w", pady=(8, 0))
+        self._api_url_entry = ttk.Entry(frame, textvariable=self.api_base_url_var)
+        self._api_url_entry.grid(row=7, column=0, columnspan=3, sticky="ew")
+
         self.fcm_check = ttk.Checkbutton(
             frame, text="Enviar por FCM", variable=self.enable_fcm_var, command=self._toggle_fcm
         )
-        self.fcm_check.grid(row=6, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        self.fcm_check.grid(row=8, column=0, columnspan=3, sticky="w", pady=(12, 0))
 
-        ttk.Label(frame, text="Credenciales (JSON)").grid(row=7, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(frame, text="Credenciales (JSON)").grid(row=9, column=0, sticky="w", pady=(8, 0))
         self._credentials_entry = ttk.Entry(frame, textvariable=self.credentials_var)
-        self._credentials_entry.grid(row=8, column=0, columnspan=2, sticky="ew")
+        self._credentials_entry.grid(row=10, column=0, columnspan=2, sticky="ew")
         self._browse_button = ttk.Button(frame, text="Buscar", style="Ghost.TButton", command=self._browse_credentials)
-        self._browse_button.grid(row=8, column=2, sticky="ew", padx=(8, 0))
+        self._browse_button.grid(row=10, column=2, sticky="ew", padx=(8, 0))
         ttk.Button(frame, text="Guardar configuracion", style="Ghost.TButton", command=self._save_config).grid(
-            row=9, column=0, columnspan=3, sticky="ew", pady=(18, 6)
+            row=11, column=0, columnspan=3, sticky="ew", pady=(18, 6)
         )
         ttk.Button(frame, text="Cargar configuracion", style="Ghost.TButton", command=self._load_config).grid(
-            row=10, column=0, columnspan=3, sticky="ew"
+            row=12, column=0, columnspan=3, sticky="ew"
         )
 
         frame.columnconfigure(0, weight=1)
@@ -926,7 +1419,7 @@ class AlertGui:
         self._update_detected_broadcast()
 
 
-def run_gui(config: AppConfig, config_path: str) -> None:
+def run_gui(config: AppConfig, config_path: str, api_base_url: str | None = None) -> None:
     root = tk.Tk()
-    AlertGui(root, config, config_path)
+    AlertGui(root, config, config_path, api_base_url=api_base_url)
     root.mainloop()

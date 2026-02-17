@@ -46,6 +46,13 @@ def _start_api_thread(host: str, port: int) -> Tuple[uvicorn.Server, threading.T
     return server, thread
 
 
+def _resolve_api_base_url(host: str, port: int) -> str:
+    normalized = host.strip()
+    if normalized in {"0.0.0.0", "::"}:
+        normalized = "127.0.0.1"
+    return f"http://{normalized}:{port}"
+
+
 def main() -> None:
     args = parse_args()
 
@@ -59,7 +66,7 @@ def main() -> None:
 
     if run_gui_only:
         config = load_config(args.config)
-        run_gui(config, args.config)
+        run_gui(config, args.config, api_base_url=_resolve_api_base_url(args.host, args.port))
         return
 
     # GUI + API
@@ -68,7 +75,7 @@ def main() -> None:
     server, thread = _start_api_thread(args.host, args.port)
 
     config = load_config(args.config)
-    run_gui(config, args.config)
+    run_gui(config, args.config, api_base_url=_resolve_api_base_url(args.host, args.port))
 
     logger.info("Cerrando API...")
     server.should_exit = True

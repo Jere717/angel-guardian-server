@@ -24,6 +24,7 @@ DEFAULT_CONFIG = {
     "default_message": "Se requiere atención inmediata en el punto de encuentro.",
     "enable_lan": True,
     "enable_fcm": True,
+    "api_base_url": "http://127.0.0.1:8000",
 }
 
 
@@ -44,6 +45,7 @@ class AppConfig:
     default_message: str
     enable_lan: bool
     enable_fcm: bool
+    api_base_url: str
 
     @classmethod
     def from_dict(cls, data: dict) -> "AppConfig":
@@ -61,6 +63,7 @@ class AppConfig:
             lan_port_students = int(legacy_port)
         lan_port_staff = merged["lan_port_staff"]
         lan_port_families = merged["lan_port_families"]
+        api_base_url = str(data.get("api_base_url", "") or "")
         return cls(
             fcm_topic_students=str(fcm_topic_students),
             fcm_topic_staff=str(fcm_topic_staff),
@@ -77,6 +80,7 @@ class AppConfig:
             default_message=str(merged["default_message"]),
             enable_lan=bool(merged["enable_lan"]),
             enable_fcm=bool(merged["enable_fcm"]),
+            api_base_url=api_base_url,
         )
 
     def to_dict(self) -> dict:
@@ -98,6 +102,7 @@ class AppConfig:
             "default_message": self.default_message,
             "enable_lan": self.enable_lan,
             "enable_fcm": self.enable_fcm,
+            "api_base_url": self.api_base_url,
         }
 
 
@@ -121,6 +126,7 @@ def load_config(path: str) -> AppConfig:
     env_lan_port_staff = os.getenv("SAE_LAN_PORT_STAFF")
     env_lan_port_families = os.getenv("SAE_LAN_PORT_FAMILIES")
     env_broadcast = os.getenv("SAE_BROADCAST_ADDRESS")
+    env_api_base_url = os.getenv("SAE_API_BASE_URL")
 
     if env_credentials:
         data["firebase_credentials_path"] = env_credentials
@@ -142,6 +148,8 @@ def load_config(path: str) -> AppConfig:
         data["lan_port_families"] = int(env_lan_port_families)
     if env_broadcast:
         data["broadcast_address"] = env_broadcast
+    if env_api_base_url:
+        data["api_base_url"] = env_api_base_url
 
     return AppConfig.from_dict(data)
 

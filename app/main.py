@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import timezone
+import threading
+from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -12,7 +13,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import crud, fcm, lan, models, schemas
-from app.utils import api_response, isoformat_z, load_settings, utcnow
+from app.utils import api_response, isoformat_z, load_settings, utcnow, validate_topics
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,9 @@ engine = create_engine(settings.database_url, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 app = FastAPI(title="Angel Guardian API", version="1.0.0")
+
+_scheduler_thread: threading.Thread | None = None
+_scheduler_stop_event: threading.Event | None = None
 
 
 def _clean_topics(topics: list[str]) -> list[str]:
@@ -68,9 +72,258 @@ def _lan_ports_for_topics(topics: list[str]) -> list[int]:
     return ports
 
 
+def _ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _clean_lan_ports(ports: list[int]) -> list[int]:
+    unique: list[int] = []
+    for port in ports:
+        try:
+            value = int(port)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Puerto LAN invalido")
+        if value < 1 or value > 65535:
+            raise HTTPException(status_code=400, detail="Puerto LAN fuera de rango")
+        if value not in unique:
+            unique.append(value)
+    return unique
+
+
+def _schedule_to_dict(schedule: models.ScheduledNotification) -> dict:
+    return {
+        "schedule_id": schedule.id,
+        "status": schedule.status,
+        "title": schedule.title,
+        "body": schedule.body,
+        "topics": schedule.topics or [],
+        "lan_ports": schedule.lan_ports or [],
+        "send_lan": schedule.send_lan,
+        "send_fcm": schedule.send_fcm,
+        "send_at": isoformat_z(schedule.scheduled_for),
+        "expires_at": isoformat_z(schedule.expires_at) if schedule.expires_at else None,
+        "created_at": isoformat_z(schedule.created_at),
+        "sending_started_at": isoformat_z(schedule.sending_started_at)
+        if schedule.sending_started_at
+        else None,
+        "sent_at": isoformat_z(schedule.sent_at) if schedule.sent_at else None,
+        "expired_at": isoformat_z(schedule.expired_at) if schedule.expired_at else None,
+        "cancelled_at": isoformat_z(schedule.cancelled_at) if schedule.cancelled_at else None,
+        "message_id": schedule.message_id,
+        "last_error": schedule.last_error,
+        "result": schedule.result,
+    }
+
+
+def _send_notification(
+    db: Session,
+    title: str,
+    body: str,
+    topics: list[str],
+    send_lan: bool,
+    send_fcm: bool,
+    lan_ports: list[int] | None = None,
+) -> dict:
+    if not send_lan and not send_fcm:
+        return {"status": "error", "detail": "No hay canales habilitados para el envio"}
+
+    message = crud.create_message(db, title, body, settings.default_source)
+
+    clean_topics = _clean_topics(topics)
+    if not clean_topics:
+        clean_topics = [settings.fcm_topic_students]
+
+    lan_result = {"status": "skipped", "detail": "sendLAN false"}
+    if send_lan:
+        if settings.enable_lan:
+            lan_payload = {
+                "messageId": message.message_id,
+                "title": title,
+                "body": body,
+                "source": settings.default_source,
+            }
+            lan_results = []
+            ports = _clean_lan_ports(lan_ports or []) if lan_ports else _lan_ports_for_topics(clean_topics)
+            for port in ports:
+                try:
+                    result = lan.send_broadcast(
+                        lan_payload,
+                        settings.broadcast_address,
+                        port,
+                        settings.lan_retries,
+                        settings.lan_retry_delay_ms,
+                    )
+                except Exception as exc:
+                    result = {"status": "error", "detail": str(exc), "port": port}
+                lan_results.append(result)
+            if lan_results:
+                has_error = any(item.get("status") == "error" for item in lan_results)
+                has_success = any(item.get("status") == "success" for item in lan_results)
+                status = "success"
+                if has_error and has_success:
+                    status = "partial"
+                elif has_error and not has_success:
+                    status = "error"
+                lan_result = {"status": status, "targets": lan_results}
+                if len(lan_results) == 1:
+                    lan_result.update(lan_results[0])
+            else:
+                lan_result = {"status": "skipped", "detail": "No LAN ports resolved"}
+        else:
+            lan_result = {"status": "skipped", "detail": "LAN disabled"}
+
+    if not send_fcm:
+        fcm_result = {"status": "skipped", "detail": "sendFCM false"}
+    elif settings.enable_fcm:
+        try:
+            fcm_result = fcm.send_notification_to_topics(
+                title,
+                body,
+                message.message_id,
+                settings.default_source,
+                clean_topics,
+                settings.firebase_credentials_path,
+            )
+        except Exception as exc:  # pragma: no cover - external dependency
+            fcm_result = {"status": "error", "detail": str(exc)}
+    else:
+        fcm_result = {"status": "skipped", "detail": "FCM disabled"}
+
+    errors = 0
+    success = 0
+    lan_status = lan_result.get("status") if lan_result else None
+    if lan_status == "success":
+        success += 1
+    elif lan_status == "partial":
+        success += 1
+        errors += 1
+    elif lan_status == "error":
+        errors += 1
+
+    fcm_status = fcm_result.get("status") if fcm_result else None
+    if fcm_status == "success":
+        success += 1
+    elif fcm_status == "error":
+        errors += 1
+
+    if errors and success:
+        status = "partial"
+    elif errors and not success:
+        status = "error"
+    else:
+        status = "success"
+
+    detail = None
+    if status == "error":
+        detail = "Envio fallido en todos los canales"
+
+    response = {
+        "status": status,
+        "message_id": message.message_id,
+        "lan": lan_result,
+        "fcm": fcm_result,
+    }
+    if detail:
+        response["detail"] = detail
+    return response
+
+
+def _scheduler_loop(stop_event: threading.Event) -> None:
+    logger.info(
+        "Scheduler activo. Poll=%ss Grace=%ss Batch=%s",
+        settings.schedule_poll_seconds,
+        settings.schedule_grace_seconds,
+        settings.schedule_max_batch,
+    )
+    while not stop_event.is_set():
+        try:
+            now = utcnow()
+            with SessionLocal() as db:
+                stale_after = max(
+                    settings.schedule_grace_seconds,
+                    settings.schedule_poll_seconds * 4,
+                )
+                crud.recover_stale_schedules(db, now, stale_after)
+                crud.expire_overdue_schedules(db, now)
+                due_ids = crud.claim_due_schedules(db, now, settings.schedule_max_batch)
+            for schedule_id in due_ids:
+                _process_scheduled_notification(schedule_id)
+        except Exception:
+            logger.exception("Error en scheduler de envios programados")
+        stop_event.wait(settings.schedule_poll_seconds)
+
+
+def _process_scheduled_notification(schedule_id: int) -> None:
+    with SessionLocal() as db:
+        schedule = crud.get_scheduled_notification(db, schedule_id)
+        if not schedule:
+            return
+        if schedule.status != models.SCHEDULE_STATUS_SENDING:
+            return
+
+        try:
+            result = _send_notification(
+                db,
+                schedule.title,
+                schedule.body,
+                schedule.topics or [],
+                schedule.send_lan,
+                schedule.send_fcm,
+                schedule.lan_ports or [],
+            )
+            status = result.get("status")
+            if status == "error":
+                crud.mark_schedule_failed(
+                    db,
+                    schedule,
+                    result.get("detail", "Error al enviar notificacion"),
+                    result,
+                )
+            else:
+                crud.mark_schedule_sent(
+                    db,
+                    schedule,
+                    result["message_id"],
+                    result,
+                    utcnow(),
+                )
+        except Exception as exc:  # pragma: no cover - external dependency
+            crud.mark_schedule_failed(db, schedule, str(exc))
+
+
+def _start_scheduler() -> None:
+    global _scheduler_thread, _scheduler_stop_event
+    if _scheduler_thread and _scheduler_thread.is_alive():
+        return
+    _scheduler_stop_event = threading.Event()
+    _scheduler_thread = threading.Thread(
+        target=_scheduler_loop,
+        args=(_scheduler_stop_event,),
+        name="schedule-worker",
+        daemon=True,
+    )
+    _scheduler_thread.start()
+
+
+def _stop_scheduler() -> None:
+    global _scheduler_thread, _scheduler_stop_event
+    if _scheduler_stop_event:
+        _scheduler_stop_event.set()
+    if _scheduler_thread:
+        _scheduler_thread.join(timeout=5)
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     models.Base.metadata.create_all(bind=engine)
+    _start_scheduler()
+
+
+@app.on_event("shutdown")
+def on_shutdown() -> None:
+    _stop_scheduler()
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -337,81 +590,141 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
 
 @app.post("/api/send")
 def send_notification(payload: schemas.SendNotification, db: Session = Depends(get_db)) -> dict:
-    message = crud.create_message(db, payload.title, payload.body, settings.default_source)
+    send_fcm = True if payload.send_fcm is None else bool(payload.send_fcm)
+    if not payload.send_lan and not send_fcm:
+        raise HTTPException(status_code=400, detail="Debe habilitar LAN, FCM o ambos")
 
-    clean_topics = _clean_topics(payload.topics)
-    if not clean_topics:
-        clean_topics = [settings.fcm_topic_students]
-
-    lan_result = {"status": "skipped", "detail": "sendLAN false"}
-    if payload.send_lan:
-        if settings.enable_lan:
-            lan_payload = {
-                "messageId": message.message_id,
-                "title": payload.title,
-                "body": payload.body,
-                "source": settings.default_source,
-            }
-            lan_results = []
-            ports = _lan_ports_for_topics(clean_topics)
-            for port in ports:
-                try:
-                    result = lan.send_broadcast(
-                        lan_payload,
-                        settings.broadcast_address,
-                        port,
-                        settings.lan_retries,
-                        settings.lan_retry_delay_ms,
-                    )
-                except Exception as exc:
-                    result = {"status": "error", "detail": str(exc), "port": port}
-                lan_results.append(result)
-            if lan_results:
-                has_error = any(item.get("status") == "error" for item in lan_results)
-                has_success = any(item.get("status") == "success" for item in lan_results)
-                status = "success"
-                if has_error and has_success:
-                    status = "partial"
-                elif has_error and not has_success:
-                    status = "error"
-                lan_result = {"status": status, "targets": lan_results}
-                if len(lan_results) == 1:
-                    lan_result.update(lan_results[0])
-            else:
-                lan_result = {"status": "skipped", "detail": "No LAN ports resolved"}
-        else:
-            lan_result = {"status": "skipped", "detail": "LAN disabled"}
-
-    fcm_result = None
-    if settings.enable_fcm:
-        try:
-            fcm_result = fcm.send_notification_to_topics(
-                payload.title,
-                payload.body,
-                message.message_id,
-                settings.default_source,
-                clean_topics,
-                settings.firebase_credentials_path,
-            )
-        except Exception as exc:  # pragma: no cover - external dependency
-            fcm_result = {"status": "error", "detail": str(exc)}
-    else:
-        fcm_result = {"status": "skipped", "detail": "FCM disabled"}
-
-    status = "success"
-    if lan_result and lan_result.get("status") in {"error", "partial"}:
-        status = "partial"
-    if fcm_result and fcm_result.get("status") == "error":
-        status = "partial"
+    result = _send_notification(
+        db,
+        payload.title,
+        payload.body,
+        payload.topics,
+        payload.send_lan,
+        send_fcm,
+        payload.lan_ports,
+    )
 
     return api_response(
-        status,
+        result["status"],
         "Notificacion procesada",
         {
-            "message_id": message.message_id,
-            "lan": lan_result,
-            "fcm": fcm_result,
+            "message_id": result["message_id"],
+            "lan": result["lan"],
+            "fcm": result["fcm"],
         },
+    )
+
+
+@app.post("/api/schedules")
+def create_schedule(payload: schemas.ScheduleNotification, db: Session = Depends(get_db)) -> dict:
+    send_fcm = True if payload.send_fcm is None else bool(payload.send_fcm)
+    if not payload.send_lan and not send_fcm:
+        raise HTTPException(status_code=400, detail="Debe habilitar LAN, FCM o ambos")
+
+    scheduled_for = _ensure_utc(payload.send_at)
+    grace_seconds = max(
+        settings.schedule_grace_seconds,
+        settings.schedule_poll_seconds * 2,
+    )
+    expires_at = scheduled_for + timedelta(seconds=grace_seconds)
+
+    if payload.send_all:
+        topics = [
+            settings.fcm_topic_students,
+            settings.fcm_topic_staff,
+            settings.fcm_topic_families,
+        ]
+        lan_ports = [
+            settings.lan_port_students,
+            settings.lan_port_staff,
+            settings.lan_port_families,
+        ]
+    else:
+        topics = _clean_topics(payload.topics)
+        if not topics:
+            topics = [settings.fcm_topic_students]
+        if send_fcm:
+            try:
+                topics = validate_topics(topics)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        lan_ports = _clean_lan_ports(payload.lan_ports)
+        if payload.send_lan and not lan_ports:
+            lan_ports = _lan_ports_for_topics(topics)
+
+    schedule = crud.create_scheduled_notification(
+        db,
+        payload.title.strip(),
+        payload.body.strip(),
+        scheduled_for,
+        expires_at,
+        topics,
+        lan_ports,
+        payload.send_lan,
+        send_fcm,
+    )
+    return api_response(
+        "success",
+        "Envio programado",
+        {"schedule": _schedule_to_dict(schedule)},
+    )
+
+
+@app.get("/api/schedules")
+def list_schedules(
+    status: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+) -> dict:
+    capped_limit = min(max(1, limit), 200)
+    items = crud.list_scheduled_notifications(db, status=status, limit=capped_limit, offset=offset)
+    return api_response(
+        "success",
+        "Envios programados",
+        {"items": [_schedule_to_dict(item) for item in items]},
+    )
+
+
+@app.get("/api/schedules/{schedule_id}")
+def get_schedule(schedule_id: int, db: Session = Depends(get_db)) -> dict:
+    schedule = crud.get_scheduled_notification(db, schedule_id)
+    if not schedule:
+        raise HTTPException(status_code=404, detail="Envio programado no encontrado")
+    return api_response(
+        "success",
+        "Envio programado",
+        {"schedule": _schedule_to_dict(schedule)},
+    )
+
+
+@app.delete("/api/schedules/{schedule_id}")
+def cancel_schedule(schedule_id: int, db: Session = Depends(get_db)) -> dict:
+    schedule = crud.get_scheduled_notification(db, schedule_id)
+    if not schedule:
+        raise HTTPException(status_code=404, detail="Envio programado no encontrado")
+    if schedule.status != models.SCHEDULE_STATUS_SCHEDULED:
+        raise HTTPException(
+            status_code=400,
+            detail="Solo se pueden cancelar envios en estado scheduled",
+        )
+    crud.cancel_schedule(db, schedule, utcnow())
+    return api_response(
+        "success",
+        "Envio programado cancelado",
+        {"schedule_id": schedule.id},
+    )
+
+
+@app.post("/api/schedules/cancel")
+def cancel_schedules(status: str = models.SCHEDULE_STATUS_SCHEDULED, db: Session = Depends(get_db)) -> dict:
+    if status != models.SCHEDULE_STATUS_SCHEDULED:
+        raise HTTPException(status_code=400, detail="Solo se permite cancelar envios scheduled")
+    count = crud.cancel_schedules_by_status(db, status, utcnow())
+    return api_response(
+        "success",
+        "Envios cancelados",
+        {"count": count},
     )
 
 

@@ -17,5 +17,9 @@
   "default_message": "Se requiere atencion inmediata en el punto de encuentro.",
   "enable_lan": true,
   "enable_fcm": true,
-  "default_source": "server"
+  "default_source": "server",
+  "api_base_url": "http://127.0.0.1:8000",
+  "schedule_poll_seconds": 5,
+  "schedule_grace_seconds": 60,
+  "schedule_max_batch": 25
 }

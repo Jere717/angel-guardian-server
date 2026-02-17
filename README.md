@@ -40,6 +40,7 @@ Copia `config.example.json` a `config.json` y edita según tu entorno:
 - `database_url`: conexión a PostgreSQL
 - `firebase_credentials_path`: credenciales FCM (JSON)
 - `broadcast_address`: `auto` para detectar broadcast
+- `api_base_url`: URL de la API usada por la GUI para programar envios
 
 Ejemplo mínimo:
 
@@ -144,6 +145,69 @@ http://<IP_DEL_SERVIDOR>:8000/docs
 
 ---
 
+## Envios programados
+
+La API permite programar notificaciones que se guardan en la base y se procesan en segundo plano.
+Si el servidor estuvo apagado y la hora programada queda fuera de la ventana de gracia, el envio
+se marca como **expirado** (no se envia).
+No hay expiracion por mensaje: la ventana de gracia es global.
+
+Estados posibles: `scheduled`, `sending`, `sent`, `expired`, `failed`, `cancelled`.
+
+Nota: los envios programados se procesan cuando la API esta en ejecucion.
+
+Si usas la GUI para programar, ajusta `api_base_url` en `config.json`
+o la variable `SAE_API_BASE_URL` para que apunte a la API correcta.
+
+En la GUI ahora hay un panel para programar fecha/hora y ver el historial de envios.
+
+### Endpoints
+
+- `POST /api/schedules` Crear envio programado.
+- `GET /api/schedules` Listar envios programados (con historial).
+- `GET /api/schedules/{id}` Ver detalle.
+- `DELETE /api/schedules/{id}` Cancelar (solo estado `scheduled`).
+- `POST /api/schedules/cancel` Cancelar todos los `scheduled`.
+
+Payload basico:
+
+```json
+{
+  "title": "Simulacro",
+  "body": "Evacuar por salida principal",
+  "sendAt": "2026-02-17T14:30:00Z",
+  "topics": ["school_alerts"],
+  "sendLAN": true,
+  "sendFCM": true
+}
+```
+
+`sendAt` debe ser ISO 8601 con zona horaria; si es naive se asume UTC.
+
+Para enviar a todos:
+
+```json
+{
+  "title": "Alerta general",
+  "body": "Mensaje para todos",
+  "sendAt": "2026-02-17T15:00:00Z",
+  "sendAll": true,
+  "sendLAN": true,
+  "sendFCM": true
+}
+```
+
+Opcionalmente podes definir `lanPorts`.
+La ventana de gracia es global y se controla con `SCHEDULE_GRACE_SECONDS`.
+
+### Variables de entorno (API)
+
+```
+SCHEDULE_POLL_SECONDS=5
+SCHEDULE_GRACE_SECONDS=60
+SCHEDULE_MAX_BATCH=25
+```
+
 ## Uso en la misma PC
 
 - Servidor + Activador en la misma PC:
@@ -188,4 +252,3 @@ ip a | rg "inet "
 
 - FCM requiere credenciales válidas.
 - LAN usa broadcast detectado automáticamente (`broadcast_address = auto`).
-

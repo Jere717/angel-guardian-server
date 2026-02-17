@@ -3,12 +3,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import uuid
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func, JSON
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 class Base(DeclarativeBase):
     pass
+
+
+SCHEDULE_STATUS_SCHEDULED = "scheduled"
+SCHEDULE_STATUS_SENDING = "sending"
+SCHEDULE_STATUS_SENT = "sent"
+SCHEDULE_STATUS_EXPIRED = "expired"
+SCHEDULE_STATUS_FAILED = "failed"
+SCHEDULE_STATUS_CANCELLED = "cancelled"
 
 
 class User(Base):
@@ -70,6 +78,29 @@ class Read(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
     message_id: Mapped[str] = mapped_column(String(40), nullable=False)
     read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ScheduledNotification(Base):
+    __tablename__ = "scheduled_notifications"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    topics: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    lan_ports: Mapped[list[int]] = mapped_column(JSON, nullable=False, default=list)
+    send_lan: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    send_fcm: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default=SCHEDULE_STATUS_SCHEDULED)
+    scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    sending_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    message_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 @dataclass(frozen=True)
