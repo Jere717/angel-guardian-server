@@ -8,6 +8,7 @@ import os
 import random
 import re
 import string
+import sys
 from typing import Optional, Tuple
 import socket
 import struct
@@ -70,8 +71,28 @@ def _parse_bool(value: Optional[str], default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
+def _resolve_base_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def get_default_config_path() -> str:
+    env_path = os.getenv("AG_CONFIG_PATH")
+    if env_path:
+        return env_path
+    base_dir = _resolve_base_dir()
+    candidate = base_dir / "config.json"
+    if candidate.exists():
+        return str(candidate)
+    cwd_candidate = Path("config.json")
+    if cwd_candidate.exists():
+        return str(cwd_candidate)
+    return str(candidate)
+
+
 def load_settings() -> Settings:
-    config_path = os.getenv("AG_CONFIG_PATH", DEFAULT_CONFIG_PATH)
+    config_path = get_default_config_path()
     data = _read_config(config_path)
 
     database_url = os.getenv("DATABASE_URL", data.get("database_url", DEFAULT_DATABASE_URL))

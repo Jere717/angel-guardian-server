@@ -11,6 +11,7 @@ import uvicorn
 from app.config import load_config
 from app.logging_utils import configure_logging
 from app.ui.gui import run_gui
+from app.utils import get_default_config_path
 
 
 logger = logging.getLogger(__name__)
@@ -25,7 +26,7 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument(
         "--config",
-        default=os.getenv("AG_CONFIG_PATH", "config.json"),
+        default=get_default_config_path(),
         help="Ruta de configuracion",
     )
     parser.add_argument("--host", default=os.getenv("HOST", "0.0.0.0"), help="Host API")
