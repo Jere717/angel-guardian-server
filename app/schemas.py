@@ -40,7 +40,7 @@ class ActivationCreated(BaseModel):
 
 
 class ActivationRequest(BaseModel):
-    user_id: int
+    dni: str = Field(..., min_length=6, max_length=32)
     code: str = Field(..., min_length=4, max_length=32)
     device_uuid: str = Field(..., min_length=4, max_length=120)
     fcm_token: str = Field(..., min_length=6, max_length=512)

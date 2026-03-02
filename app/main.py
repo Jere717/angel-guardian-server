@@ -485,9 +485,11 @@ def create_activation(user_id: int, db: Session = Depends(get_db)) -> dict:
     user = crud.get_user(db, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    if not user.dni:
+        raise HTTPException(status_code=400, detail="Usuario sin DNI")
 
     activation = crud.create_activation(db, user_id)
-    qr_data = f"angelguardian://activate?user={user_id}&code={activation.code}"
+    qr_data = f"angelguardian://activate?dni={user.dni}&code={activation.code}"
     return api_response(
         "success",
         "Codigo de activacion generado",
@@ -531,11 +533,11 @@ def get_user_status(user_id: int, db: Session = Depends(get_db)) -> dict:
 
 @app.post("/api/activate")
 def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(get_db)) -> dict:
-    user = crud.get_user(db, payload.user_id)
+    user = crud.get_user_by_dni(db, payload.dni)
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
 
-    activation = crud.get_activation(db, payload.user_id, payload.code)
+    activation = crud.get_activation(db, user.id, payload.code)
     if not activation:
         raise HTTPException(status_code=400, detail="Codigo de activacion invalido")
     if activation.used:
@@ -547,7 +549,7 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
         raise HTTPException(status_code=400, detail="Codigo de activacion expirado")
 
     crud.mark_activation_used(db, activation)
-    device = crud.upsert_device(db, payload.user_id, payload.device_uuid, payload.fcm_token)
+    device = crud.upsert_device(db, user.id, payload.device_uuid, payload.fcm_token)
 
     topics = [_topic_for_role(user.role)]
     cleanup_topics = [
