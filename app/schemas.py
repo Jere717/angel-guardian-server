@@ -65,6 +65,20 @@ class SendResult(BaseModel):
     message_id: str
 
 
+class TriggerAlertContent(BaseModel):
+    title: str = Field(..., min_length=1, max_length=160)
+    message: str = Field(..., min_length=1)
+    event_id: Optional[str] = Field(default=None, alias="eventId")
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class TriggerAlertRequest(BaseModel):
+    auth_token: Optional[str] = Field(default=None, min_length=4, max_length=128)
+    targets: List[str] = Field(..., min_length=1)
+    modes: List[str] = Field(..., min_length=1)
+    alert: TriggerAlertContent
+
+
 class ReadRequest(BaseModel):
     device_uuid: str = Field(..., min_length=4, max_length=120)
     message_id: str = Field(..., min_length=4, max_length=40)

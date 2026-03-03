@@ -4,7 +4,7 @@ import logging
 import threading
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from collections.abc import Generator
@@ -92,6 +92,105 @@ def _clean_lan_ports(ports: list[int]) -> list[int]:
     return unique
 
 
+def _normalize_targets(targets: list[str]) -> list[str]:
+    aliases = {
+        "students": "students",
+        "student": "students",
+        "staff": "staff",
+        "families": "families",
+        "family": "families",
+        "familia": "families",
+        "familias": "families",
+    }
+    unique: list[str] = []
+    for target in targets or []:
+        normalized = (target or "").strip().lower()
+        if not normalized:
+            continue
+        canonical = aliases.get(normalized)
+        if not canonical:
+            raise HTTPException(status_code=400, detail=f"Target invalido: {target}")
+        if canonical not in unique:
+            unique.append(canonical)
+    if not unique:
+        raise HTTPException(status_code=400, detail="Targets vacios o invalidos")
+    return unique
+
+
+def _normalize_modes(modes: list[str]) -> set[str]:
+    aliases = {"lan": "lan", "fcm": "fcm"}
+    normalized_modes: set[str] = set()
+    for mode in modes or []:
+        normalized = (mode or "").strip().lower()
+        if not normalized:
+            continue
+        canonical = aliases.get(normalized)
+        if not canonical:
+            raise HTTPException(status_code=400, detail=f"Modo invalido: {mode}")
+        normalized_modes.add(canonical)
+    if not normalized_modes:
+        raise HTTPException(status_code=400, detail="Modos vacios o invalidos")
+    return normalized_modes
+
+
+def _resolve_gateway_channels(
+    targets: list[str],
+    modes: set[str],
+) -> tuple[list[str], list[int], bool, bool]:
+    send_lan = "lan" in modes
+    send_fcm = "fcm" in modes
+    if not send_lan and not send_fcm:
+        raise HTTPException(status_code=400, detail="Debe habilitar LAN, FCM o ambos")
+
+    mapping = {
+        "students": (settings.fcm_topic_students, settings.lan_port_students),
+        "staff": (settings.fcm_topic_staff, settings.lan_port_staff),
+        "families": (settings.fcm_topic_families, settings.lan_port_families),
+    }
+    topics: list[str] = []
+    ports: list[int] = []
+    for target in targets:
+        topic, port = mapping.get(target, (settings.fcm_topic_students, settings.lan_port_students))
+        if send_fcm and topic not in topics:
+            topics.append(topic)
+        if send_lan and port not in ports:
+            ports.append(port)
+
+    if send_fcm:
+        try:
+            topics = validate_topics(topics)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    if send_lan:
+        ports = _clean_lan_ports(ports)
+
+    return topics, ports, send_lan, send_fcm
+
+
+def _extract_auth_token(request: Request, payload: schemas.TriggerAlertRequest) -> str | None:
+    header_token = request.headers.get("x-auth-token") or request.headers.get("x-gatillador-token")
+    auth_header = request.headers.get("authorization")
+    token = payload.auth_token or header_token
+    if not token and auth_header:
+        scheme, _, value = auth_header.partition(" ")
+        if scheme.lower() == "bearer" and value.strip():
+            token = value.strip()
+    return token
+
+
+def _require_trigger_auth(token: str | None) -> str:
+    configured = (settings.trigger_auth_token or "").strip()
+    if not configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Token de autenticacion no configurado",
+        )
+    if not token or token.strip() != configured:
+        raise HTTPException(status_code=401, detail="Credenciales invalidas")
+    return token.strip()
+
+
 def _schedule_to_dict(schedule: models.ScheduledNotification) -> dict:
     return {
         "schedule_id": schedule.id,
@@ -125,6 +224,7 @@ def _send_notification(
     send_lan: bool,
     send_fcm: bool,
     lan_ports: list[int] | None = None,
+    event_id: str | None = None,
 ) -> dict:
     if not send_lan and not send_fcm:
         return {"status": "error", "detail": "No hay canales habilitados para el envio"}
@@ -144,6 +244,10 @@ def _send_notification(
                 "body": body,
                 "source": settings.default_source,
             }
+            if event_id:
+                lan_payload["eventId"] = models.build_channel_event_id(event_id, "lan")
+                lan_payload["correlationId"] = event_id
+                lan_payload["channel"] = "LAN"
             lan_results = []
             ports = _clean_lan_ports(lan_ports or []) if lan_ports else _lan_ports_for_topics(clean_topics)
             for port in ports:
@@ -178,6 +282,13 @@ def _send_notification(
         fcm_result = {"status": "skipped", "detail": "sendFCM false"}
     elif settings.enable_fcm:
         try:
+            extra_data = None
+            if event_id:
+                extra_data = {
+                    "eventId": models.build_channel_event_id(event_id, "fcm"),
+                    "correlationId": event_id,
+                    "channel": "FCM",
+                }
             fcm_result = fcm.send_notification_to_topics(
                 title,
                 body,
@@ -185,6 +296,7 @@ def _send_notification(
                 settings.default_source,
                 clean_topics,
                 settings.firebase_credentials_path,
+                extra_data=extra_data,
             )
         except Exception as exc:  # pragma: no cover - external dependency
             fcm_result = {"status": "error", "detail": str(exc)}
@@ -360,6 +472,85 @@ async def validation_exception_handler(_, exc: RequestValidationError) -> JSONRe
     return JSONResponse(
         status_code=422,
         content=api_response("error", "Validacion fallida", {"errors": exc.errors()}),
+    )
+
+
+@app.get("/api/v1/status")
+def gateway_status() -> dict:
+    return api_response(
+        "success",
+        "Servidor en linea",
+        {"server_time": isoformat_z(utcnow()), "version": app.version},
+    )
+
+
+@app.post("/api/v1/trigger_alert")
+def trigger_alert(
+    payload: schemas.TriggerAlertRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict:
+    token = _extract_auth_token(request, payload)
+    token = _require_trigger_auth(token)
+    trigger_user = (
+        request.headers.get("x-trigger-user")
+        or request.headers.get("x-gatillador-user")
+        or token
+    )
+
+    event_id = (payload.alert.event_id or "").strip()
+    if not event_id:
+        event_id = models.generate_event_id()
+
+    title = payload.alert.title.strip()
+    body = payload.alert.message.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Titulo invalido")
+    if not body:
+        raise HTTPException(status_code=400, detail="Mensaje invalido")
+
+    targets = _normalize_targets(payload.targets)
+    modes = _normalize_modes(payload.modes)
+    topics, lan_ports, send_lan, send_fcm = _resolve_gateway_channels(targets, modes)
+
+    result = _send_notification(
+        db,
+        title,
+        body,
+        topics,
+        send_lan,
+        send_fcm,
+        lan_ports,
+        event_id=event_id,
+    )
+
+    timestamp = isoformat_z(utcnow())
+    lan_status = result.get("lan", {}).get("status")
+    fcm_status = result.get("fcm", {}).get("status")
+    logger.info(
+        "Gatillador=%s Evento=%s Hora=%s Targets=%s Modos=%s LAN=%s FCM=%s",
+        trigger_user,
+        event_id,
+        timestamp,
+        targets,
+        sorted([mode.upper() for mode in modes]),
+        lan_status,
+        fcm_status,
+    )
+
+    return api_response(
+        result["status"],
+        "Alerta procesada",
+        {
+            "event_id": event_id,
+            "message_id": result.get("message_id"),
+            "targets": targets,
+            "modes": sorted([mode.upper() for mode in modes]),
+            "lan_ports": lan_ports if send_lan else [],
+            "topics": topics if send_fcm else [],
+            "lan": result.get("lan"),
+            "fcm": result.get("fcm"),
+        },
     )
 
 

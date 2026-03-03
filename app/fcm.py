@@ -77,6 +77,7 @@ def send_notification_to_topics(
     source: str,
     topics: list[str],
     credentials_path: str,
+    extra_data: dict | None = None,
 ) -> dict:
     clean_topics = verify_topics(topics)
     if not clean_topics:
@@ -86,9 +87,15 @@ def send_notification_to_topics(
 
     responses = []
     for topic in clean_topics:
+        data_payload = {"messageId": str(message_id), "source": str(source)}
+        if extra_data:
+            for key, value in extra_data.items():
+                if value is None:
+                    continue
+                data_payload[str(key)] = str(value)
         message = messaging.Message(
             notification=messaging.Notification(title=title, body=body),
-            data={"messageId": message_id, "source": source},
+            data=data_payload,
             topic=topic,
         )
         response_id = messaging.send(message)

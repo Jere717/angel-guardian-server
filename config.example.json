@@ -18,6 +18,7 @@
   "enable_lan": true,
   "enable_fcm": true,
   "default_source": "server",
+  "trigger_auth_token": "Gatillador321",
   "api_base_url": "http://127.0.0.1:8000",
   "schedule_poll_seconds": 5,
   "schedule_grace_seconds": 60,

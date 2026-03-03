@@ -17,5 +17,6 @@
   "default_message": "Se requiere atencion inmediata en el punto de encuentro.",
   "enable_lan": true,
   "enable_fcm": true,
-  "default_source": "server"
+  "default_source": "server",
+  "trigger_auth_token": "Gatillador321"
 }

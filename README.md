@@ -41,6 +41,7 @@ Copia `config.example.json` a `config.json` y edita según tu entorno:
 - `firebase_credentials_path`: credenciales FCM (JSON)
 - `broadcast_address`: `auto` para detectar broadcast
 - `api_base_url`: URL de la API usada por la GUI para programar envios
+- `trigger_auth_token`: token para autorizar el gateway remoto (`/api/v1/trigger_alert`)
 
 Ejemplo mínimo:
 
@@ -62,6 +63,7 @@ LAN_PORT=5005
 BROADCAST_ADDRESS=auto
 ENABLE_FCM=true|false
 ENABLE_LAN=true|false
+TRIGGER_AUTH_TOKEN=...
 ```
 
 ---
@@ -141,6 +143,47 @@ API disponible en:
 
 ```
 http://<IP_DEL_SERVIDOR>:8000/docs
+```
+
+---
+
+## Gateway remoto (App Android)
+
+Endpoints:
+
+- `GET /api/v1/status` Estado del servidor.
+- `POST /api/v1/trigger_alert` Dispara una alerta (LAN/FCM) desde la app.
+
+Autenticación:
+
+- JSON: `auth_token`
+- Header: `X-Auth-Token` o `Authorization: Bearer <token>`
+
+Payload ejemplo:
+
+```json
+{
+  "auth_token": "Gatillador321",
+  "targets": ["students", "staff", "families"],
+  "modes": ["LAN", "FCM"],
+  "alert": {
+    "title": "Alerta de Emergencia",
+    "message": "Evacuación inmediata al punto de encuentro.",
+    "event_id": "EV-999"
+  }
+}
+```
+
+Mapping:
+
+- `students` -> LAN `5005`, FCM `school_alerts`
+- `staff` -> LAN `5006`, FCM `staff`
+- `families` -> LAN `5007`, FCM `familias`
+
+Si queres usar otro puerto (ej. `5000`):
+
+```bash
+python3 main.py --api --port 5000
 ```
 
 ---

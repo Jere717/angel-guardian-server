@@ -25,6 +25,7 @@ DEFAULT_CONFIG = {
     "enable_lan": True,
     "enable_fcm": True,
     "api_base_url": "http://127.0.0.1:8000",
+    "trigger_auth_token": "",
 }
 
 
@@ -46,6 +47,7 @@ class AppConfig:
     enable_lan: bool
     enable_fcm: bool
     api_base_url: str
+    trigger_auth_token: str
 
     @classmethod
     def from_dict(cls, data: dict) -> "AppConfig":
@@ -81,6 +83,7 @@ class AppConfig:
             enable_lan=bool(merged["enable_lan"]),
             enable_fcm=bool(merged["enable_fcm"]),
             api_base_url=api_base_url,
+            trigger_auth_token=str(merged.get("trigger_auth_token", "")),
         )
 
     def to_dict(self) -> dict:
@@ -103,6 +106,7 @@ class AppConfig:
             "enable_lan": self.enable_lan,
             "enable_fcm": self.enable_fcm,
             "api_base_url": self.api_base_url,
+            "trigger_auth_token": self.trigger_auth_token,
         }
 
 

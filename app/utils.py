@@ -50,6 +50,7 @@ class Settings:
     enable_lan: bool
     enable_fcm: bool
     default_source: str
+    trigger_auth_token: str
     schedule_poll_seconds: int
     schedule_grace_seconds: int
     schedule_max_batch: int
@@ -141,6 +142,11 @@ def load_settings() -> Settings:
     enable_lan = _parse_bool(os.getenv("ENABLE_LAN"), bool(data.get("enable_lan", True)))
     enable_fcm = _parse_bool(os.getenv("ENABLE_FCM"), bool(data.get("enable_fcm", True)))
     default_source = os.getenv("DEFAULT_SOURCE", data.get("default_source", "server"))
+    trigger_auth_token = (
+        os.getenv("TRIGGER_AUTH_TOKEN")
+        or os.getenv("GATILLADOR_AUTH_TOKEN")
+        or data.get("trigger_auth_token", "")
+    )
 
     schedule_poll_seconds = int(
         os.getenv(
@@ -176,6 +182,7 @@ def load_settings() -> Settings:
         enable_lan=enable_lan,
         enable_fcm=enable_fcm,
         default_source=str(default_source),
+        trigger_auth_token=str(trigger_auth_token),
         schedule_poll_seconds=max(1, int(schedule_poll_seconds)),
         schedule_grace_seconds=max(0, int(schedule_grace_seconds)),
         schedule_max_batch=max(1, int(schedule_max_batch)),
