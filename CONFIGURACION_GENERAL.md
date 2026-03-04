@@ -109,6 +109,10 @@ CREATE DATABASE angel_guardian OWNER angel_guardian_user;
 GRANT ALL PRIVILEGES ON DATABASE angel_guardian TO angel_guardian_user;
 ```
 
+### Importante (credenciales)
+El `database_url` en `config.json` **debe usar el mismo usuario y clave** que creaste en PostgreSQL en **esa PC**.  
+Si cambiaste usuario/clave o nombre de la BD, **actualiza `database_url`** para que coincida.
+
 > El servidor crea **tablas automaticamente**, pero **no crea la BD**.
 > Esto significa: **primero debes crear la BD**, luego ejecutas el servidor.
 > Si ejecutas el servidor sin BD creada, **la API no puede conectar y falla**.

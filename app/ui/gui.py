@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import tkinter as tk
+import tkinter.font as tkfont
 from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from urllib.error import HTTPError, URLError
@@ -17,6 +19,8 @@ from app.utils import resolve_broadcast_address_with_source
 
 TITLE_LIMIT = 38
 FCM_TOPIC_MAX_BYTES = 2048
+SCHEDULE_MAX_ITEMS = 30
+SCHEDULE_AUTO_REFRESH_SECONDS = 20
 
 
 class TkLogHandler(logging.Handler):
@@ -84,6 +88,7 @@ class AlertGui:
         self._last_title = ""
         self._last_message = ""
         self._schedule_tree = None
+        self._schedule_refresh_job = None
         self._action_buttons: list[ttk.Button] = []
         self._action_in_progress = False
         self._mouse_down = False
@@ -93,25 +98,56 @@ class AlertGui:
         self.root.title("Sistema de Alertas Escolares")
         self.root.minsize(980, 700)
 
+        available_fonts = set(tkfont.families(self.root))
+
+        def pick_font(candidates: list[str], fallback: str) -> str:
+            for name in candidates:
+                if name in available_fonts:
+                    return name
+            return fallback
+
+        display_font = pick_font(
+            ["Montserrat", "Fira Sans", "Source Sans 3", "Avenir Next", "Avenir", "Ubuntu", "Noto Sans"],
+            "Segoe UI",
+        )
+        body_font = pick_font(
+            ["Fira Sans", "Source Sans 3", "Montserrat", "Avenir Next", "Avenir", "Ubuntu", "Noto Sans"],
+            "Segoe UI",
+        )
+        mono_font = pick_font(
+            ["JetBrains Mono", "Fira Code", "Cascadia Mono", "Consolas", "Courier New"],
+            "Consolas",
+        )
+
+        self.fonts = {
+            "display": (display_font, 20, "bold"),
+            "title": (display_font, 14, "bold"),
+            "section": (display_font, 12, "bold"),
+            "body": (body_font, 10),
+            "body_bold": (body_font, 10, "bold"),
+            "small": (body_font, 9),
+            "mono": (mono_font, 9),
+        }
+
         self.colors = {
-            "bg": "#F5F1EA",
+            "bg": "#F2EFEA",
             "card": "#FFFFFF",
-            "accent": "#0F4C5C",
-            "accent_dark": "#0B3B45",
-            "text": "#1B1B1B",
+            "accent": "#1E2A5A",
+            "accent_dark": "#162047",
+            "text": "#0E1116",
             "muted": "#5B6472",
-            "border": "#E3E1DC",
-            "staff": "#C62828",
-            "staff_dark": "#8E1B1B",
-            "staff_light": "#FDECEA",
-            "students": "#2E7D32",
-            "students_dark": "#1B5E20",
-            "students_light": "#E8F5E9",
-            "families": "#1E88E5",
-            "families_dark": "#1565C0",
-            "families_light": "#E3F2FD",
-            "all": "#5B6472",
-            "all_dark": "#434A56",
+            "border": "#E2DDD3",
+            "staff": "#C73E1D",
+            "staff_dark": "#9F2F16",
+            "staff_light": "#FFF2EC",
+            "students": "#1D6F42",
+            "students_dark": "#145231",
+            "students_light": "#ECF8F1",
+            "families": "#1A67B0",
+            "families_dark": "#144F86",
+            "families_light": "#EAF2FB",
+            "all": "#3A3F4B",
+            "all_dark": "#2B2F38",
         }
 
         style = ttk.Style()
@@ -119,18 +155,40 @@ class AlertGui:
 
         style.configure("Main.TFrame", background=self.colors["bg"])
         style.configure("Card.TFrame", background=self.colors["card"])
-        style.configure("Section.TLabel", background=self.colors["card"], foreground=self.colors["text"], font=("Segoe UI Semibold", 12))
-        style.configure("Muted.TLabel", background=self.colors["card"], foreground=self.colors["muted"], font=("Segoe UI", 9))
-        style.configure("TLabel", background=self.colors["card"], foreground=self.colors["text"], font=("Segoe UI", 10))
-        style.configure("TEntry", fieldbackground="#FFFFFF")
-        style.configure("TCheckbutton", background=self.colors["card"], foreground=self.colors["text"], font=("Segoe UI", 10))
-        style.configure("Accent.TButton", background=self.colors["accent"], foreground="#FFFFFF", font=("Segoe UI Semibold", 10))
+        style.configure(
+            "Section.TLabel",
+            background=self.colors["card"],
+            foreground=self.colors["text"],
+            font=self.fonts["section"],
+        )
+        style.configure(
+            "Muted.TLabel",
+            background=self.colors["card"],
+            foreground=self.colors["muted"],
+            font=self.fonts["small"],
+        )
+        style.configure("TLabel", background=self.colors["card"], foreground=self.colors["text"], font=self.fonts["body"])
+        style.configure("TEntry", fieldbackground="#FFFFFF", foreground=self.colors["text"])
+        style.configure("TCheckbutton", background=self.colors["card"], foreground=self.colors["text"], font=self.fonts["body"])
+        style.configure(
+            "Accent.TButton",
+            background=self.colors["accent"],
+            foreground="#FFFFFF",
+            font=self.fonts["body_bold"],
+            padding=(12, 6),
+        )
         style.map(
             "Accent.TButton",
             background=[("active", self.colors["accent_dark"]), ("!active", self.colors["accent"])],
             foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
         )
-        style.configure("Ghost.TButton", background=self.colors["card"], foreground=self.colors["accent"], font=("Segoe UI Semibold", 10))
+        style.configure(
+            "Ghost.TButton",
+            background=self.colors["card"],
+            foreground=self.colors["accent"],
+            font=self.fonts["body_bold"],
+            padding=(10, 5),
+        )
         style.configure("StaffCard.TFrame", background=self.colors["staff_light"])
         style.configure("StudentCard.TFrame", background=self.colors["students_light"])
         style.configure("FamilyCard.TFrame", background=self.colors["families_light"])
@@ -138,43 +196,44 @@ class AlertGui:
             "StaffBody.TLabel",
             background=self.colors["staff_light"],
             foreground=self.colors["text"],
-            font=("Segoe UI", 10),
+            font=self.fonts["body"],
         )
         style.configure(
             "StudentBody.TLabel",
             background=self.colors["students_light"],
             foreground=self.colors["text"],
-            font=("Segoe UI", 10),
+            font=self.fonts["body"],
         )
         style.configure(
             "FamilyBody.TLabel",
             background=self.colors["families_light"],
             foreground=self.colors["text"],
-            font=("Segoe UI", 10),
+            font=self.fonts["body"],
         )
         style.configure(
             "StaffHeader.TLabel",
             background=self.colors["staff"],
             foreground="#FFFFFF",
-            font=("Segoe UI Semibold", 10),
+            font=self.fonts["body_bold"],
         )
         style.configure(
             "StudentHeader.TLabel",
             background=self.colors["students"],
             foreground="#FFFFFF",
-            font=("Segoe UI Semibold", 10),
+            font=self.fonts["body_bold"],
         )
         style.configure(
             "FamilyHeader.TLabel",
             background=self.colors["families"],
             foreground="#FFFFFF",
-            font=("Segoe UI Semibold", 10),
+            font=self.fonts["body_bold"],
         )
         style.configure(
             "Staff.TButton",
             background=self.colors["staff"],
             foreground="#FFFFFF",
-            font=("Segoe UI Semibold", 10),
+            font=self.fonts["body_bold"],
+            padding=(10, 5),
         )
         style.map(
             "Staff.TButton",
@@ -185,7 +244,8 @@ class AlertGui:
             "Student.TButton",
             background=self.colors["students"],
             foreground="#FFFFFF",
-            font=("Segoe UI Semibold", 10),
+            font=self.fonts["body_bold"],
+            padding=(10, 5),
         )
         style.map(
             "Student.TButton",
@@ -196,7 +256,8 @@ class AlertGui:
             "Family.TButton",
             background=self.colors["families"],
             foreground="#FFFFFF",
-            font=("Segoe UI Semibold", 10),
+            font=self.fonts["body_bold"],
+            padding=(10, 5),
         )
         style.map(
             "Family.TButton",
@@ -207,12 +268,58 @@ class AlertGui:
             "All.TButton",
             background=self.colors["all"],
             foreground="#FFFFFF",
-            font=("Segoe UI Semibold", 10),
+            font=self.fonts["body_bold"],
+            padding=(12, 6),
         )
         style.map(
             "All.TButton",
             background=[("active", self.colors["all_dark"]), ("!active", self.colors["all"])],
             foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
+        )
+        style.configure(
+            "ModeOn.TButton",
+            background=self.colors["students_light"],
+            foreground=self.colors["students_dark"],
+            font=self.fonts["body_bold"],
+            padding=(10, 6),
+        )
+        style.map(
+            "ModeOn.TButton",
+            background=[("active", self.colors["students_light"]), ("!active", self.colors["students_light"])],
+            foreground=[("active", self.colors["students_dark"]), ("!active", self.colors["students_dark"])],
+        )
+        style.configure(
+            "ModeOff.TButton",
+            background="#ECEFF3",
+            foreground="#7A8699",
+            font=self.fonts["body_bold"],
+            padding=(10, 6),
+        )
+        style.map(
+            "ModeOff.TButton",
+            background=[("active", "#E1E6ED"), ("!active", "#ECEFF3")],
+            foreground=[("active", "#6B7687"), ("!active", "#7A8699")],
+        )
+        style.configure(
+            "Treeview",
+            background="#FFFFFF",
+            fieldbackground="#FFFFFF",
+            foreground=self.colors["text"],
+            rowheight=26,
+            font=self.fonts["small"],
+            borderwidth=0,
+        )
+        style.configure(
+            "Treeview.Heading",
+            background=self.colors["bg"],
+            foreground=self.colors["accent"],
+            font=self.fonts["body_bold"],
+            relief="flat",
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", self.colors["accent"])],
+            foreground=[("selected", "#FFFFFF")],
         )
 
         self.root.configure(background=self.colors["bg"])
@@ -303,23 +410,42 @@ class AlertGui:
             self._set_action_buttons_state("normal")
 
     def _build_left(self, frame: ttk.Frame) -> None:
-        ttk.Label(frame, text="Detalles de la alerta", style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
-        ttk.Label(frame, text="Define el evento y el mensaje que se enviara.", style="Muted.TLabel").grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(0, 12)
+        ttk.Label(frame, text="Detalles de la alerta", style="Section.TLabel").grid(
+            row=0, column=0, columnspan=3, sticky="w"
         )
+        ttk.Label(
+            frame,
+            text="Define el evento y el mensaje que se enviara.",
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 12))
 
-        ttk.Label(frame, text="Event ID").grid(row=2, column=0, sticky="w")
-        event_entry = ttk.Entry(frame, textvariable=self.event_id_var)
-        event_entry.grid(row=3, column=0, sticky="ew", padx=(0, 8))
-        ttk.Button(frame, text="Generar", style="Ghost.TButton", command=self._generate_event_id).grid(
-            row=3, column=1, sticky="ew"
+        event_row = ttk.Frame(frame, style="Card.TFrame")
+        event_row.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        ttk.Label(event_row, text="Event ID").grid(row=0, column=0, sticky="w")
+        event_entry = ttk.Entry(event_row, textvariable=self.event_id_var)
+        event_entry.grid(row=1, column=0, sticky="ew", padx=(0, 8))
+        ttk.Button(event_row, text="Generar", style="Ghost.TButton", command=self._generate_event_id).grid(
+            row=1, column=1, sticky="ew"
+        )
+        ttk.Label(
+            event_row,
+            text="Se usa para correlacionar el envio. Si queda vacio se genera automaticamente.",
+            style="Muted.TLabel",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        event_row.columnconfigure(0, weight=1)
+
+        ttk.Separator(frame, orient="horizontal").grid(
+            row=3, column=0, columnspan=3, sticky="ew", pady=(0, 12)
         )
 
         title_header = ttk.Frame(frame, style="Card.TFrame")
-        title_header.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        title_header.grid(row=4, column=0, columnspan=3, sticky="ew")
         ttk.Label(title_header, text="Titulo").pack(side="left")
         self.title_count_label = ttk.Label(title_header, text=f"{0}/{TITLE_LIMIT}", style="Muted.TLabel")
         self.title_count_label.pack(side="right")
+
+        self.title_entry = ttk.Entry(frame, textvariable=self.title_var)
+        self.title_entry.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(6, 0))
 
         self.use_default_title_check = ttk.Checkbutton(
             frame,
@@ -327,42 +453,46 @@ class AlertGui:
             variable=self.use_default_title_var,
             command=self._toggle_title,
         )
-        self.use_default_title_check.grid(row=5, column=0, columnspan=2, sticky="w")
+        self.use_default_title_check.grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-        self.title_entry = ttk.Entry(frame, textvariable=self.title_var)
-        self.title_entry.grid(row=6, column=0, columnspan=2, sticky="ew")
+        ttk.Separator(frame, orient="horizontal").grid(
+            row=7, column=0, columnspan=3, sticky="ew", pady=(12, 12)
+        )
 
-        ttk.Label(frame, text="Mensaje").grid(row=7, column=0, columnspan=2, sticky="w", pady=(12, 0))
+        message_header = ttk.Frame(frame, style="Card.TFrame")
+        message_header.grid(row=8, column=0, columnspan=3, sticky="ew")
+        ttk.Label(message_header, text="Mensaje").pack(side="left")
+        ttk.Button(
+            message_header,
+            text="Limpiar",
+            style="Ghost.TButton",
+            command=self._clear_message,
+        ).pack(side="right")
+
         self.message_text = scrolledtext.ScrolledText(
             frame,
-            height=8,
+            height=9,
             wrap="word",
-            font=("Segoe UI", 10),
+            font=self.fonts["body"],
             relief="solid",
             borderwidth=1,
         )
-        self.message_text.grid(row=8, column=0, columnspan=2, sticky="nsew", pady=(0, 8))
+        self.message_text.grid(row=9, column=0, columnspan=3, sticky="nsew", pady=(6, 8))
         self.message_text.bind("<<Modified>>", self._on_message_change)
-
-        ttk.Button(
-            frame,
-            text="Limpiar mensaje",
-            style="Ghost.TButton",
-            command=self._clear_message,
-        ).grid(row=9, column=0, sticky="w", pady=(0, 6))
 
         self._payload_bytes_label = ttk.Label(
             frame,
             text="Total FCM (incluye '(FCM)'): 0/2048 bytes · 0 caracteres",
             style="Muted.TLabel",
         )
-        self._payload_bytes_label.grid(row=10, column=0, columnspan=2, sticky="w")
+        self._payload_bytes_label.grid(row=10, column=0, columnspan=3, sticky="w")
         self._limit_hint_label = ttk.Label(frame, text="", style="Muted.TLabel")
-        self._limit_hint_label.grid(row=11, column=0, columnspan=2, sticky="w")
+        self._limit_hint_label.grid(row=11, column=0, columnspan=3, sticky="w")
 
         frame.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=0)
-        frame.rowconfigure(8, weight=1)
+        frame.columnconfigure(2, weight=0)
+        frame.rowconfigure(9, weight=1)
 
         self.title_var.trace_add("write", self._on_title_change)
         self.event_id_var.trace_add("write", self._on_event_id_change)
@@ -430,7 +560,7 @@ class AlertGui:
             frame,
             text="Enviar a todos",
             style="All.TButton",
-            command=self._guard_action(self._send_alert_all),
+            command=self._send_alert_all,
         )
         send_all_button.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(12, 4))
         self._register_action_button(send_all_button)
@@ -503,7 +633,7 @@ class AlertGui:
             card,
             text="Enviar",
             style=role["button_style"],
-            command=self._guard_action(lambda key=role["key"]: self._send_alert_to_role(key)),
+            command=lambda key=role["key"]: self._send_alert_to_role(key),
         )
         send_button.pack(fill="x", pady=(10, 4))
         self._register_action_button(send_button)
@@ -523,7 +653,10 @@ class AlertGui:
             frame,
             height=8,
             wrap="word",
-            font=("Consolas", 9),
+            font=self.fonts["mono"],
+            background="#0E1116",
+            foreground="#E6EDF7",
+            insertbackground="#E6EDF7",
             relief="solid",
             borderwidth=1,
             state="disabled",
@@ -533,16 +666,24 @@ class AlertGui:
         frame.rowconfigure(1, weight=1)
 
     def _build_schedule_list(self, frame: ttk.Frame) -> None:
-        ttk.Label(frame, text="Envios programados", style="Section.TLabel").grid(
+        header = ttk.Frame(frame, style="Card.TFrame")
+        header.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Label(header, text="Envios programados", style="Section.TLabel").grid(
             row=0, column=0, sticky="w"
         )
-        control_frame = ttk.Frame(frame, style="Card.TFrame")
-        control_frame.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        ttk.Label(
+            header,
+            text=f"Ultimos {SCHEDULE_MAX_ITEMS} envios · Auto refresco cada {SCHEDULE_AUTO_REFRESH_SECONDS}s",
+            style="Muted.TLabel",
+        ).grid(row=0, column=1, sticky="e")
+        header.columnconfigure(0, weight=1)
 
-        ttk.Label(control_frame, text="Estado").pack(side="left")
+        filter_frame = ttk.Frame(frame, padding=8, style="Card.TFrame")
+        filter_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Label(filter_frame, text="Estado").pack(side="left")
         status_values = ["todos", "scheduled", "sending", "sent", "expired", "failed", "cancelled"]
         status_combo = ttk.Combobox(
-            control_frame,
+            filter_frame,
             textvariable=self.schedule_filter_var,
             values=status_values,
             state="readonly",
@@ -551,23 +692,25 @@ class AlertGui:
         status_combo.pack(side="left", padx=(6, 12))
         status_combo.bind("<<ComboboxSelected>>", lambda _event: self._refresh_schedules())
         ttk.Button(
-            control_frame,
+            filter_frame,
             text="Refrescar",
             style="Ghost.TButton",
             command=self._refresh_schedules,
         ).pack(side="left")
 
+        action_frame = ttk.Frame(frame, padding=8, style="Card.TFrame")
+        action_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         cancel_selected = ttk.Button(
-            control_frame,
+            action_frame,
             text="Cancelar seleccionado",
             style="Ghost.TButton",
             command=self._guard_action(self._cancel_selected_schedule),
         )
-        cancel_selected.pack(side="left", padx=(12, 0))
+        cancel_selected.pack(side="left")
         self._register_action_button(cancel_selected)
 
         cancel_all = ttk.Button(
-            control_frame,
+            action_frame,
             text="Cancelar todos",
             style="Ghost.TButton",
             command=self._guard_action(self._cancel_all_schedules),
@@ -575,8 +718,10 @@ class AlertGui:
         cancel_all.pack(side="left", padx=(6, 0))
         self._register_action_button(cancel_all)
 
+        ttk.Separator(frame, orient="horizontal").grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+
         columns = ("id", "status", "send_at", "targets", "title")
-        tree = ttk.Treeview(frame, columns=columns, show="headings", height=6)
+        tree = ttk.Treeview(frame, columns=columns, show="headings", height=8)
         tree.heading("id", text="ID")
         tree.heading("status", text="Estado")
         tree.heading("send_at", text="Enviar")
@@ -587,18 +732,18 @@ class AlertGui:
         tree.column("send_at", width=160, anchor="w")
         tree.column("targets", width=260, anchor="w")
         tree.column("title", width=240, anchor="w")
-        tree.grid(row=2, column=0, sticky="nsew", pady=(8, 0))
+        tree.grid(row=4, column=0, sticky="nsew", pady=(8, 0))
 
         scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scrollbar.set)
-        scrollbar.grid(row=2, column=1, sticky="ns", pady=(8, 0))
+        scrollbar.grid(row=4, column=1, sticky="ns", pady=(8, 0))
 
         tree.tag_configure("error", foreground=self.colors["staff"])
         tree.tag_configure("expired", foreground=self.colors["staff_dark"])
         tree.tag_configure("sent", foreground=self.colors["students_dark"])
 
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(2, weight=1)
+        frame.rowconfigure(4, weight=1)
 
         self._schedule_tree = tree
 
@@ -639,14 +784,36 @@ class AlertGui:
 
         return _wrapped
 
+    def _run_action_in_background(
+        self,
+        label: str,
+        worker,
+        on_done=None,
+    ) -> None:
+        if self._action_in_progress:
+            return
+        self._set_action_busy(True)
+
+        def task() -> None:
+            try:
+                worker()
+            except Exception:
+                logging.getLogger(__name__).exception("Error en %s", label)
+            finally:
+                if on_done:
+                    self.root.after(0, on_done)
+                self.root.after(0, lambda: self._set_action_busy(False))
+
+        threading.Thread(target=task, daemon=True).start()
+
     def _draw_header(self, event: tk.Event) -> None:
         canvas = self.header
         canvas.delete("all")
         width = event.width
         height = event.height
 
-        start_color = (232, 248, 248)
-        end_color = (245, 241, 234)
+        start_color = (18, 32, 52)
+        end_color = (19, 87, 84)
         for i in range(height):
             ratio = i / max(height - 1, 1)
             r = int(start_color[0] + (end_color[0] - start_color[0]) * ratio)
@@ -655,21 +822,24 @@ class AlertGui:
             color = f"#{r:02x}{g:02x}{b:02x}"
             canvas.create_line(0, i, width, i, fill=color)
 
+        canvas.create_oval(width - 220, -80, width + 80, 160, fill="#1B3D63", outline="")
+        canvas.create_oval(width - 140, 10, width + 140, 280, fill="#1F4C5A", outline="")
+
         canvas.create_text(
             24,
             40,
             text="Sistema de Alertas Escolares",
             anchor="w",
-            fill=self.colors["accent"],
-            font=("Segoe UI Semibold", 18),
+            fill="#FFFFFF",
+            font=self.fonts["display"],
         )
         canvas.create_text(
             24,
             68,
             text="Envios LAN y FCM con control centralizado",
             anchor="w",
-            fill=self.colors["muted"],
-            font=("Segoe UI", 10),
+            fill="#D6E2F0",
+            font=self.fonts["small"],
         )
 
     def _populate_from_config(self) -> None:
@@ -697,7 +867,8 @@ class AlertGui:
         self._toggle_fcm()
         self._toggle_title()
         self._set_schedule_in(5)
-        self._refresh_schedules(silent=True)
+        self.root.after(200, lambda: self._refresh_schedules(silent=True))
+        self._start_schedule_auto_refresh()
 
     def _generate_event_id(self) -> None:
         self._set_event_id(generate_event_id(), auto=True)
@@ -861,12 +1032,33 @@ class AlertGui:
         color = self.colors["staff"] if used_bytes > FCM_TOPIC_MAX_BYTES else self.colors["muted"]
         label.configure(foreground=color, text=text)
 
+    def _sync_mode_toggles(self) -> None:
+        if getattr(self, "lan_toggle", None):
+            if self.enable_lan_var.get():
+                self.lan_toggle.configure(text="LAN ACTIVO", style="ModeOn.TButton")
+            else:
+                self.lan_toggle.configure(text="LAN DESACTIVADO", style="ModeOff.TButton")
+        if getattr(self, "fcm_toggle", None):
+            if self.enable_fcm_var.get():
+                self.fcm_toggle.configure(text="FCM ACTIVO", style="ModeOn.TButton")
+            else:
+                self.fcm_toggle.configure(text="FCM DESACTIVADO", style="ModeOff.TButton")
+
+    def _toggle_lan_mode(self) -> None:
+        self.enable_lan_var.set(not self.enable_lan_var.get())
+        self._toggle_lan()
+
+    def _toggle_fcm_mode(self) -> None:
+        self.enable_fcm_var.set(not self.enable_fcm_var.get())
+        self._toggle_fcm()
+
     def _toggle_lan(self) -> None:
         state = "normal" if self.enable_lan_var.get() else "disabled"
         for widget in self._lan_port_entries:
             widget.configure(state=state)
         self._broadcast_entry.configure(state=state)
         self._update_detected_broadcast()
+        self._sync_mode_toggles()
 
     def _toggle_fcm(self) -> None:
         enabled = self.enable_fcm_var.get()
@@ -877,16 +1069,19 @@ class AlertGui:
             widget.configure(state=state)
         self._enforce_payload_limit()
         self._update_payload_bytes()
+        self._sync_mode_toggles()
 
     def _update_fcm_availability(self) -> None:
         sender = FcmSender(self.config.firebase_credentials_path, self.config.fcm_topic_students)
         if not sender.is_available():
             self.enable_fcm_var.set(False)
-            self.fcm_check.configure(state="disabled")
+            if getattr(self, "fcm_toggle", None):
+                self.fcm_toggle.configure(state="disabled")
             for widget in self._topic_entries:
                 widget.configure(state="disabled")
             self._credentials_entry.configure(state="disabled")
             self._browse_button.configure(state="disabled")
+            self._sync_mode_toggles()
 
     def _update_detected_broadcast(self, *_: object) -> None:
         if not self.enable_lan_var.get():
@@ -1091,34 +1286,16 @@ class AlertGui:
             parts.append(f"LAN: {text}")
         return " | ".join(parts) if parts else "Sin canales"
 
-    def _refresh_schedules(self, silent: bool = False) -> None:
+    def _build_schedule_query(self) -> str:
+        status_value = self.schedule_filter_var.get().strip().lower()
+        if status_value and status_value != "todos":
+            return f"?status={status_value}&limit={SCHEDULE_MAX_ITEMS}"
+        return f"?limit={SCHEDULE_MAX_ITEMS}"
+
+    def _render_schedule_items(self, items: list[dict]) -> None:
         tree = self._schedule_tree
         if tree is None:
             return
-
-        status_value = self.schedule_filter_var.get().strip().lower()
-        query = ""
-        if status_value and status_value != "todos":
-            query = f"?status={status_value}"
-        else:
-            query = "?limit=100"
-        if "limit=" not in query:
-            query = f"{query}&limit=100"
-
-        try:
-            response = self._api_request("GET", f"/api/schedules{query}")
-        except RuntimeError as exc:
-            logging.getLogger(__name__).warning("API: %s", exc)
-            if not silent:
-                messagebox.showerror("API", str(exc))
-            return
-
-        if response.get("status") != "success":
-            if not silent:
-                messagebox.showerror("API", response.get("message", "No se pudo obtener la lista"))
-            return
-
-        items = response.get("data", {}).get("items", [])
         for row in tree.get_children():
             tree.delete(row)
 
@@ -1137,6 +1314,49 @@ class AlertGui:
                 tree.insert("", "end", values=(schedule_id, status, send_at, targets, title), tags=(tag,))
             else:
                 tree.insert("", "end", values=(schedule_id, status, send_at, targets, title))
+
+    def _refresh_schedules(self, silent: bool = False) -> None:
+        query = self._build_schedule_query()
+
+        def task() -> None:
+            try:
+                response = self._api_request("GET", f"/api/schedules{query}")
+            except RuntimeError as exc:
+                logging.getLogger(__name__).warning("API: %s", exc)
+                if not silent:
+                    self.root.after(0, lambda: messagebox.showerror("API", str(exc)))
+                return
+
+            if response.get("status") != "success":
+                if not silent:
+                    message = response.get("message", "No se pudo obtener la lista")
+                    self.root.after(0, lambda: messagebox.showerror("API", message))
+                return
+
+            items = response.get("data", {}).get("items", [])
+            self.root.after(0, lambda: self._render_schedule_items(items))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _start_schedule_auto_refresh(self) -> None:
+        self._stop_schedule_auto_refresh()
+
+        def tick() -> None:
+            self._refresh_schedules(silent=True)
+            self._schedule_refresh_job = self.root.after(
+                SCHEDULE_AUTO_REFRESH_SECONDS * 1000,
+                tick,
+            )
+
+        self._schedule_refresh_job = self.root.after(400, tick)
+
+    def _stop_schedule_auto_refresh(self) -> None:
+        if self._schedule_refresh_job:
+            try:
+                self.root.after_cancel(self._schedule_refresh_job)
+            except tk.TclError:
+                pass
+            self._schedule_refresh_job = None
 
     def _cancel_selected_schedule(self) -> None:
         tree = self._schedule_tree
@@ -1270,6 +1490,8 @@ class AlertGui:
             self._set_event_id(generate_event_id(), auto=True)
 
     def _send_alert_to_role(self, role_key: str) -> None:
+        if self._action_in_progress:
+            return
         try:
             current_config = self._build_current_config()
         except ValueError:
@@ -1301,19 +1523,24 @@ class AlertGui:
                 current_config.lan_port_students,
             ),
         )
-        logging.getLogger(__name__).info("Iniciando envio de alertas para %s...", label)
-        results = dispatch_alert(
-            alert,
-            current_config,
-            send_lan=current_config.enable_lan,
-            send_fcm=current_config.enable_fcm,
-            topics=[topic],
-            lan_ports=[port],
-        )
-        logging.getLogger(__name__).info("Resultado de envio (%s): %s", label, results)
-        self._after_send()
+
+        def worker() -> None:
+            logging.getLogger(__name__).info("Iniciando envio de alertas para %s...", label)
+            results = dispatch_alert(
+                alert,
+                current_config,
+                send_lan=current_config.enable_lan,
+                send_fcm=current_config.enable_fcm,
+                topics=[topic],
+                lan_ports=[port],
+            )
+            logging.getLogger(__name__).info("Resultado de envio (%s): %s", label, results)
+
+        self._run_action_in_background(f"Envio {label}", worker, on_done=self._after_send)
 
     def _send_alert_all(self) -> None:
+        if self._action_in_progress:
+            return
         try:
             current_config = self._build_current_config()
         except ValueError:
@@ -1330,17 +1557,19 @@ class AlertGui:
             current_config.lan_port_staff,
             current_config.lan_port_families,
         ]
-        logging.getLogger(__name__).info("Iniciando envio de alertas para todos los roles...")
-        results = dispatch_alert(
-            alert,
-            current_config,
-            send_lan=current_config.enable_lan,
-            send_fcm=current_config.enable_fcm,
-            topics=topics,
-            lan_ports=ports,
-        )
-        logging.getLogger(__name__).info("Resultado de envio (todos): %s", results)
-        self._after_send()
+        def worker() -> None:
+            logging.getLogger(__name__).info("Iniciando envio de alertas para todos los roles...")
+            results = dispatch_alert(
+                alert,
+                current_config,
+                send_lan=current_config.enable_lan,
+                send_fcm=current_config.enable_fcm,
+                topics=topics,
+                lan_ports=ports,
+            )
+            logging.getLogger(__name__).info("Resultado de envio (todos): %s", results)
+
+        self._run_action_in_background("Envio todos", worker, on_done=self._after_send)
 
     def _send_alert(self) -> None:
         self._send_alert_to_role("students")
@@ -1371,43 +1600,80 @@ class AlertGui:
         self._browse_button = None
         self._broadcast_entry = None
         self._api_url_entry = None
+        self.lan_toggle = None
+        self.fcm_toggle = None
 
-        ttk.Label(frame, text="Canales y configuracion", style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
-        ttk.Label(frame, text="Controla LAN, FCM y credenciales.", style="Muted.TLabel").grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(0, 12)
+        ttk.Label(frame, text="Canales y configuracion", style="Section.TLabel").grid(
+            row=0, column=0, columnspan=3, sticky="w"
         )
+        ttk.Label(
+            frame,
+            text="Controla LAN, FCM y credenciales.",
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 12))
 
-        self.lan_check = ttk.Checkbutton(
-            frame, text="Enviar por LAN", variable=self.enable_lan_var, command=self._toggle_lan
+        lan_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        lan_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        ttk.Label(lan_frame, text="LAN", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(lan_frame, text="Envio local por broadcast.", style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
         )
-        self.lan_check.grid(row=2, column=0, columnspan=3, sticky="w")
-
-        ttk.Label(frame, text="Broadcast").grid(row=3, column=0, sticky="w", pady=(8, 0))
-        self._broadcast_entry = ttk.Entry(frame, textvariable=self.broadcast_var)
+        self.lan_toggle = ttk.Button(
+            lan_frame,
+            text="LAN DESACTIVADO",
+            style="ModeOff.TButton",
+            command=self._toggle_lan_mode,
+        )
+        self.lan_toggle.grid(row=2, column=0, columnspan=3, sticky="w")
+        ttk.Label(lan_frame, text="Broadcast").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self._broadcast_entry = ttk.Entry(lan_frame, textvariable=self.broadcast_var)
         self._broadcast_entry.grid(row=4, column=0, columnspan=3, sticky="ew")
-        ttk.Label(frame, textvariable=self.broadcast_detected_var, style="Muted.TLabel").grid(
+        ttk.Label(lan_frame, textvariable=self.broadcast_detected_var, style="Muted.TLabel").grid(
             row=5, column=0, columnspan=3, sticky="w", pady=(4, 0)
         )
+        lan_frame.columnconfigure(0, weight=1)
 
-        ttk.Label(frame, text="API URL (programados)").grid(row=6, column=0, sticky="w", pady=(8, 0))
-        self._api_url_entry = ttk.Entry(frame, textvariable=self.api_base_url_var)
-        self._api_url_entry.grid(row=7, column=0, columnspan=3, sticky="ew")
-
-        self.fcm_check = ttk.Checkbutton(
-            frame, text="Enviar por FCM", variable=self.enable_fcm_var, command=self._toggle_fcm
+        api_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        api_frame.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        ttk.Label(api_frame, text="API interna", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(api_frame, text="URL usada para programar envios.", style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
         )
-        self.fcm_check.grid(row=8, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        ttk.Label(api_frame, text="API URL").grid(row=2, column=0, sticky="w")
+        self._api_url_entry = ttk.Entry(api_frame, textvariable=self.api_base_url_var)
+        self._api_url_entry.grid(row=3, column=0, columnspan=3, sticky="ew")
+        api_frame.columnconfigure(0, weight=1)
 
-        ttk.Label(frame, text="Credenciales (JSON)").grid(row=9, column=0, sticky="w", pady=(8, 0))
-        self._credentials_entry = ttk.Entry(frame, textvariable=self.credentials_var)
-        self._credentials_entry.grid(row=10, column=0, columnspan=2, sticky="ew")
-        self._browse_button = ttk.Button(frame, text="Buscar", style="Ghost.TButton", command=self._browse_credentials)
-        self._browse_button.grid(row=10, column=2, sticky="ew", padx=(8, 0))
-        ttk.Button(frame, text="Guardar configuracion", style="Ghost.TButton", command=self._save_config).grid(
-            row=11, column=0, columnspan=3, sticky="ew", pady=(18, 6)
+        fcm_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        fcm_frame.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        ttk.Label(fcm_frame, text="FCM", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(fcm_frame, text="Envio remoto via Firebase.", style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
         )
-        ttk.Button(frame, text="Cargar configuracion", style="Ghost.TButton", command=self._load_config).grid(
-            row=12, column=0, columnspan=3, sticky="ew"
+        self.fcm_toggle = ttk.Button(
+            fcm_frame,
+            text="FCM DESACTIVADO",
+            style="ModeOff.TButton",
+            command=self._toggle_fcm_mode,
+        )
+        self.fcm_toggle.grid(row=2, column=0, columnspan=3, sticky="w")
+        ttk.Label(fcm_frame, text="Credenciales (JSON)").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self._credentials_entry = ttk.Entry(fcm_frame, textvariable=self.credentials_var)
+        self._credentials_entry.grid(row=4, column=0, columnspan=2, sticky="ew")
+        self._browse_button = ttk.Button(
+            fcm_frame, text="Buscar", style="Ghost.TButton", command=self._browse_credentials
+        )
+        self._browse_button.grid(row=4, column=2, sticky="ew", padx=(8, 0))
+        fcm_frame.columnconfigure(0, weight=1)
+        fcm_frame.columnconfigure(1, weight=1)
+
+        actions_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        actions_frame.grid(row=5, column=0, columnspan=3, sticky="ew")
+        ttk.Button(actions_frame, text="Guardar configuracion", style="Accent.TButton", command=self._save_config).pack(
+            side="left", fill="x", expand=True
+        )
+        ttk.Button(actions_frame, text="Cargar configuracion", style="Ghost.TButton", command=self._load_config).pack(
+            side="left", fill="x", expand=True, padx=(10, 0)
         )
 
         frame.columnconfigure(0, weight=1)
