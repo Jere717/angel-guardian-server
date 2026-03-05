@@ -88,6 +88,7 @@ class AlertGui:
         self._last_title = ""
         self._last_message = ""
         self._schedule_tree = None
+        self._schedule_scrollbar = None
         self._schedule_refresh_job = None
         self._action_buttons: list[ttk.Button] = []
         self._action_in_progress = False
@@ -387,10 +388,50 @@ class AlertGui:
         self.root.bind_all("<ButtonPress-1>", self._on_global_mouse_press, add="+")
         self.root.bind_all("<ButtonRelease-1>", self._on_global_mouse_release, add="+")
 
+    def _widget_under_pointer(self, event: tk.Event) -> tk.Widget | None:
+        x_root = getattr(event, "x_root", None)
+        y_root = getattr(event, "y_root", None)
+        if x_root is None or y_root is None:
+            return getattr(event, "widget", None)
+        try:
+            return self.root.winfo_containing(x_root, y_root)
+        except tk.TclError:
+            return getattr(event, "widget", None)
+
+    def _is_descendant(self, widget: tk.Widget | None, ancestor: tk.Widget) -> bool:
+        current = widget
+        while current is not None:
+            if current == ancestor:
+                return True
+            current = current.master
+        return False
+
+    def _scroll_treeview(self, tree: ttk.Treeview, event: tk.Event) -> None:
+        if getattr(event, "num", None) == 4:
+            tree.yview_scroll(-1, "units")
+        elif getattr(event, "num", None) == 5:
+            tree.yview_scroll(1, "units")
+        else:
+            delta = int(-1 * (event.delta / 120)) if event.delta else 0
+            if delta:
+                tree.yview_scroll(delta, "units")
+
     def _on_mousewheel(self, event: tk.Event) -> None:
         canvas = getattr(self, "_scroll_canvas", None)
         if canvas is None:
             return
+        target = self._widget_under_pointer(event)
+        schedule_tree = self._schedule_tree
+        if schedule_tree is not None:
+            if target and self._is_descendant(target, schedule_tree):
+                if not self._is_descendant(getattr(event, "widget", None), schedule_tree):
+                    self._scroll_treeview(schedule_tree, event)
+                return "break"
+            schedule_scrollbar = self._schedule_scrollbar
+            if schedule_scrollbar is not None and target and self._is_descendant(target, schedule_scrollbar):
+                if not self._is_descendant(getattr(event, "widget", None), schedule_tree):
+                    self._scroll_treeview(schedule_tree, event)
+                return "break"
         if getattr(event, "num", None) == 4:
             canvas.yview_scroll(-1, "units")
         elif getattr(event, "num", None) == 5:
@@ -746,6 +787,7 @@ class AlertGui:
         frame.rowconfigure(4, weight=1)
 
         self._schedule_tree = tree
+        self._schedule_scrollbar = scrollbar
 
     def _configure_logging(self) -> None:
         handler = TkLogHandler(self.log_text)
