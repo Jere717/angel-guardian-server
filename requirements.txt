@@ -6,3 +6,4 @@ pydantic
 firebase-admin
 auto-py-to-exe
 psutil
+requests

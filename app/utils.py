@@ -25,11 +25,14 @@ except Exception:  # pragma: no cover - optional dependency
 
 import ipaddress
 
-DEFAULT_DATABASE_URL = "postgresql+psycopg2://postgres:postgres@localhost:5432/angel_guardian"
+DEFAULT_DATABASE_URL = "postgresql+psycopg2://angel_guardian_user:angelguardian@localhost:5432/angel_guardian"
 DEFAULT_CONFIG_PATH = "config.json"
 DEFAULT_SCHEDULE_POLL_SECONDS = 5
 DEFAULT_SCHEDULE_GRACE_SECONDS = 60
 DEFAULT_SCHEDULE_MAX_BATCH = 25
+DEFAULT_HOSTING_SYNC_INTERVAL_SECONDS = 30
+DEFAULT_HOSTING_USER_STATUS_SYNC_INTERVAL_SECONDS = 900
+DEFAULT_MAX_DEVICES_PER_USER = 5
 
 TOPIC_PATTERN = re.compile(r"^[a-zA-Z0-9-_.~%]{1,900}$")
 
@@ -41,9 +44,9 @@ class Settings:
     fcm_topic_students: str
     fcm_topic_staff: str
     fcm_topic_families: str
-    lan_port_students: int
-    lan_port_staff: int
-    lan_port_families: int
+    lan_port_estudiante: int
+    lan_port_personal: int
+    lan_port_familiar: int
     broadcast_address: str
     lan_retries: int
     lan_retry_delay_ms: int
@@ -54,6 +57,12 @@ class Settings:
     schedule_poll_seconds: int
     schedule_grace_seconds: int
     schedule_max_batch: int
+    hosting_base_url: str = ""
+    hosting_api_key: str = ""
+    hosting_sync_interval_seconds: int = DEFAULT_HOSTING_SYNC_INTERVAL_SECONDS
+    hosting_sync_enabled: bool = False
+    hosting_user_status_sync_interval_seconds: int = DEFAULT_HOSTING_USER_STATUS_SYNC_INTERVAL_SECONDS
+    max_devices_per_user: int = DEFAULT_MAX_DEVICES_PER_USER
 
 
 def _read_config(path: str) -> dict:
@@ -101,36 +110,36 @@ def load_settings() -> Settings:
         "FIREBASE_CREDENTIALS_PATH",
         data.get("firebase_credentials_path", "firebase/serviceAccountKey.json"),
     )
-    legacy_topic = data.get("fcm_topic", "school_alerts")
+    legacy_topic = data.get("fcm_topic", "alerts_estudiante")
     fcm_topic_students = os.getenv(
         "FCM_TOPIC_STUDENTS",
-        data.get("fcm_topic_students", legacy_topic or "school_alerts"),
+        data.get("fcm_topic_students", legacy_topic or "alerts_estudiante"),
     )
     fcm_topic_staff = os.getenv(
         "FCM_TOPIC_STAFF",
-        data.get("fcm_topic_staff", "staff"),
+        data.get("fcm_topic_staff", "alerts_personal"),
     )
     fcm_topic_families = os.getenv(
         "FCM_TOPIC_FAMILIES",
-        data.get("fcm_topic_families", "familias"),
+        data.get("fcm_topic_families", "alerts_familia"),
     )
     legacy_port_raw = os.getenv("LAN_PORT", str(data.get("lan_port", 5005)))
     legacy_port = int(legacy_port_raw) if legacy_port_raw.isdigit() else 5005
-    lan_port_students_raw = os.getenv(
-        "LAN_PORT_STUDENTS",
-        str(data.get("lan_port_students", legacy_port)),
+    lan_port_estudiante_raw = os.getenv(
+        "LAN_PORT_ESTUDIANTE",
+        str(data.get("lan_port_estudiante", legacy_port)),
     )
-    lan_port_staff_raw = os.getenv(
-        "LAN_PORT_STAFF",
-        str(data.get("lan_port_staff", 5006)),
+    lan_port_personal_raw = os.getenv(
+        "LAN_PORT_PERSONAL",
+        str(data.get("lan_port_personal", 5006)),
     )
-    lan_port_families_raw = os.getenv(
-        "LAN_PORT_FAMILIES",
-        str(data.get("lan_port_families", 5007)),
+    lan_port_familiar_raw = os.getenv(
+        "LAN_PORT_FAMILIAR",
+        str(data.get("lan_port_familiar", 5007)),
     )
-    lan_port_students = int(lan_port_students_raw) if lan_port_students_raw.isdigit() else legacy_port
-    lan_port_staff = int(lan_port_staff_raw) if lan_port_staff_raw.isdigit() else legacy_port
-    lan_port_families = int(lan_port_families_raw) if lan_port_families_raw.isdigit() else legacy_port
+    lan_port_estudiante = int(lan_port_estudiante_raw) if lan_port_estudiante_raw.isdigit() else legacy_port
+    lan_port_personal = int(lan_port_personal_raw) if lan_port_personal_raw.isdigit() else legacy_port
+    lan_port_familiar = int(lan_port_familiar_raw) if lan_port_familiar_raw.isdigit() else legacy_port
     broadcast_address = os.getenv(
         "BROADCAST_ADDRESS",
         data.get("broadcast_address", "192.168.0.255"),
@@ -166,6 +175,41 @@ def load_settings() -> Settings:
             data.get("schedule_max_batch", DEFAULT_SCHEDULE_MAX_BATCH),
         )
     )
+    hosting_base_url = os.getenv(
+        "HOSTING_BASE_URL",
+        data.get("hosting_base_url", ""),
+    )
+    hosting_api_key = os.getenv(
+        "HOSTING_API_KEY",
+        data.get("hosting_api_key", ""),
+    )
+    hosting_sync_interval_seconds = int(
+        os.getenv(
+            "HOSTING_SYNC_INTERVAL_SECONDS",
+            data.get("hosting_sync_interval_seconds", DEFAULT_HOSTING_SYNC_INTERVAL_SECONDS),
+        )
+    )
+    hosting_sync_enabled = _parse_bool(
+        os.getenv("HOSTING_SYNC_ENABLED"),
+        bool(data.get("hosting_sync_enabled", False)),
+    )
+    hosting_user_status_sync_interval_seconds = int(
+        os.getenv(
+            "HOSTING_USER_STATUS_SYNC_INTERVAL_SECONDS",
+            data.get(
+                "hosting_user_status_sync_interval_seconds",
+                DEFAULT_HOSTING_USER_STATUS_SYNC_INTERVAL_SECONDS,
+            ),
+        )
+    )
+    max_devices_per_user_raw = os.getenv(
+        "MAX_DEVICES_PER_USER",
+        data.get("max_devices_per_user", DEFAULT_MAX_DEVICES_PER_USER),
+    )
+    try:
+        max_devices_per_user = int(max_devices_per_user_raw)
+    except (TypeError, ValueError):
+        max_devices_per_user = DEFAULT_MAX_DEVICES_PER_USER
 
     return Settings(
         database_url=str(database_url),
@@ -173,9 +217,9 @@ def load_settings() -> Settings:
         fcm_topic_students=str(fcm_topic_students),
         fcm_topic_staff=str(fcm_topic_staff),
         fcm_topic_families=str(fcm_topic_families),
-        lan_port_students=lan_port_students,
-        lan_port_staff=lan_port_staff,
-        lan_port_families=lan_port_families,
+        lan_port_estudiante=lan_port_estudiante,
+        lan_port_personal=lan_port_personal,
+        lan_port_familiar=lan_port_familiar,
         broadcast_address=str(broadcast_address),
         lan_retries=lan_retries,
         lan_retry_delay_ms=lan_retry_delay_ms,
@@ -186,6 +230,14 @@ def load_settings() -> Settings:
         schedule_poll_seconds=max(1, int(schedule_poll_seconds)),
         schedule_grace_seconds=max(0, int(schedule_grace_seconds)),
         schedule_max_batch=max(1, int(schedule_max_batch)),
+        hosting_base_url=str(hosting_base_url),
+        hosting_api_key=str(hosting_api_key),
+        hosting_sync_interval_seconds=max(1, int(hosting_sync_interval_seconds)),
+        hosting_sync_enabled=hosting_sync_enabled,
+        hosting_user_status_sync_interval_seconds=max(
+            60, int(hosting_user_status_sync_interval_seconds)
+        ),
+        max_devices_per_user=max(0, int(max_devices_per_user)),
     )
 
 

@@ -40,19 +40,20 @@ class FcmSender:
     def send(self, alert: AlertPayload) -> str:
         self._initialize()
         payload = alert.with_channel_suffix("FCM")
-        notification_content = messaging.Notification(
-            title=payload.title,
-            body=payload.message or "Contenido no disponible",
-        )
+        body = payload.message or "Contenido no disponible"
         channel_event_id = build_channel_event_id(alert.event_id, "fcm")
+        data_payload = {
+            "title": str(payload.title),
+            "body": str(body),
+            "eventId": str(channel_event_id),
+            "correlationId": str(alert.event_id),
+            "channel": "FCM",
+        }
         message = messaging.Message(
-            notification=notification_content,
-            data={"eventId": str(payload.event_id)},
+            data=data_payload,
             topic=self.topic,
+            android=messaging.AndroidConfig(priority="high"),
         )
-        message.data["eventId"] = str(channel_event_id)
-        message.data["correlationId"] = str(alert.event_id)
-        message.data["channel"] = "FCM"
         response = messaging.send(message)
         logger.info("FCM: Notificacion enviada exitosamente (ID: %s)", response)
         return response

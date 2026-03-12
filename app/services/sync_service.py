@@ -1,0 +1,368 @@
+"""
+Servicio de Sincronización Diferida - API Angel Guardian
+
+Conecta con la API PHP de Angel Guardian para sincronizar confirmaciones de lectura.
+
+La API expone 3 endpoints:
+- GET /api/angel_guardian/confirmations/pending
+- POST /api/angel_guardian/confirmations
+- POST /api/angel_guardian/confirmations/acknowledge
+"""
+
+import logging
+import requests
+import time
+import threading
+from datetime import datetime, timezone
+from typing import List, Dict, Optional
+from sqlalchemy.orm import Session
+
+from app import crud, models
+
+logger = logging.getLogger(__name__)
+
+
+class SyncService:
+    """Sincroniza confirmaciones desde API PHP Angel Guardian."""
+    
+    def __init__(self, api_base_url: str, api_key: str = "", interval_seconds: int = 30):
+        """
+        Args:
+            api_base_url: URL base del servidor (ej: "http://192.168.1.100")
+            api_key: API key para autenticación en el hosting
+            interval_seconds: Segundos entre polls (default 30)
+        """
+        self.api_base_url = api_base_url.rstrip('/')
+        self.api_key = api_key
+        self.interval_seconds = interval_seconds
+        self.session = requests.Session()
+        self.running = False
+        
+        # Headers con autenticación
+        self.headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            self.headers["X-API-Key"] = self.api_key
+        
+        # Endpoints
+        self.endpoint_pending = f"{self.api_base_url}/api/angel_guardian/confirmations/pending"
+        self.endpoint_acknowledge = f"{self.api_base_url}/api/angel_guardian/confirmations/acknowledge"
+        self.endpoint_create = f"{self.api_base_url}/api/angel_guardian/confirmations"
+    
+    def get_pending_confirmations(self) -> List[Dict]:
+        """
+        GET /api/angel_guardian/confirmations/pending
+        
+        Obtiene confirmaciones sin procesar.
+        
+        Returns:
+            Lista de confirmaciones:
+            [
+                {"id": "uuid", "dni": "44123456", "id_alerta": "ALERTA_001", 
+                 "timestamp": "2026-02-17T10:30:00Z", "metodo": "FCM"},
+                ...
+            ]
+        """
+        try:
+            logger.debug(f"[GET] {self.endpoint_pending}")
+            response = self.session.get(
+                self.endpoint_pending,
+                headers=self.headers,
+                timeout=5
+            )
+            response.raise_for_status()
+            data = response.json()
+            
+            if not isinstance(data, list):
+                logger.warning("API retornó formato inválido (no es lista)")
+                return []
+            
+            logger.info(f"✅ Obtenidas {len(data)} confirmaciones pendientes")
+            return data
+            
+        except requests.exceptions.Timeout:
+            logger.warning("❌ Timeout conectando a API")
+            return []
+        except requests.exceptions.ConnectionError:
+            logger.warning("❌ No se puede conectar a API")
+            return []
+        except Exception as e:
+            logger.warning(f"❌ Error GET pending: {str(e)}")
+            return []
+    
+    def acknowledge_confirmations(self, confirmation_ids: List[str]) -> bool:
+        """
+        POST /api/angel_guardian/confirmations/acknowledge
+        
+        Marca confirmaciones como procesadas.
+        
+        Args:
+            confirmation_ids: Lista de IDs a reconocer
+        
+        Returns:
+            True si success, False si error
+        """
+        if not confirmation_ids:
+            return False
+        
+        try:
+            payload = {
+                "confirmation_ids": confirmation_ids
+            }
+            
+            logger.debug(f"[POST] {self.endpoint_acknowledge} - {len(confirmation_ids)} IDs")
+            response = self.session.post(
+                self.endpoint_acknowledge,
+                json=payload,
+                timeout=5,
+                headers=self.headers
+            )
+            response.raise_for_status()
+            
+            data = response.json()
+            acknowledged = data.get('acknowledged', 0)
+            logger.info(f"✅ {acknowledged} confirmaciones reconocidas")
+            
+            return True
+            
+        except Exception as e:
+            logger.warning(f"❌ Error acknowledge: {str(e)}")
+            return False
+    
+    def create_confirmation(
+        self,
+        dni: str,
+        id_alerta: str,
+        timestamp: str,
+        metodo: str = "FCM"
+    ) -> Optional[str]:
+        """
+        POST /api/angel_guardian/confirmations
+        
+        Crea nueva confirmación (si la app móvil la envía directamente).
+        
+        Args:
+            dni: DNI del usuario
+            id_alerta: ID de la alerta
+            timestamp: ISO 8601 timestamp
+            metodo: Método de comunicación (FCM, LAN, HOSTING)
+        
+        Returns:
+            confirmation_id si success, None si error
+        """
+        try:
+            payload = {
+                "header": {
+                    "version": "1.0",
+                    "tipo": "ACK_LECTURA"
+                },
+                "payload": {
+                    "dni": dni,
+                    "id_alerta": id_alerta,
+                    "timestamp": timestamp,
+                    "metodo": metodo
+                }
+            }
+            
+            logger.debug(f"[POST] {self.endpoint_create}")
+            response = self.session.post(
+                self.endpoint_create,
+                json=payload,
+                timeout=5,
+                headers=self.headers
+            )
+            response.raise_for_status()
+            
+            data = response.json()
+            confirmation_id = data.get('confirmation_id')
+            logger.info(f"✅ Confirmación creada: {confirmation_id}")
+            
+            return confirmation_id
+            
+        except Exception as e:
+            logger.warning(f"❌ Error create confirmation: {str(e)}")
+            return None
+    
+    def process_confirmation(
+        self,
+        db: Session,
+        dni: str,
+        message_id: str,
+        timestamp_str: str,
+        communication_method: str,
+    ) -> tuple:
+        """
+        Procesa una confirmación de lectura del buzón.
+        
+        1. Busca el usuario por DNI en la BD local
+        2. Si existe, vincula la confirmación con el usuario
+        3. Registra la confirmación en la tabla ReadingConfirmation
+        4. Actualiza estadísticas
+        
+        Args:
+            db: Sesión de BD
+            dni: DNI del usuario
+            message_id: ID del mensaje/alerta
+            timestamp_str: Timestamp ISO 8601 del momento de lectura
+            communication_method: "LAN", "FCM" o "HOSTING"
+            
+        Returns:
+            Tupla (success, error_msg)
+        """
+        try:
+            # Parsear timestamp
+            try:
+                if timestamp_str.endswith("Z"):
+                    timestamp = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
+                else:
+                    timestamp = datetime.fromisoformat(timestamp_str)
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+            except ValueError as e:
+                logger.warning(f"Timestamp inválido '{timestamp_str}': {e}")
+                timestamp = datetime.now(timezone.utc)
+            
+            # Buscar usuario por DNI
+            user = crud.get_user_by_dni(db, dni)
+            user_id = user.id if user else None
+            
+            # Crear confirmación
+            confirmation = crud.create_reading_confirmation(
+                db=db,
+                message_id=message_id,
+                dni=dni,
+                timestamp=timestamp,
+                communication_method=communication_method,
+                user_id=user_id,
+            )
+            
+            if user is None:
+                logger.warning(
+                    f"DNI {dni} no encontrado en BD local (mensaje: {message_id})"
+                )
+            else:
+                logger.info(
+                    f"Confirmación procesada: {user.first_name} {user.last_name} ({dni}) leyó {message_id}"
+                )
+            
+            # Marcar como procesada
+            crud.process_reading_confirmation(db, confirmation, user_id)
+            
+            # Actualizar estadísticas
+            try:
+                crud.update_message_read_statistics(db, message_id)
+            except Exception as e:
+                logger.warning(f"Error al actualizar estadísticas: {e}")
+            
+            return True, None
+            
+        except Exception as e:
+            logger.exception(f"Error procesando confirmación (DNI: {dni}, msg: {message_id}): {e}")
+            return False, str(e)
+    
+    @staticmethod
+    def get_iso_timestamp() -> str:
+        """Retorna timestamp actual en ISO 8601"""
+        return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+    
+    def sync_loop(self, db: Session, poll_interval_seconds: int = 30, max_iterations: Optional[int] = None) -> None:
+        """
+        Bucle de sincronización.
+        
+        Cada poll_interval_seconds:
+        1. Consulta API por confirmaciones pendientes
+        2. Procesa cada una (vincula DNI con usuario local)
+        3. Confirma a API que las procesó
+        4. Limpia confirmaciones antiguas
+        
+        Args:
+            db: Sesión de BD
+            poll_interval_seconds: Segundos entre polls
+            max_iterations: Si se proporciona, se detiene después de N iteraciones
+        """
+        iteration = 0
+        while self.running:
+            if max_iterations is not None and iteration >= max_iterations:
+                logger.info(f"Sync loop completó {iteration} iteraciones")
+                break
+            
+            iteration += 1
+            logger.debug(f"Sync loop iteración: {iteration}")
+            
+            try:
+                # Obtener confirmaciones pendientes
+                confirmations = self.get_pending_confirmations()
+                
+                if confirmations:
+                    logger.info(f"Recibidas {len(confirmations)} confirmaciones")
+                    
+                    processed_ids = []
+                    
+                    for conf in confirmations:
+                        dni = conf.get("dni")
+                        message_id = conf.get("id_alerta")
+                        timestamp_str = conf.get("timestamp")
+                        method = conf.get("metodo", "HOSTING")
+                        conf_id = conf.get("id")
+                        
+                        if not dni or not message_id or not timestamp_str:
+                            logger.warning(f"Confirmación incompleta: {conf}")
+                            continue
+                        
+                        success, error = self.process_confirmation(
+                            db=db,
+                            dni=dni,
+                            message_id=message_id,
+                            timestamp_str=timestamp_str,
+                            communication_method=method,
+                        )
+                        
+                        if success and conf_id:
+                            processed_ids.append(conf_id)
+                    
+                    # Reconocer confirmaciones procesadas
+                    if processed_ids:
+                        self.acknowledge_confirmations(processed_ids)
+                else:
+                    logger.debug("Sin confirmaciones pendientes")
+                
+                # Limpiar confirmaciones antiguas (cada 100 iteraciones)
+                if iteration % 100 == 0:
+                    try:
+                        deleted = crud.delete_old_confirmations(db, days=30)
+                        if deleted > 0:
+                            logger.info(f"Se eliminaron {deleted} confirmaciones antiguas")
+                    except Exception as e:
+                        logger.warning(f"Error limpiando confirmaciones: {e}")
+                
+                # Esperar
+                time.sleep(poll_interval_seconds)
+                
+            except KeyboardInterrupt:
+                logger.info("Sync loop interrumpido")
+                break
+            except Exception as e:
+                logger.exception(f"Error en sync loop: {e}")
+                time.sleep(poll_interval_seconds)
+    
+    def start(self, db: Session, interval_seconds: int = 30):
+        """
+        Inicia el servicio en un thread daemon.
+        
+        Args:
+            db: Sesión de BD
+            interval_seconds: Intervalo de polling
+        """
+        self.running = True
+        thread = threading.Thread(
+            target=self.sync_loop,
+            args=(db, interval_seconds),
+            daemon=True
+        )
+        thread.start()
+        logger.info(f"✅ Polling iniciado: {self.endpoint_pending}")
+        return thread
+    
+    def stop(self):
+        """Detiene el servicio"""
+        self.running = False
+        logger.info("⏹️  Servicio detenido")

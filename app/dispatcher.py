@@ -30,7 +30,7 @@ def dispatch_alert(
             send_fcm = False
 
     if send_lan:
-        ports = lan_ports or [config.lan_port_students]
+        ports = lan_ports or [config.lan_port_estudiante]
         unique_ports = []
         for port in ports:
             if port not in unique_ports:

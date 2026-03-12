@@ -64,9 +64,9 @@ class AlertGui:
         self.topic_students_var = tk.StringVar()
         self.topic_staff_var = tk.StringVar()
         self.topic_families_var = tk.StringVar()
-        self.lan_port_students_var = tk.StringVar()
-        self.lan_port_staff_var = tk.StringVar()
-        self.lan_port_families_var = tk.StringVar()
+        self.lan_port_estudiante_var = tk.StringVar()
+        self.lan_port_personal_var = tk.StringVar()
+        self.lan_port_familiar_var = tk.StringVar()
         self.broadcast_var = tk.StringVar()
         self.broadcast_detected_var = tk.StringVar()
         self.credentials_var = tk.StringVar()
@@ -94,6 +94,14 @@ class AlertGui:
         self._action_in_progress = False
         self._mouse_down = False
         self._enable_on_release = False
+        self._readings_tree = None
+        self._readings_refresh_job = None
+        self._readings_role_views: dict[str, dict] = {}
+        self._readings_alert_label_map: dict[str, dict] = {}
+        self._readings_alert_label_by_id: dict[str, str] = {}
+        self._readings_alert_label_map_by_role: dict[str, dict] = {}
+        self._readings_alert_label_by_id_by_role: dict[str, dict] = {}
+        self._readings_role_totals = {"estudiante": 0, "personal": 0, "familiar": 0}
 
     def _build_styles(self) -> None:
         self.root.title("Sistema de Alertas Escolares")
@@ -138,15 +146,15 @@ class AlertGui:
             "text": "#0E1116",
             "muted": "#5B6472",
             "border": "#E2DDD3",
-            "staff": "#C73E1D",
-            "staff_dark": "#9F2F16",
-            "staff_light": "#FFF2EC",
-            "students": "#1D6F42",
-            "students_dark": "#145231",
-            "students_light": "#ECF8F1",
-            "families": "#1A67B0",
-            "families_dark": "#144F86",
-            "families_light": "#EAF2FB",
+            "personal": "#C73E1D",
+            "personal_dark": "#9F2F16",
+            "personal_light": "#FFF2EC",
+            "estudiantes": "#1D6F42",
+            "estudiantes_dark": "#145231",
+            "estudiantes_light": "#ECF8F1",
+            "familiar": "#1A67B0",
+            "familiar_dark": "#144F86",
+            "familiar_light": "#EAF2FB",
             "all": "#3A3F4B",
             "all_dark": "#2B2F38",
         }
@@ -190,79 +198,79 @@ class AlertGui:
             font=self.fonts["body_bold"],
             padding=(10, 5),
         )
-        style.configure("StaffCard.TFrame", background=self.colors["staff_light"])
-        style.configure("StudentCard.TFrame", background=self.colors["students_light"])
-        style.configure("FamilyCard.TFrame", background=self.colors["families_light"])
+        style.configure("PersonalCard.TFrame", background=self.colors["personal_light"])
+        style.configure("EstudianteCard.TFrame", background=self.colors["estudiantes_light"])
+        style.configure("FamiliarCard.TFrame", background=self.colors["familiar_light"])
         style.configure(
-            "StaffBody.TLabel",
-            background=self.colors["staff_light"],
+            "PersonalBody.TLabel",
+            background=self.colors["personal_light"],
             foreground=self.colors["text"],
             font=self.fonts["body"],
         )
         style.configure(
-            "StudentBody.TLabel",
-            background=self.colors["students_light"],
+            "EstudianteBody.TLabel",
+            background=self.colors["estudiantes_light"],
             foreground=self.colors["text"],
             font=self.fonts["body"],
         )
         style.configure(
-            "FamilyBody.TLabel",
-            background=self.colors["families_light"],
+            "FamiliarBody.TLabel",
+            background=self.colors["familiar_light"],
             foreground=self.colors["text"],
             font=self.fonts["body"],
         )
         style.configure(
-            "StaffHeader.TLabel",
-            background=self.colors["staff"],
+            "PersonalHeader.TLabel",
+            background=self.colors["personal"],
             foreground="#FFFFFF",
             font=self.fonts["body_bold"],
         )
         style.configure(
-            "StudentHeader.TLabel",
-            background=self.colors["students"],
+            "EstudianteHeader.TLabel",
+            background=self.colors["estudiantes"],
             foreground="#FFFFFF",
             font=self.fonts["body_bold"],
         )
         style.configure(
-            "FamilyHeader.TLabel",
-            background=self.colors["families"],
+            "FamiliarHeader.TLabel",
+            background=self.colors["familiar"],
             foreground="#FFFFFF",
             font=self.fonts["body_bold"],
         )
         style.configure(
-            "Staff.TButton",
-            background=self.colors["staff"],
+            "Personal.TButton",
+            background=self.colors["personal"],
             foreground="#FFFFFF",
             font=self.fonts["body_bold"],
             padding=(10, 5),
         )
         style.map(
-            "Staff.TButton",
-            background=[("active", self.colors["staff_dark"]), ("!active", self.colors["staff"])],
+            "Personal.TButton",
+            background=[("active", self.colors["personal_dark"]), ("!active", self.colors["personal"])],
             foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
         )
         style.configure(
-            "Student.TButton",
-            background=self.colors["students"],
+            "Estudiante.TButton",
+            background=self.colors["estudiantes"],
             foreground="#FFFFFF",
             font=self.fonts["body_bold"],
             padding=(10, 5),
         )
         style.map(
-            "Student.TButton",
-            background=[("active", self.colors["students_dark"]), ("!active", self.colors["students"])],
+            "Estudiante.TButton",
+            background=[("active", self.colors["estudiantes_dark"]), ("!active", self.colors["estudiantes"])],
             foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
         )
         style.configure(
-            "Family.TButton",
-            background=self.colors["families"],
+            "Familiar.TButton",
+            background=self.colors["familiar"],
             foreground="#FFFFFF",
             font=self.fonts["body_bold"],
             padding=(10, 5),
         )
         style.map(
-            "Family.TButton",
-            background=[("active", self.colors["families_dark"]), ("!active", self.colors["families"])],
+            "Familiar.TButton",
+            background=[("active", self.colors["familiar_dark"]), ("!active", self.colors["familiar"])],
             foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
         )
         style.configure(
@@ -279,15 +287,15 @@ class AlertGui:
         )
         style.configure(
             "ModeOn.TButton",
-            background=self.colors["students_light"],
-            foreground=self.colors["students_dark"],
+            background=self.colors["estudiantes_light"],
+            foreground=self.colors["estudiantes_dark"],
             font=self.fonts["body_bold"],
             padding=(10, 6),
         )
         style.map(
             "ModeOn.TButton",
-            background=[("active", self.colors["students_light"]), ("!active", self.colors["students_light"])],
-            foreground=[("active", self.colors["students_dark"]), ("!active", self.colors["students_dark"])],
+            background=[("active", self.colors["estudiantes_light"]), ("!active", self.colors["estudiantes_light"])],
+            foreground=[("active", self.colors["estudiantes_dark"]), ("!active", self.colors["estudiantes_dark"])],
         )
         style.configure(
             "ModeOff.TButton",
@@ -376,9 +384,14 @@ class AlertGui:
         schedule_frame.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(0, 12))
         self._build_schedule_list(schedule_frame)
 
+        readings_frame = ttk.Frame(main, padding=18, style="Card.TFrame")
+        readings_frame.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(0, 12))
+        main.rowconfigure(3, weight=1)
+        self._build_readings_dashboard(readings_frame)
+
         log_frame = ttk.Frame(main, padding=18, style="Card.TFrame")
-        log_frame.grid(row=3, column=0, columnspan=2, sticky="nsew")
-        main.rowconfigure(3, weight=0)
+        log_frame.grid(row=4, column=0, columnspan=2, sticky="nsew")
+        main.rowconfigure(4, weight=0)
         self._build_log(log_frame)
 
     def _bind_mousewheel(self) -> None:
@@ -563,34 +576,34 @@ class AlertGui:
 
         role_defs = [
             {
-                "key": "staff",
-                "label": "Staff",
+                "key": "personal",
+                "label": "Personal",
                 "topic_var": self.topic_staff_var,
-                "port_var": self.lan_port_staff_var,
-                "card_style": "StaffCard.TFrame",
-                "header_style": "StaffHeader.TLabel",
-                "body_style": "StaffBody.TLabel",
-                "button_style": "Staff.TButton",
+                "port_var": self.lan_port_personal_var,
+                "card_style": "PersonalCard.TFrame",
+                "header_style": "PersonalHeader.TLabel",
+                "body_style": "PersonalBody.TLabel",
+                "button_style": "Personal.TButton",
             },
             {
-                "key": "students",
+                "key": "estudiantes",
                 "label": "Estudiantes",
                 "topic_var": self.topic_students_var,
-                "port_var": self.lan_port_students_var,
-                "card_style": "StudentCard.TFrame",
-                "header_style": "StudentHeader.TLabel",
-                "body_style": "StudentBody.TLabel",
-                "button_style": "Student.TButton",
+                "port_var": self.lan_port_estudiante_var,
+                "card_style": "EstudianteCard.TFrame",
+                "header_style": "EstudianteHeader.TLabel",
+                "body_style": "EstudianteBody.TLabel",
+                "button_style": "Estudiante.TButton",
             },
             {
-                "key": "families",
-                "label": "Familias",
+                "key": "familiar",
+                "label": "Familiar",
                 "topic_var": self.topic_families_var,
-                "port_var": self.lan_port_families_var,
-                "card_style": "FamilyCard.TFrame",
-                "header_style": "FamilyHeader.TLabel",
-                "body_style": "FamilyBody.TLabel",
-                "button_style": "Family.TButton",
+                "port_var": self.lan_port_familiar_var,
+                "card_style": "FamiliarCard.TFrame",
+                "header_style": "FamiliarHeader.TLabel",
+                "body_style": "FamiliarBody.TLabel",
+                "button_style": "Familiar.TButton",
             },
         ]
 
@@ -688,6 +701,290 @@ class AlertGui:
         schedule_button.pack(fill="x")
         self._register_action_button(schedule_button)
 
+    def _build_readings_dashboard(self, frame: ttk.Frame) -> None:
+        """Panel para visualizar lecturas de alertas del día"""
+        header = ttk.Frame(frame, style="Card.TFrame")
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+
+        ttk.Label(
+            header,
+            text="📖 Lecturas de Alertas - Hoy",
+            style="Section.TLabel"
+        ).pack(side="left", fill="x", expand=True)
+
+        ttk.Button(
+            header,
+            text="🔄 Actualizar",
+            command=self._refresh_readings_data
+        ).pack(side="right")
+
+        self._readings_role_views = {}
+        self._readings_alert_label_map = {}
+        self._readings_alert_label_by_id = {}
+        self._readings_alert_label_map_by_role = {}
+        self._readings_alert_label_by_id_by_role = {}
+
+        content = ttk.Frame(frame, style="Card.TFrame")
+        content.grid(row=1, column=0, sticky="nsew")
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
+
+        role_defs = [
+            {
+                "key": "estudiante",
+                "label": "Estudiantes",
+                "card_style": "EstudianteCard.TFrame",
+                "header_style": "EstudianteHeader.TLabel",
+                "body_style": "EstudianteBody.TLabel",
+            },
+            {
+                "key": "personal",
+                "label": "Personal",
+                "card_style": "PersonalCard.TFrame",
+                "header_style": "PersonalHeader.TLabel",
+                "body_style": "PersonalBody.TLabel",
+            },
+            {
+                "key": "familiar",
+                "label": "Familiar",
+                "card_style": "FamiliarCard.TFrame",
+                "header_style": "FamiliarHeader.TLabel",
+                "body_style": "FamiliarBody.TLabel",
+            },
+        ]
+
+        for col, role in enumerate(role_defs):
+            content.columnconfigure(col, weight=1, uniform="readings")
+            card = ttk.Frame(content, padding=10, style=role["card_style"])
+            card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 0))
+
+            ttk.Label(card, text=role["label"], style=role["header_style"], anchor="center").grid(
+                row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8)
+            )
+
+            count_var = tk.StringVar(value="Leídos: 0 / 0")
+            ttk.Label(card, textvariable=count_var, style=role["body_style"]).grid(
+                row=1, column=0, columnspan=2, sticky="w", pady=(0, 8)
+            )
+
+            ttk.Label(card, text="Alerta del día", style=role["body_style"]).grid(
+                row=2, column=0, sticky="w"
+            )
+            alert_var = tk.StringVar(value="Sin alertas")
+            alert_combo = ttk.Combobox(card, textvariable=alert_var, state="readonly", width=30)
+            alert_combo.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+            alert_combo.bind(
+                "<<ComboboxSelected>>",
+                lambda _event, key=role["key"]: self._update_role_readings(key),
+            )
+
+            title_var = tk.StringVar(value="-")
+            body_var = tk.StringVar(value="-")
+
+            ttk.Label(card, text="Título", style=role["body_style"]).grid(row=4, column=0, sticky="w")
+            ttk.Label(
+                card,
+                textvariable=title_var,
+                style=role["body_style"],
+                wraplength=260,
+                justify="left",
+            ).grid(row=5, column=0, columnspan=2, sticky="w")
+
+            ttk.Label(card, text="Mensaje", style=role["body_style"]).grid(row=6, column=0, sticky="w", pady=(6, 0))
+            ttk.Label(
+                card,
+                textvariable=body_var,
+                style=role["body_style"],
+                wraplength=260,
+                justify="left",
+            ).grid(row=7, column=0, columnspan=2, sticky="w")
+
+            columns = ("DNI", "Nombre", "Curso", "Hora")
+            tree = ttk.Treeview(card, columns=columns, show="headings", height=8)
+            tree.column("DNI", anchor="center", width=80)
+            tree.column("Nombre", anchor="w", width=140)
+            tree.column("Curso", anchor="center", width=60)
+            tree.column("Hora", anchor="center", width=60)
+            for col_name in columns:
+                tree.heading(col_name, text=col_name)
+
+            scrollbar = ttk.Scrollbar(card, orient="vertical", command=tree.yview)
+            tree.configure(yscroll=scrollbar.set)
+            tree.grid(row=8, column=0, sticky="nsew", pady=(8, 0))
+            scrollbar.grid(row=8, column=1, sticky="ns", pady=(8, 0))
+            card.columnconfigure(0, weight=1)
+            card.rowconfigure(8, weight=1)
+
+            self._readings_role_views[role["key"]] = {
+                "alert_var": alert_var,
+                "alert_combo": alert_combo,
+                "count_var": count_var,
+                "title_var": title_var,
+                "body_var": body_var,
+                "tree": tree,
+                "selected_id": None,
+            }
+
+        # Auto-refresh cada 20 segundos
+        self._refresh_readings_data()
+
+    def _refresh_readings_data(self) -> None:
+        """Obtiene datos del endpoint y actualiza la tabla"""
+        try:
+            url = f"{self.api_base_url_default}/api/v1/dashboard/today-readings"
+            req = Request(url, method="GET")
+            req.add_header("Content-Type", "application/json")
+            
+            with urlopen(req, timeout=5) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            
+            if data.get("status") != "success":
+                return
+            
+            alerts = data.get("data", {}).get("alerts", [])
+            totals_by_role = data.get("data", {}).get("totals_by_role", {})
+            self._readings_role_totals = {
+                "estudiante": totals_by_role.get("estudiante", 0),
+                "personal": totals_by_role.get("personal", 0),
+                "familiar": totals_by_role.get("familiar", 0),
+            }
+            self._readings_alert_label_map = {}
+            self._readings_alert_label_by_id = {}
+            self._readings_alert_label_map_by_role = {
+                "estudiante": {},
+                "personal": {},
+                "familiar": {},
+            }
+            self._readings_alert_label_by_id_by_role = {
+                "estudiante": {},
+                "personal": {},
+                "familiar": {},
+            }
+            alert_labels_by_role = {
+                "estudiante": [],
+                "personal": [],
+                "familiar": [],
+            }
+
+            for alert in alerts:
+                label = self._format_alert_label(alert)
+                self._readings_alert_label_map[label] = alert
+                message_id = alert.get("message_id")
+                if message_id:
+                    self._readings_alert_label_by_id[message_id] = label
+
+                targets = [role.strip().lower() for role in alert.get("targets", []) if role]
+                if not targets:
+                    targets = ["estudiante", "personal", "familiar"]
+
+                for role in targets:
+                    role_map = self._readings_alert_label_map_by_role.get(role)
+                    role_ids = self._readings_alert_label_by_id_by_role.get(role)
+                    if role_map is None or role_ids is None:
+                        continue
+                    if label not in role_map:
+                        alert_labels_by_role[role].append(label)
+                    role_map[label] = alert
+                    if message_id:
+                        role_ids[message_id] = label
+
+            for role_key, view in self._readings_role_views.items():
+                combo = view["alert_combo"]
+                alert_var = view["alert_var"]
+                current_id = view.get("selected_id")
+
+                role_labels = alert_labels_by_role.get(role_key, [])
+                role_ids = self._readings_alert_label_by_id_by_role.get(role_key, {})
+                role_map = self._readings_alert_label_map_by_role.get(role_key, {})
+
+                if role_labels:
+                    combo["values"] = role_labels
+                    if current_id and current_id in role_ids:
+                        alert_var.set(role_ids[current_id])
+                    elif alert_var.get() not in role_map:
+                        alert_var.set(role_labels[0])
+                else:
+                    combo["values"] = []
+                    alert_var.set("Sin alertas")
+                    view["selected_id"] = None
+
+                self._update_role_readings(role_key)
+
+        except (URLError, Exception):
+            # Si hay error (servidor no disponible), simplemente ignorar
+            pass
+        finally:
+            # Re-schedule en 20 segundos
+            if self._readings_refresh_job:
+                self.root.after_cancel(self._readings_refresh_job)
+            self._readings_refresh_job = self.root.after(20000, self._refresh_readings_data)
+
+    def _format_alert_label(self, alert: dict) -> str:
+        title = (alert.get("title") or "Sin título").strip()
+        message_id = (alert.get("message_id") or "").strip()
+        sent_at = (alert.get("sent_at") or "").strip()
+        time_label = "-"
+        if "T" in sent_at:
+            try:
+                time_label = sent_at.split("T")[1][:5]
+            except Exception:
+                time_label = "-"
+        trimmed_title = title if len(title) <= 28 else f"{title[:28]}…"
+        if message_id:
+            return f"{time_label} · {trimmed_title} [{message_id}]"
+        return f"{time_label} · {trimmed_title}"
+
+    def _update_role_readings(self, role_key: str) -> None:
+        view = self._readings_role_views.get(role_key)
+        if not view:
+            return
+        alert_label = view["alert_var"].get()
+        role_map = self._readings_alert_label_map_by_role.get(role_key, {})
+        alert = role_map.get(alert_label)
+
+        tree = view["tree"]
+        for item in tree.get_children():
+            tree.delete(item)
+
+        if not alert:
+            view["title_var"].set("-")
+            view["body_var"].set("-")
+            view["selected_id"] = None
+            total_users = self._readings_role_totals.get(role_key, 0)
+            count_var = view.get("count_var")
+            if count_var:
+                count_var.set(f"Leídos: 0 / {total_users}")
+            return
+
+        view["selected_id"] = alert.get("message_id")
+        view["title_var"].set(alert.get("title", "-"))
+        view["body_var"].set(alert.get("body", "-"))
+
+        readers = []
+        for user in alert.get("users", []):
+            role = (user.get("role") or "").strip().lower()
+            if role != role_key:
+                continue
+            if not user.get("read_at"):
+                continue
+            readers.append(user)
+
+        readers.sort(key=lambda u: u.get("read_at") or "")
+        for user in readers:
+            dni = user.get("dni", "N/A")
+            name = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip() or user.get("name", "N/A")
+            grade_value = user.get("grade")
+            grade = "-" if grade_value in (None, "") else str(grade_value)
+            hora = user.get("read_at", "-")
+            if hora and "T" in hora:
+                hora = hora.split("T")[1][:5]
+            tree.insert("", "end", values=(dni, name, grade, hora))
+
+        total_users = self._readings_role_totals.get(role_key, 0)
+        count_var = view.get("count_var")
+        if count_var:
+            count_var.set(f"Leídos: {len(readers)} / {total_users}")
+
     def _build_log(self, frame: ttk.Frame) -> None:
         ttk.Label(frame, text="Actividad reciente", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         self.log_text = scrolledtext.ScrolledText(
@@ -779,9 +1076,9 @@ class AlertGui:
         tree.configure(yscrollcommand=scrollbar.set)
         scrollbar.grid(row=4, column=1, sticky="ns", pady=(8, 0))
 
-        tree.tag_configure("error", foreground=self.colors["staff"])
-        tree.tag_configure("expired", foreground=self.colors["staff_dark"])
-        tree.tag_configure("sent", foreground=self.colors["students_dark"])
+        tree.tag_configure("error", foreground=self.colors["personal"])
+        tree.tag_configure("expired", foreground=self.colors["personal_dark"])
+        tree.tag_configure("sent", foreground=self.colors["estudiantes_dark"])
 
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(4, weight=1)
@@ -890,9 +1187,9 @@ class AlertGui:
         self.topic_students_var.set(self.config.fcm_topic_students)
         self.topic_staff_var.set(self.config.fcm_topic_staff)
         self.topic_families_var.set(self.config.fcm_topic_families)
-        self.lan_port_students_var.set(str(self.config.lan_port_students))
-        self.lan_port_staff_var.set(str(self.config.lan_port_staff))
-        self.lan_port_families_var.set(str(self.config.lan_port_families))
+        self.lan_port_estudiante_var.set(str(self.config.lan_port_estudiante))
+        self.lan_port_personal_var.set(str(self.config.lan_port_personal))
+        self.lan_port_familiar_var.set(str(self.config.lan_port_familiar))
         self.broadcast_var.set(self.config.broadcast_address)
         self.credentials_var.set(self.config.firebase_credentials_path)
         self.api_base_url_var.set(self.config.api_base_url or self.api_base_url_default)
@@ -925,7 +1222,7 @@ class AlertGui:
         if len(value) > TITLE_LIMIT:
             value = value[:TITLE_LIMIT]
             self.title_var.set(value)
-        color = self.colors["staff"] if len(value) >= TITLE_LIMIT else self.colors["muted"]
+        color = self.colors["personal"] if len(value) >= TITLE_LIMIT else self.colors["muted"]
         self.title_count_label.configure(text=f"{len(value)}/{TITLE_LIMIT}", foreground=color)
         self._title_updating = False
         if not self._enforce_payload_limit():
@@ -1019,7 +1316,7 @@ class AlertGui:
     def _show_limit_hint(self, text: str) -> None:
         if self._limit_hint_label is None:
             return
-        self._limit_hint_label.configure(text=text, foreground=self.colors["staff"])
+        self._limit_hint_label.configure(text=text, foreground=self.colors["personal"])
 
     def _clear_limit_hint(self) -> None:
         if self._limit_hint_label is None:
@@ -1040,7 +1337,7 @@ class AlertGui:
         if title != self._last_title:
             self.title_var.set(self._last_title)
             count_color = (
-                self.colors["staff"] if len(self._last_title) >= TITLE_LIMIT else self.colors["muted"]
+                self.colors["personal"] if len(self._last_title) >= TITLE_LIMIT else self.colors["muted"]
             )
             self.title_count_label.configure(
                 text=f"{len(self._last_title)}/{TITLE_LIMIT}",
@@ -1071,7 +1368,7 @@ class AlertGui:
             "Total FCM (incluye '(FCM)'): "
             f"{used_bytes}/{FCM_TOPIC_MAX_BYTES} bytes · {used_chars} caracteres"
         )
-        color = self.colors["staff"] if used_bytes > FCM_TOPIC_MAX_BYTES else self.colors["muted"]
+        color = self.colors["personal"] if used_bytes > FCM_TOPIC_MAX_BYTES else self.colors["muted"]
         label.configure(foreground=color, text=text)
 
     def _sync_mode_toggles(self) -> None:
@@ -1248,20 +1545,20 @@ class AlertGui:
             return
 
         role_map = {
-            "students": (
+            "estudiantes": (
                 "Estudiantes",
                 current_config.fcm_topic_students,
-                current_config.lan_port_students,
+                current_config.lan_port_estudiante,
             ),
-            "staff": (
-                "Staff",
+            "personal": (
+                "Personal",
                 current_config.fcm_topic_staff,
-                current_config.lan_port_staff,
+                current_config.lan_port_personal,
             ),
-            "families": (
-                "Familias",
+            "familiar": (
+                "Familiar",
                 current_config.fcm_topic_families,
-                current_config.lan_port_families,
+                current_config.lan_port_familiar,
             ),
         }
         label, topic, port = role_map.get(
@@ -1269,7 +1566,7 @@ class AlertGui:
             (
                 "Estudiantes",
                 current_config.fcm_topic_students,
-                current_config.lan_port_students,
+                current_config.lan_port_estudiante,
             ),
         )
         try:
@@ -1451,23 +1748,23 @@ class AlertGui:
     def _build_current_config(self) -> AppConfig:
         enable_lan = self.enable_lan_var.get()
         enable_fcm = self.enable_fcm_var.get()
-        lan_port_students = self._resolve_port(
-            self.lan_port_students_var.get(),
-            self.config.lan_port_students,
+        lan_port_estudiante = self._resolve_port(
+            self.lan_port_estudiante_var.get(),
+            self.config.lan_port_estudiante,
             enable_lan,
             "estudiantes",
         )
-        lan_port_staff = self._resolve_port(
-            self.lan_port_staff_var.get(),
-            self.config.lan_port_staff,
+        lan_port_personal = self._resolve_port(
+            self.lan_port_personal_var.get(),
+            self.config.lan_port_personal,
             enable_lan,
-            "staff",
+            "personal",
         )
-        lan_port_families = self._resolve_port(
-            self.lan_port_families_var.get(),
-            self.config.lan_port_families,
+        lan_port_familiar = self._resolve_port(
+            self.lan_port_familiar_var.get(),
+            self.config.lan_port_familiar,
             enable_lan,
-            "familias",
+            "familiar",
         )
         message = self.message_text.get("1.0", "end").strip() or self.config.default_message
         if self.use_default_title_var.get():
@@ -1483,9 +1780,9 @@ class AlertGui:
                 or self.config.fcm_topic_staff,
                 "fcm_topic_families": self.topic_families_var.get().strip()
                 or self.config.fcm_topic_families,
-                "lan_port_students": lan_port_students,
-                "lan_port_staff": lan_port_staff,
-                "lan_port_families": lan_port_families,
+                "lan_port_estudiante": lan_port_estudiante,
+                "lan_port_personal": lan_port_personal,
+                "lan_port_familiar": lan_port_familiar,
                 "broadcast_address": self.broadcast_var.get().strip() or self.config.broadcast_address,
                 "firebase_credentials_path": self.credentials_var.get().strip()
                 or self.config.firebase_credentials_path,
@@ -1531,6 +1828,30 @@ class AlertGui:
         if self._event_id_auto:
             self._set_event_id(generate_event_id(), auto=True)
 
+    def _build_send_payload(
+        self,
+        title: str,
+        message: str,
+        topics: list[str],
+        lan_ports: list[int],
+        send_lan: bool,
+        send_fcm: bool,
+    ) -> dict:
+        payload = {
+            "title": title,
+            "body": message,
+            "sendLAN": bool(send_lan),
+            "sendFCM": bool(send_fcm),
+        }
+        if send_fcm:
+            payload["topics"] = topics
+        if send_lan:
+            payload["lanPorts"] = lan_ports
+        return payload
+
+    def _send_alert_via_api(self, payload: dict) -> dict:
+        return self._api_request("POST", "/api/send", payload)
+
     def _send_alert_to_role(self, role_key: str) -> None:
         if self._action_in_progress:
             return
@@ -1541,20 +1862,20 @@ class AlertGui:
 
         alert = self._build_alert()
         role_map = {
-            "students": (
+            "estudiantes": (
                 "Estudiantes",
                 current_config.fcm_topic_students,
-                current_config.lan_port_students,
+                current_config.lan_port_estudiante,
             ),
-            "staff": (
-                "Staff",
+            "personal": (
+                "Personal",
                 current_config.fcm_topic_staff,
-                current_config.lan_port_staff,
+                current_config.lan_port_personal,
             ),
-            "families": (
-                "Familias",
+            "familiar": (
+                "Familiar",
                 current_config.fcm_topic_families,
-                current_config.lan_port_families,
+                current_config.lan_port_familiar,
             ),
         }
         label, topic, port = role_map.get(
@@ -1562,21 +1883,36 @@ class AlertGui:
             (
                 "Estudiantes",
                 current_config.fcm_topic_students,
-                current_config.lan_port_students,
+                current_config.lan_port_estudiante,
             ),
         )
 
         def worker() -> None:
             logging.getLogger(__name__).info("Iniciando envio de alertas para %s...", label)
-            results = dispatch_alert(
-                alert,
-                current_config,
-                send_lan=current_config.enable_lan,
-                send_fcm=current_config.enable_fcm,
+            payload = self._build_send_payload(
+                title=alert.title,
+                message=alert.message,
                 topics=[topic],
                 lan_ports=[port],
+                send_lan=current_config.enable_lan,
+                send_fcm=current_config.enable_fcm,
             )
-            logging.getLogger(__name__).info("Resultado de envio (%s): %s", label, results)
+            try:
+                results = self._send_alert_via_api(payload)
+                logging.getLogger(__name__).info("Resultado de envio (%s) [API]: %s", label, results)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "API no disponible, fallback a envio local (%s).", exc
+                )
+                results = dispatch_alert(
+                    alert,
+                    current_config,
+                    send_lan=current_config.enable_lan,
+                    send_fcm=current_config.enable_fcm,
+                    topics=[topic],
+                    lan_ports=[port],
+                )
+                logging.getLogger(__name__).info("Resultado de envio (%s) [LOCAL]: %s", label, results)
 
         self._run_action_in_background(f"Envio {label}", worker, on_done=self._after_send)
 
@@ -1595,26 +1931,41 @@ class AlertGui:
             current_config.fcm_topic_families,
         ]
         ports = [
-            current_config.lan_port_students,
-            current_config.lan_port_staff,
-            current_config.lan_port_families,
+            current_config.lan_port_estudiante,
+            current_config.lan_port_personal,
+            current_config.lan_port_familiar,
         ]
         def worker() -> None:
             logging.getLogger(__name__).info("Iniciando envio de alertas para todos los roles...")
-            results = dispatch_alert(
-                alert,
-                current_config,
-                send_lan=current_config.enable_lan,
-                send_fcm=current_config.enable_fcm,
+            payload = self._build_send_payload(
+                title=alert.title,
+                message=alert.message,
                 topics=topics,
                 lan_ports=ports,
+                send_lan=current_config.enable_lan,
+                send_fcm=current_config.enable_fcm,
             )
-            logging.getLogger(__name__).info("Resultado de envio (todos): %s", results)
+            try:
+                results = self._send_alert_via_api(payload)
+                logging.getLogger(__name__).info("Resultado de envio (todos) [API]: %s", results)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "API no disponible, fallback a envio local (%s).", exc
+                )
+                results = dispatch_alert(
+                    alert,
+                    current_config,
+                    send_lan=current_config.enable_lan,
+                    send_fcm=current_config.enable_fcm,
+                    topics=topics,
+                    lan_ports=ports,
+                )
+                logging.getLogger(__name__).info("Resultado de envio (todos) [LOCAL]: %s", results)
 
         self._run_action_in_background("Envio todos", worker, on_done=self._after_send)
 
     def _send_alert(self) -> None:
-        self._send_alert_to_role("students")
+        self._send_alert_to_role("estudiantes")
 
     def _save_config(self) -> None:
         try:

@@ -1,14 +1,14 @@
 {
   "database_url": "postgresql+psycopg2://angel_guardian_user:angelguardian@localhost:5432/angel_guardian",
   "firebase_credentials_path": "firebase/serviceAccountKey.json",
-  "fcm_topic": "school_alerts",
-  "fcm_topic_students": "school_alerts",
-  "fcm_topic_staff": "staff",
-  "fcm_topic_families": "familias",
+  "fcm_topic": "alerts_estudiante",
+  "fcm_topic_students": "alerts_estudiante",
+  "fcm_topic_staff": "alerts_personal",
+  "fcm_topic_families": "alerts_familia",
   "lan_port": 5005,
-  "lan_port_students": 5005,
-  "lan_port_staff": 5006,
-  "lan_port_families": 5007,
+  "lan_port_estudiante": 5005,
+  "lan_port_personal": 5006,
+  "lan_port_familiar": 5007,
   "broadcast_address": "auto",
   "lan_retries": 1,
   "lan_retry_delay_ms": 150,
@@ -18,5 +18,10 @@
   "enable_lan": true,
   "enable_fcm": true,
   "default_source": "server",
-  "trigger_auth_token": "Gatillador321"
+  "trigger_auth_token": "Gatillador321",
+  "hosting_base_url": "https://agrotecnica717.edu.ar",
+  "hosting_api_key": "angel_guardian_api_717",
+  "hosting_sync_interval_seconds": 30,
+  "hosting_sync_enabled": true,
+  "hosting_user_status_sync_interval_seconds": 900
 }

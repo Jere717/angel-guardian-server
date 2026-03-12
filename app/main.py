@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from datetime import datetime, timedelta, timezone
 
+import requests
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from collections.abc import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import crud, fcm, lan, models, schemas
+from app.services.sync_service import SyncService
 from app.utils import api_response, isoformat_z, load_settings, utcnow, validate_topics
 
 logger = logging.getLogger(__name__)
@@ -25,6 +28,11 @@ app = FastAPI(title="Angel Guardian API", version="1.0.0")
 
 _scheduler_thread: threading.Thread | None = None
 _scheduler_stop_event: threading.Event | None = None
+
+_sync_service: SyncService | None = None
+_sync_thread: threading.Thread | None = None
+_user_status_sync_thread: threading.Thread | None = None
+_user_status_sync_stop_event: threading.Event | None = None
 
 
 def _clean_topics(topics: list[str]) -> list[str]:
@@ -40,36 +48,159 @@ def _clean_topics(topics: list[str]) -> list[str]:
 
 def _topic_for_role(role: str) -> str:
     normalized = (role or "").strip().lower()
-    if normalized == "student":
+    if normalized == "estudiante":
         return settings.fcm_topic_students
-    if normalized == "staff":
+    if normalized == "personal":
         return settings.fcm_topic_staff
-    if normalized in {"familias", "family", "families"}:
+    if normalized == "familiar":
         return settings.fcm_topic_families
     return settings.fcm_topic_students
 
 
 def _validate_role_initial_grade(role: str, initial_grade: int | None) -> int | None:
     normalized = (role or "").strip().lower()
-    if normalized == "student":
+    if normalized == "estudiante":
         if initial_grade is None:
             raise HTTPException(status_code=400, detail="El grado inicial es obligatorio para estudiantes")
         return initial_grade
     return None
 
 
+def _normalize_role_value(role: str | None) -> str | None:
+    if role is None:
+        return None
+    normalized = role.strip().lower()
+    if normalized == "estudiante":
+        return "estudiante"
+    if normalized == "personal":
+        return "personal"
+    if normalized == "familiar":
+        return "familiar"
+    return normalized
+
+
 def _lan_ports_for_topics(topics: list[str]) -> list[int]:
     mapping = {
-        settings.fcm_topic_students: settings.lan_port_students,
-        settings.fcm_topic_staff: settings.lan_port_staff,
-        settings.fcm_topic_families: settings.lan_port_families,
+        settings.fcm_topic_students: settings.lan_port_estudiante,
+        settings.fcm_topic_staff: settings.lan_port_personal,
+        settings.fcm_topic_families: settings.lan_port_familiar,
     }
     ports: list[int] = []
     for topic in topics:
-        port = mapping.get(topic, settings.lan_port_students)
+        port = mapping.get(topic, settings.lan_port_estudiante)
         if port not in ports:
             ports.append(port)
     return ports
+
+
+def _resolve_targets_for_delivery(topics: list[str], lan_ports: list[int]) -> list[str]:
+    roles = set()
+    mapping = {
+        "estudiante": (settings.fcm_topic_students, settings.lan_port_estudiante),
+        "personal": (settings.fcm_topic_staff, settings.lan_port_personal),
+        "familiar": (settings.fcm_topic_families, settings.lan_port_familiar),
+    }
+    for role, (topic, port) in mapping.items():
+        if topic in topics or port in lan_ports:
+            roles.add(role)
+    return sorted(roles)
+
+
+def _sync_user_status_to_hosting(
+    user: models.User,
+    session: requests.Session | None = None,
+    log_errors: bool = True,
+) -> bool:
+    if not settings.hosting_sync_enabled:
+        return True
+    if not settings.hosting_base_url:
+        return True
+    if not user.dni:
+        return True
+    base_url = settings.hosting_base_url.rstrip("/")
+    endpoint = f"{base_url}/api/angel_guardian/users/status"
+    headers = {"Content-Type": "application/json"}
+    if settings.hosting_api_key:
+        headers["X-API-Key"] = settings.hosting_api_key
+    payload = {
+        "dni": user.dni,
+        "role": user.role,
+        "active": bool(user.active),
+    }
+    try:
+        client = session or requests
+        response = client.post(endpoint, json=payload, headers=headers, timeout=5)
+        if response.status_code >= 400:
+            if log_errors:
+                logger.warning(
+                    "Hosting user status sync fallo (%s): %s",
+                    response.status_code,
+                    response.text.strip() or "sin detalle",
+                )
+            return False
+        return True
+    except Exception as exc:  # pragma: no cover - external dependency
+        if log_errors:
+            logger.warning("Hosting user status sync error: %s", exc)
+        return False
+
+
+def _sync_fcm_for_user(
+    db: Session,
+    user: models.User,
+    previous_active: bool,
+    previous_role: str | None,
+) -> None:
+    if not settings.enable_fcm:
+        return
+    if not user.id:
+        return
+    tokens = [
+        device.fcm_token
+        for device in db.query(models.Device).filter(models.Device.user_id == user.id).all()
+        if device.fcm_token
+    ]
+    if not tokens:
+        return
+
+    cleanup_topics = [
+        settings.fcm_topic_students,
+        settings.fcm_topic_staff,
+        settings.fcm_topic_families,
+    ]
+
+    def unsubscribe_all() -> None:
+        for token in tokens:
+            try:
+                fcm.unsubscribe_token_from_topics(
+                    token,
+                    cleanup_topics,
+                    settings.firebase_credentials_path,
+                )
+            except Exception as exc:  # pragma: no cover - external dependency
+                logger.warning("FCM: error al desuscribir token ..%s: %s", token[-8:], exc)
+
+    def subscribe_role() -> None:
+        topics = [_topic_for_role(user.role)]
+        for token in tokens:
+            try:
+                fcm.subscribe_token_to_topics(
+                    token,
+                    topics,
+                    settings.firebase_credentials_path,
+                )
+            except Exception as exc:  # pragma: no cover - external dependency
+                logger.warning("FCM: error al suscribir token ..%s: %s", token[-8:], exc)
+
+    role_changed = (previous_role or "").strip().lower() != (user.role or "").strip().lower()
+    if previous_active and not user.active:
+        unsubscribe_all()
+    elif not previous_active and user.active:
+        unsubscribe_all()
+        subscribe_role()
+    elif user.active and role_changed:
+        unsubscribe_all()
+        subscribe_role()
 
 
 def _ensure_utc(value: datetime) -> datetime:
@@ -94,13 +225,10 @@ def _clean_lan_ports(ports: list[int]) -> list[int]:
 
 def _normalize_targets(targets: list[str]) -> list[str]:
     aliases = {
-        "students": "students",
-        "student": "students",
-        "staff": "staff",
-        "families": "families",
-        "family": "families",
-        "familia": "families",
-        "familias": "families",
+        "estudiantes": "estudiantes",
+        "estudiante": "estudiantes",
+        "personal": "personal",
+        "familiar": "familiar",
     }
     unique: list[str] = []
     for target in targets or []:
@@ -143,14 +271,14 @@ def _resolve_gateway_channels(
         raise HTTPException(status_code=400, detail="Debe habilitar LAN, FCM o ambos")
 
     mapping = {
-        "students": (settings.fcm_topic_students, settings.lan_port_students),
-        "staff": (settings.fcm_topic_staff, settings.lan_port_staff),
-        "families": (settings.fcm_topic_families, settings.lan_port_families),
+        "estudiantes": (settings.fcm_topic_students, settings.lan_port_estudiante),
+        "personal": (settings.fcm_topic_staff, settings.lan_port_personal),
+        "familiar": (settings.fcm_topic_families, settings.lan_port_familiar),
     }
     topics: list[str] = []
     ports: list[int] = []
     for target in targets:
-        topic, port = mapping.get(target, (settings.fcm_topic_students, settings.lan_port_students))
+        topic, port = mapping.get(target, (settings.fcm_topic_students, settings.lan_port_estudiante))
         if send_fcm and topic not in topics:
             topics.append(topic)
         if send_lan and port not in ports:
@@ -229,11 +357,47 @@ def _send_notification(
     if not send_lan and not send_fcm:
         return {"status": "error", "detail": "No hay canales habilitados para el envio"}
 
-    message = crud.create_message(db, title, body, settings.default_source)
-
     clean_topics = _clean_topics(topics)
     if not clean_topics:
         clean_topics = [settings.fcm_topic_students]
+
+    ports: list[int] = []
+    if send_lan:
+        ports = _clean_lan_ports(lan_ports or []) if lan_ports else _lan_ports_for_topics(clean_topics)
+
+    message = crud.create_message(db, title, body, settings.default_source)
+    audience_targets = _resolve_targets_for_delivery(
+        clean_topics if send_fcm else [],
+        ports if send_lan else [],
+    )
+    try:
+        crud.upsert_message_audience(
+            db,
+            message.message_id,
+            audience_targets,
+            clean_topics if send_fcm else [],
+            ports if send_lan else [],
+        )
+    except Exception as exc:  # pragma: no cover - metadata only
+        logger.warning("No se pudo guardar audiencia de mensaje %s: %s", message.message_id, exc)
+    logger.info(
+        "Alerta creada message_id=%s title=%s send_lan=%s send_fcm=%s",
+        message.message_id,
+        title,
+        send_lan,
+        send_fcm,
+    )
+    log_path = os.getenv("AG_ALERT_DEBUG_FILE", "").strip()
+    if log_path:
+        try:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(
+                    f"[{datetime.now(timezone.utc).isoformat()}] "
+                    f"message_id={message.message_id} title={title} "
+                    f"send_lan={send_lan} send_fcm={send_fcm}\n"
+                )
+        except Exception as exc:  # pragma: no cover - debug-only path
+            logger.warning("No se pudo escribir AG_ALERT_DEBUG_FILE: %s", exc)
 
     lan_result = {"status": "skipped", "detail": "sendLAN false"}
     if send_lan:
@@ -249,7 +413,6 @@ def _send_notification(
                 lan_payload["correlationId"] = event_id
                 lan_payload["channel"] = "LAN"
             lan_results = []
-            ports = _clean_lan_ports(lan_ports or []) if lan_ports else _lan_ports_for_topics(clean_topics)
             for port in ports:
                 try:
                     result = lan.send_broadcast(
@@ -427,15 +590,129 @@ def _stop_scheduler() -> None:
         _scheduler_thread.join(timeout=5)
 
 
+def _start_sync_service() -> None:
+    global _sync_service, _sync_thread
+    if not settings.hosting_sync_enabled:
+        logger.info("✓ Hosting sync service disabled (hosting_sync_enabled=False)")
+        return
+    if not settings.hosting_base_url:
+        logger.warning("⚠️ hosting_sync_enabled=True pero hosting_base_url no configurado")
+        return
+    
+    try:
+        _sync_service = SyncService(
+            api_base_url=settings.hosting_base_url,
+            api_key=settings.hosting_api_key or "",
+            interval_seconds=settings.hosting_sync_interval_seconds,
+        )
+        _sync_thread = _sync_service.start(
+            db=SessionLocal(),
+            interval_seconds=settings.hosting_sync_interval_seconds,
+        )
+        logger.info(
+            f"✓ Hosting sync service iniciado (API: {settings.hosting_base_url}, "
+            f"intervalo: {settings.hosting_sync_interval_seconds}s)"
+        )
+    except Exception as exc:  # pragma: no cover
+        logger.error(f"❌ Error al iniciar hosting sync service: {exc}", exc_info=True)
+
+
+def _stop_sync_service() -> None:
+    global _sync_service, _sync_thread
+    if _sync_service:
+        try:
+            _sync_service.stop()
+            if _sync_thread:
+                _sync_thread.join(timeout=5)
+            logger.info("✓ Hosting sync service detenido")
+        except Exception as exc:  # pragma: no cover
+            logger.error(f"❌ Error al detener hosting sync service: {exc}", exc_info=True)
+        finally:
+            _sync_service = None
+            _sync_thread = None
+
+
+def _sync_all_user_statuses_once() -> None:
+    if not settings.hosting_sync_enabled:
+        return
+    if not settings.hosting_base_url:
+        return
+    db = SessionLocal()
+    ok_count = 0
+    fail_count = 0
+    try:
+        users = db.query(models.User).all()
+        session = requests.Session()
+        for user in users:
+            if _sync_user_status_to_hosting(user, session=session, log_errors=False):
+                ok_count += 1
+            else:
+                fail_count += 1
+        logger.info(
+            "✓ Hosting user status sync completado (ok=%s, error=%s)",
+            ok_count,
+            fail_count,
+        )
+    except Exception as exc:  # pragma: no cover
+        logger.warning("⚠️ Error en user status sync: %s", exc)
+    finally:
+        db.close()
+
+
+def _user_status_sync_loop(stop_event: threading.Event, interval_seconds: int) -> None:
+    logger.info(
+        "✓ User status sync loop iniciado (intervalo: %ss)",
+        interval_seconds,
+    )
+    while not stop_event.is_set():
+        _sync_all_user_statuses_once()
+        stop_event.wait(interval_seconds)
+
+
+def _start_user_status_sync() -> None:
+    global _user_status_sync_thread, _user_status_sync_stop_event
+    if _user_status_sync_thread and _user_status_sync_thread.is_alive():
+        return
+    if not settings.hosting_sync_enabled:
+        return
+    if not settings.hosting_base_url:
+        return
+    _user_status_sync_stop_event = threading.Event()
+    _user_status_sync_thread = threading.Thread(
+        target=_user_status_sync_loop,
+        args=(
+            _user_status_sync_stop_event,
+            settings.hosting_user_status_sync_interval_seconds,
+        ),
+        name="user-status-sync",
+        daemon=True,
+    )
+    _user_status_sync_thread.start()
+
+
+def _stop_user_status_sync() -> None:
+    global _user_status_sync_thread, _user_status_sync_stop_event
+    if _user_status_sync_stop_event:
+        _user_status_sync_stop_event.set()
+    if _user_status_sync_thread:
+        _user_status_sync_thread.join(timeout=5)
+    _user_status_sync_thread = None
+    _user_status_sync_stop_event = None
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     models.Base.metadata.create_all(bind=engine)
     _start_scheduler()
+    _start_sync_service()
+    _start_user_status_sync()
 
 
 @app.on_event("shutdown")
 def on_shutdown() -> None:
     _stop_scheduler()
+    _stop_sync_service()
+    _stop_user_status_sync()
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -559,15 +836,17 @@ def create_user(payload: schemas.UserCreate, db: Session = Depends(get_db)) -> d
     if crud.get_user_by_dni(db, payload.dni):
         raise HTTPException(status_code=400, detail="DNI ya registrado")
 
-    initial_grade = _validate_role_initial_grade(payload.role.value, payload.initial_grade)
+    normalized_role = _normalize_role_value(payload.role.value)
+    initial_grade = _validate_role_initial_grade(normalized_role or payload.role.value, payload.initial_grade)
     user = crud.create_user(
         db,
         payload.dni,
         payload.first_name.strip(),
         payload.last_name.strip(),
-        payload.role.value,
+        normalized_role or payload.role.value,
         initial_grade,
     )
+    _sync_user_status_to_hosting(user)
     return api_response(
         "success",
         "Usuario creado",
@@ -585,6 +864,9 @@ def list_users(include_inactive: bool = True, db: Session = Depends(get_db)) -> 
         device = crud.get_latest_device(db, user.id)
         activated = device is not None
         activated_at = isoformat_z(device.activated_at) if device else None
+        fcm_enabled = device.fcm_enabled if device else None
+        fcm_updated_at = isoformat_z(device.fcm_updated_at) if device and device.fcm_updated_at else None
+        fcm_last_error = device.fcm_last_error if device else None
         items.append(
             {
                 "user_id": user.id,
@@ -599,6 +881,9 @@ def list_users(include_inactive: bool = True, db: Session = Depends(get_db)) -> 
                 "activated": activated,
                 "device_id": device.id if device else None,
                 "activated_at": activated_at,
+                "fcm_enabled": fcm_enabled,
+                "fcm_updated_at": fcm_updated_at,
+                "fcm_last_error": fcm_last_error,
             }
         )
     return api_response("success", "Usuarios", {"items": items})
@@ -610,20 +895,24 @@ def update_user(user_id: int, payload: schemas.UserUpdate, db: Session = Depends
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
 
+    previous_active = user.active
+    previous_role = user.role
+
     if payload.dni and payload.dni != user.dni:
         if crud.get_user_by_dni(db, payload.dni):
             raise HTTPException(status_code=400, detail="DNI ya registrado")
 
-    role_value = payload.role.value if payload.role else user.role
+    role_value_raw = payload.role.value if payload.role else user.role
+    role_value = _normalize_role_value(role_value_raw) or role_value_raw
     initial_grade_value = payload.initial_grade if payload.initial_grade is not None else user.initial_grade
-    if role_value == "student" and initial_grade_value is None:
+    if role_value == "estudiante" and initial_grade_value is None:
         raise HTTPException(status_code=400, detail="El grado inicial es obligatorio para estudiantes")
 
     force_grade = False
     initial_grade_param = None
     if payload.initial_grade is not None:
         initial_grade_param = payload.initial_grade
-    elif role_value != "student" and payload.role is not None:
+    elif role_value != "estudiante" and payload.role is not None:
         force_grade = True
         initial_grade_param = None
 
@@ -633,11 +922,13 @@ def update_user(user_id: int, payload: schemas.UserUpdate, db: Session = Depends
         dni=payload.dni,
         first_name=payload.first_name,
         last_name=payload.last_name,
-        role=payload.role.value if payload.role else None,
+        role=_normalize_role_value(payload.role.value) if payload.role else None,
         initial_grade=initial_grade_param,
         active=payload.active,
         force_grade=force_grade,
     )
+    _sync_user_status_to_hosting(updated)
+    _sync_fcm_for_user(db, updated, previous_active, previous_role)
     device = crud.get_latest_device(db, user_id)
     activated = device is not None
     activated_at = isoformat_z(device.activated_at) if device else None
@@ -668,7 +959,11 @@ def deactivate_user(user_id: int, db: Session = Depends(get_db)) -> dict:
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
 
+    previous_active = user.active
+    previous_role = user.role
     crud.deactivate_user(db, user)
+    _sync_user_status_to_hosting(user)
+    _sync_fcm_for_user(db, user, previous_active, previous_role)
     return api_response("success", "Usuario desactivado", {"user_id": user.id})
 
 @app.post("/api/users/{user_id}/activation")
@@ -701,6 +996,9 @@ def get_user_status(user_id: int, db: Session = Depends(get_db)) -> dict:
     device = crud.get_latest_device(db, user_id)
     activated = device is not None
     activated_at = isoformat_z(device.activated_at) if device else None
+    fcm_enabled = device.fcm_enabled if device else None
+    fcm_updated_at = isoformat_z(device.fcm_updated_at) if device and device.fcm_updated_at else None
+    fcm_last_error = device.fcm_last_error if device else None
 
     return api_response(
         "success",
@@ -718,6 +1016,9 @@ def get_user_status(user_id: int, db: Session = Depends(get_db)) -> dict:
             "activated": activated,
             "device_id": device.id if device else None,
             "activated_at": activated_at,
+            "fcm_enabled": fcm_enabled,
+            "fcm_updated_at": fcm_updated_at,
+            "fcm_last_error": fcm_last_error,
         },
     )
 
@@ -740,7 +1041,13 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
         raise HTTPException(status_code=400, detail="Codigo de activacion expirado")
 
     crud.mark_activation_used(db, activation)
-    device = crud.upsert_device(db, user.id, payload.device_uuid, payload.fcm_token)
+    device, removed_tokens = crud.upsert_device_with_limit(
+        db,
+        user.id,
+        payload.device_uuid,
+        payload.fcm_token,
+        settings.max_devices_per_user,
+    )
 
     topics = [_topic_for_role(user.role)]
     cleanup_topics = [
@@ -750,6 +1057,17 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
     ]
     subscription_result = {"status": "skipped", "detail": "FCM disabled"}
     if settings.enable_fcm:
+        cleanup_tokens = [token for token in removed_tokens if token and token != payload.fcm_token]
+        for token in cleanup_tokens:
+            try:
+                fcm.unsubscribe_token_from_topics(
+                    token,
+                    cleanup_topics,
+                    settings.firebase_credentials_path,
+                )
+                logger.info("FCM: token ..%s desuscripto (cleanup dispositivos)", token[-8:])
+            except Exception as exc:  # pragma: no cover - external dependency
+                logger.warning("FCM: error al desuscribir token ..%s: %s", token[-8:], exc)
         token_tail = payload.fcm_token[-8:] if payload.fcm_token else "n/a"
         try:
             fcm.unsubscribe_token_from_topics(
@@ -770,6 +1088,16 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
         except Exception as exc:  # pragma: no cover - external dependency
             subscription_result = {"status": "error", "detail": str(exc)}
 
+    fcm_error = (subscription_result or {}).get("detail")
+    fcm_enabled = (subscription_result or {}).get("status") == "success"
+    crud.update_device_fcm_status(
+        db,
+        payload.device_uuid,
+        fcm_enabled,
+        fcm_token=payload.fcm_token,
+        last_error=None if fcm_enabled else fcm_error,
+    )
+
     return api_response(
         "success",
         "Dispositivo activado",
@@ -777,6 +1105,30 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
             "device_id": device.id,
             "subscribed_topics": topics,
             "subscription": subscription_result,
+        },
+    )
+
+
+@app.post("/api/devices/fcm-status")
+def update_fcm_status(payload: schemas.FcmStatusUpdate, db: Session = Depends(get_db)) -> dict:
+    device = crud.update_device_fcm_status(
+        db,
+        payload.device_uuid,
+        payload.fcm_enabled,
+        fcm_token=payload.fcm_token,
+        last_error=payload.last_error,
+    )
+    if not device:
+        raise HTTPException(status_code=404, detail="Dispositivo no encontrado")
+
+    return api_response(
+        "success",
+        "Estado FCM actualizado",
+        {
+            "device_id": device.id,
+            "device_uuid": device.device_uuid,
+            "fcm_enabled": bool(device.fcm_enabled),
+            "fcm_updated_at": isoformat_z(device.fcm_updated_at) if device.fcm_updated_at else None,
         },
     )
 
@@ -828,9 +1180,9 @@ def create_schedule(payload: schemas.ScheduleNotification, db: Session = Depends
             settings.fcm_topic_families,
         ]
         lan_ports = [
-            settings.lan_port_students,
-            settings.lan_port_staff,
-            settings.lan_port_families,
+            settings.lan_port_estudiante,
+            settings.lan_port_personal,
+            settings.lan_port_familiar,
         ]
     else:
         topics = _clean_topics(payload.topics)
@@ -937,3 +1289,414 @@ def register_read(payload: schemas.ReadRequest, db: Session = Depends(get_db)) -
             "read_at": isoformat_z(record.read_at),
         },
     )
+
+
+# ============================================================================
+# READING CONFIRMATIONS ENDPOINTS - Arquitectura de Buzón
+# ============================================================================
+
+
+@app.post("/api/v1/confirmations/webhook")
+async def receive_confirmation(
+    payload: schemas.ReadingConfirmationRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    Endpoint para recibir confirmaciones de lectura desde:
+    - App móvil (vía Socket LAN)
+    - App móvil (vía FCM relay)
+    - Hosting PHP (vía polling del servidor)
+    
+    Expected JSON:
+    {
+      "header": {
+        "version": "1.0",
+        "tipo": "ACK_LECTURA"
+      },
+      "payload": {
+        "dni": "44123456",
+        "id_alerta": "ALERTA_001",
+        "timestamp": "2023-10-27T10:30:00Z",
+        "metodo": "FCM"  // FCM, LAN, HOSTING
+      }
+    }
+    """
+    debug_enabled = os.getenv("AG_CONFIRM_DEBUG", "").strip().lower() in {"1", "true", "yes", "y", "on"}
+    if debug_enabled:
+        try:
+            raw_body = await request.body()
+            raw_text = raw_body.decode("utf-8", errors="replace")
+            headers = dict(request.headers)
+            for key in ("authorization", "x-api-key", "x-auth-token", "x-gatillador-token"):
+                if key in headers:
+                    headers[key] = "***"
+            client_host = request.client.host if request.client else "unknown"
+            logger.info("CONFIRM DEBUG raw client=%s headers=%s body=%s", client_host, headers, raw_text)
+
+            log_path = os.getenv("AG_CONFIRM_DEBUG_FILE", "").strip() or "confirmations_debug.log"
+            try:
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write(
+                        f"[{datetime.now(timezone.utc).isoformat()}] "
+                        f"client={client_host} headers={headers} body={raw_text}\n"
+                    )
+            except Exception as file_exc:  # pragma: no cover - debug-only path
+                logger.warning("CONFIRM DEBUG no se pudo escribir archivo: %s", file_exc)
+        except Exception as exc:  # pragma: no cover - debug-only path
+            logger.warning("CONFIRM DEBUG error leyendo request: %s", exc)
+
+    try:
+        header = payload.header
+        body = payload.payload
+        
+        # Validar versión del protocolo
+        if header.version != "1.0":
+            logger.warning("Versión de protocolo no soportada: %s", header.version)
+            return api_response(
+                "warning",
+                "Versión de protocolo no soportada",
+                {"version": header.version},
+            )
+        
+        dni = body.dni
+        message_id = body.id_alerta
+        timestamp_str = body.timestamp
+        method = body.metodo
+
+        if debug_enabled:
+            logger.info(
+                "CONFIRM DEBUG parsed dni=%s id_alerta=%s timestamp=%s metodo=%s",
+                dni,
+                message_id,
+                timestamp_str,
+                method,
+            )
+            log_path = os.getenv("AG_CONFIRM_DEBUG_FILE", "").strip() or "confirmations_debug.log"
+            try:
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write(
+                        f"[{datetime.now(timezone.utc).isoformat()}] "
+                        f"parsed dni={dni} id_alerta={message_id} timestamp={timestamp_str} metodo={method}\n"
+                    )
+            except Exception as file_exc:  # pragma: no cover - debug-only path
+                logger.warning("CONFIRM DEBUG no se pudo escribir archivo: %s", file_exc)
+        
+        # Validaciones básicas
+        if not dni or not message_id or not timestamp_str:
+            raise HTTPException(
+                status_code=400,
+                detail="DNI, id_alerta y timestamp son requeridos",
+            )
+        
+        # Parsear timestamp
+        try:
+            if timestamp_str.endswith("Z"):
+                timestamp = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
+            else:
+                timestamp = datetime.fromisoformat(timestamp_str)
+            if timestamp.tzinfo is None:
+                timestamp = timestamp.replace(tzinfo=timezone.utc)
+        except ValueError:
+            logger.warning("Timestamp inválido: %s", timestamp_str)
+            timestamp = utcnow()
+        
+        # Buscar usuario por DNI
+        user = crud.get_user_by_dni(db, dni)
+        user_id = user.id if user else None
+        
+        # Crear confirmación
+        confirmation = crud.create_reading_confirmation(
+            db=db,
+            message_id=message_id,
+            dni=dni,
+            timestamp=timestamp,
+            communication_method=method,
+            user_id=user_id,
+        )
+        
+        # Procesar confirmación
+        if user:
+            crud.process_reading_confirmation(db, confirmation, user_id)
+            logger.info(
+                "Confirmación recibida: %s (%s) leyó %s vía %s",
+                user.name,
+                dni,
+                message_id,
+                method,
+            )
+        else:
+            crud.process_reading_confirmation(db, confirmation, None)
+            logger.warning(
+                "Confirmación recibida pero DNI no encontrado: %s (mensaje: %s)",
+                dni,
+                message_id,
+            )
+        
+        # Actualizar estadísticas
+        try:
+            crud.update_message_read_statistics(db, message_id)
+        except Exception as e:
+            logger.warning("Error actualizando estadísticas: %s", e)
+        
+        return api_response(
+            "success",
+            "Confirmación recibida y procesada",
+            {
+                "confirmation_id": confirmation.id,
+                "user_found": user is not None,
+                "user_id": user_id,
+            },
+        )
+        
+    except Exception as e:
+        logger.exception("Error al procesar confirmación: %s", e)
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/v1/readings/{message_id}")
+def get_message_readers(
+    message_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    Obtiene quién leyó una alerta.
+    
+    Returns:
+    {
+      "message_id": "msg_123",
+      "title": "Alerta de Emergencia",
+      "total_readers": 25,
+      "total_confirmations": 26,  // Puede haber múltiples confirmaciones por usuario
+      "readers": [
+        {
+          "user_id": 1,
+          "dni": "44123456",
+          "first_name": "Juan",
+          "last_name": "Pérez",
+          "read_at": "2023-10-27T10:30:00Z",
+          "communication_method": "FCM"
+        },
+        ...
+      ]
+    }
+    """
+    try:
+        message, readers = crud.get_message_readers_with_details(db, message_id)
+        
+        if not message:
+            raise HTTPException(status_code=404, detail="Mensaje no encontrado")
+        
+        # Formatear respuesta
+        readers_data = [
+            {
+                "user_id": reader["user_id"],
+                "dni": reader["dni"],
+                "first_name": reader["first_name"] or "Desconocido",
+                "last_name": reader["last_name"] or "",
+                "full_name": f"{reader['first_name'] or ''} {reader['last_name'] or ''}".strip(),
+                "read_at": isoformat_z(reader["read_at"]),
+                "communication_method": reader["communication_method"],
+            }
+            for reader in readers
+        ]
+        
+        # Obtener estadísticas
+        stats = crud.get_or_create_message_read_statistics(db, message_id)
+        
+        return api_response(
+            "success",
+            "Datos de lecturas obtenidos",
+            {
+                "message_id": message.message_id,
+                "title": message.title,
+                "total_readers": stats.total_users_read,
+                "total_confirmations": stats.total_confirmations,
+                "last_read_at": isoformat_z(stats.last_read_at) if stats.last_read_at else None,
+                "readers": readers_data,
+            },
+        )
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Error obteniendo lecturas: %s", e)
+        raise HTTPException(status_code=500, detail="Error obteniendo datos de lecturas")
+
+
+@app.get("/api/v1/confirmations/pending")
+def get_pending_confirmations(
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    Endpoint administrativo para listar confirmaciones sin procesar.
+    
+    Útil para debugging y monitoreo del sistema de sincronización.
+    """
+    try:
+        confirmations = crud.get_unprocessed_confirmations(db)
+        
+        data = [
+            {
+                "id": conf.id,
+                "message_id": conf.message_id,
+                "dni": conf.dni,
+                "user_id": conf.user_id,
+                "timestamp": isoformat_z(conf.timestamp),
+                "communication_method": conf.communication_method,
+                "received_at": isoformat_z(conf.received_at),
+            }
+            for conf in confirmations
+        ]
+        
+        return api_response(
+            "success",
+            f"{len(confirmations)} confirmaciones sin procesar",
+            {
+                "total": len(confirmations),
+                "confirmations": data,
+            },
+        )
+        
+    except Exception as e:
+        logger.exception("Error obteniendo confirmaciones: %s", e)
+        raise HTTPException(status_code=500, detail="Error obteniendo confirmaciones")
+
+
+# ============================================================================
+# DASHBOARD - ANÁLISIS DE LECTURAS DEL DÍA
+# ============================================================================
+
+@app.get("/api/v1/dashboard/today-readings")
+def get_today_readings(
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    Endpoint para dashboard: Retorna alertas de hoy con estado de lecturas.
+    
+    Agrupa por mensaje, mostrando solo:
+    - Quién leyó (con DNI, nombre, rol, curso, hora)
+    """
+    try:
+        role_totals = {
+            "estudiante": 0,
+            "personal": 0,
+            "familiar": 0,
+        }
+        role_counts = (
+            db.query(models.User.role, func.count(models.User.id))
+            .filter(models.User.active.is_(True))
+            .group_by(models.User.role)
+            .all()
+        )
+        for role, count in role_counts:
+            normalized = (role or "").strip().lower()
+            if normalized in role_totals:
+                role_totals[normalized] = count
+
+        # Usar limites del dia en zona horaria local, pero filtrar en UTC
+        now_local = datetime.now().astimezone()
+        local_today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        local_today_end = local_today_start + timedelta(days=1)
+        today_start = local_today_start.astimezone(timezone.utc)
+        today_end = local_today_end.astimezone(timezone.utc)
+        
+        # Obtener mensajes de hoy
+        messages = (
+            db.query(models.Message)
+            .filter(models.Message.created_at >= today_start)
+            .filter(models.Message.created_at < today_end)
+            .order_by(models.Message.created_at.desc())
+            .all()
+        )
+        
+        result = []
+        
+        for msg in messages:
+            audience = (
+                db.query(models.MessageAudience)
+                .filter(models.MessageAudience.message_id == msg.message_id)
+                .one_or_none()
+            )
+            targets = list(audience.targets) if audience and audience.targets else []
+            # Confirmaciones de este mensaje
+            confirmations = (
+                db.query(models.ReadingConfirmation)
+                .filter(models.ReadingConfirmation.message_id == msg.message_id)
+                .order_by(models.ReadingConfirmation.timestamp.asc())
+                .all()
+            )
+            
+            # Usuarios que leyeron
+            read_users = []
+            read_counts_by_role = {
+                "estudiante": 0,
+                "personal": 0,
+                "familiar": 0,
+            }
+            seen_users = set()
+            for conf in confirmations:
+                user = None
+                if conf.user_id:
+                    user = db.query(models.User).get(conf.user_id)
+                elif conf.dni:
+                    user = (
+                        db.query(models.User)
+                        .filter(models.User.dni == conf.dni)
+                        .one_or_none()
+                    )
+                if not user:
+                    continue
+
+                user_key = f"user:{user.id}"
+                if user_key in seen_users:
+                    continue
+                seen_users.add(user_key)
+
+                normalized_role = (user.role or "").strip().lower()
+                if normalized_role in read_counts_by_role:
+                    read_counts_by_role[normalized_role] += 1
+
+                read_users.append({
+                    "dni": user.dni or "N/A",
+                    "name": user.name,
+                    "first_name": user.first_name,
+                    "last_name": user.last_name,
+                    "role": user.role,
+                    "grade": user.initial_grade,
+                    "read_at": isoformat_z(conf.timestamp),
+                    "method": conf.communication_method,
+                    "status": "✅ Leído"
+                })
+            
+            # Estadísticas
+            read_count = len(read_users)
+            
+            result.append({
+                "message_id": msg.message_id,
+                "title": msg.title,
+                "body": msg.body,
+                "sent_at": isoformat_z(msg.created_at),
+                "targets": targets,
+                "statistics": {
+                    "read_count": read_count,
+                    "total_confirmations": len(confirmations),
+                    "read_counts_by_role": read_counts_by_role,
+                },
+                "users": read_users
+            })
+        
+        return api_response(
+            "success",
+            f"Análisis de {len(result)} alertas de hoy",
+            {
+                "date": local_today_start.date().isoformat(),
+                "total_alerts": len(result),
+                "totals_by_role": role_totals,
+                "alerts": result
+            }
+        )
+        
+    except Exception as e:
+        logger.exception("Error obteniendo análisis de lecturas: %s", e)
+        raise HTTPException(status_code=500, detail="Error obteniendo análisis")

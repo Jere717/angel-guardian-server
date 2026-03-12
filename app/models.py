@@ -44,6 +44,9 @@ class Device(Base):
     device_uuid: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
     fcm_token: Mapped[str] = mapped_column(String(512), nullable=False)
     activated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    fcm_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    fcm_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    fcm_last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     user: Mapped[User] = relationship("User", back_populates="devices")
 
@@ -68,6 +71,17 @@ class Message(Base):
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     body: Mapped[str] = mapped_column(Text, nullable=False)
     source: Mapped[str] = mapped_column(String(40), nullable=False, default="server")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MessageAudience(Base):
+    __tablename__ = "message_audiences"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    targets: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    topics: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    lan_ports: Mapped[list[int]] = mapped_column(JSON, nullable=False, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -140,3 +154,53 @@ def build_channel_event_id(event_id: str, channel: str) -> str:
     if event_id.endswith(suffix):
         return event_id
     return f"{event_id}{suffix}"
+
+
+COMMUNICATION_METHOD_LAN = "LAN"
+COMMUNICATION_METHOD_FCM = "FCM"
+COMMUNICATION_METHOD_HOSTING = "HOSTING"
+
+
+class ReadingConfirmation(Base):
+    """
+    Tabla para almacenar confirmaciones de lectura desde el "buzón" (Hosting PHP).
+    
+    Esta tabla es parte de la Arquitectura de Buzón con Sincronización Diferida.
+    Almacena confirmaciones de lectura que:
+    - Llegan del Hosting PHP (vía polling del servidor Python)
+    - Vienen directamente de LAN (Socket TCP)
+    - Vienen de FCM
+    
+    El servidor Python vincula el DNI recibido con la base de datos local
+    para obtener Nombre, Apellido y otros datos del usuario.
+    """
+    __tablename__ = "reading_confirmations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    dni: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    communication_method: Mapped[str] = mapped_column(String(20), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    processed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    
+    user: Mapped[User | None] = relationship("User")
+
+
+class MessageReadStatistics(Base):
+    """
+    Tabla de estadísticas de lectura por mensaje.
+    
+    Proporciona un resumen rápido de quién leyó cada mensaje
+    sin necesidad de hacer JOIN complicados.
+    """
+    __tablename__ = "message_read_statistics"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    total_confirmations: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_users_read: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

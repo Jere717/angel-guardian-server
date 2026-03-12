@@ -7,10 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class UserRole(str, Enum):
-    student = "student"
-    staff = "staff"
-    family = "family"
-    families = "familias"
+    estudiante = "estudiante"
+    personal = "personal"
+    familiar = "familiar"
 
 
 class UserCreate(BaseModel):
@@ -49,6 +48,13 @@ class ActivationRequest(BaseModel):
 class ActivationResult(BaseModel):
     device_id: int
     subscribed_topics: List[str]
+
+
+class FcmStatusUpdate(BaseModel):
+    device_uuid: str = Field(..., min_length=4, max_length=120)
+    fcm_enabled: bool
+    fcm_token: Optional[str] = Field(default=None, min_length=6, max_length=512)
+    last_error: Optional[str] = Field(default=None, max_length=500)
 
 
 class SendNotification(BaseModel):
@@ -100,3 +106,56 @@ class ScheduleNotification(BaseModel):
     send_fcm: Optional[bool] = Field(default=True, alias="sendFCM")
     send_all: bool = Field(default=False, alias="sendAll")
     model_config = ConfigDict(populate_by_name=True)
+
+
+class ConfirmationPayloadHeader(BaseModel):
+    """Header del protocolo de confirmación de lectura"""
+    version: str = Field(default="1.0")
+    tipo: str = Field(default="ACK_LECTURA")
+
+
+class ConfirmationPayloadBody(BaseModel):
+    """Payload del protocolo de confirmación de lectura"""
+    dni: str = Field(..., min_length=6, max_length=32)
+    id_alerta: str = Field(..., min_length=1, max_length=40, alias="idAlerta")
+    timestamp: str = Field(...)
+    metodo: str = Field(default="FCM")  # FCM, LAN, HOSTING
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class ReadingConfirmationRequest(BaseModel):
+    """Request para registrar una confirmación de lectura (desde Hosting PHP o App)"""
+    header: ConfirmationPayloadHeader
+    payload: ConfirmationPayloadBody
+
+
+class ReadingConfirmationDTO(BaseModel):
+    """DTO para una confirmación de lectura procesada"""
+    id: int
+    message_id: str
+    dni: str
+    user_id: Optional[int]
+    timestamp: datetime
+    communication_method: str
+    received_at: datetime
+    processed: bool
+    processed_at: Optional[datetime]
+
+
+class UserReadInfo(BaseModel):
+    """Información de un usuario que leyó una alerta"""
+    user_id: int
+    dni: str
+    first_name: str
+    last_name: str
+    read_at: datetime
+    communication_method: str
+
+
+class MessageReadersResponse(BaseModel):
+    """Respuesta con lista de usuarios que leyeron una alerta"""
+    message_id: str
+    title: str
+    total_readers: int
+    total_confirmations: int
+    readers: List[UserReadInfo]

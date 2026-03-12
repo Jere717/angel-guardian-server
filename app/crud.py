@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from sqlalchemy.orm import Session
 
@@ -112,12 +112,97 @@ def upsert_device(
     if device:
         device.user_id = user_id
         device.fcm_token = fcm_token
+        device.activated_at = datetime.now(timezone.utc)
         db.add(device)
         db.commit()
         db.refresh(device)
         return device
 
     device = models.Device(user_id=user_id, device_uuid=device_uuid, fcm_token=fcm_token)
+    db.add(device)
+    db.commit()
+    db.refresh(device)
+    return device
+
+
+def upsert_device_with_limit(
+    db: Session,
+    user_id: int,
+    device_uuid: str,
+    fcm_token: str,
+    max_devices: int,
+) -> tuple[models.Device, list[str]]:
+    device = (
+        db.query(models.Device)
+        .filter(models.Device.device_uuid == device_uuid)
+        .one_or_none()
+    )
+    if device:
+        device.user_id = user_id
+        device.fcm_token = fcm_token
+        device.activated_at = datetime.now(timezone.utc)
+        db.add(device)
+    else:
+        device = models.Device(
+            user_id=user_id,
+            device_uuid=device_uuid,
+            fcm_token=fcm_token,
+        )
+        db.add(device)
+
+    db.flush()
+
+    removed_tokens: list[str] = []
+    if max_devices and max_devices > 0:
+        devices = (
+            db.query(models.Device)
+            .filter(models.Device.user_id == user_id)
+            .order_by(models.Device.activated_at.desc(), models.Device.id.desc())
+            .all()
+        )
+        keep_ids = {device.id}
+        for item in devices:
+            if item.id in keep_ids:
+                continue
+            if len(keep_ids) >= max_devices:
+                break
+            keep_ids.add(item.id)
+
+        to_remove = [item for item in devices if item.id not in keep_ids]
+        if to_remove:
+            removed_tokens = [item.fcm_token for item in to_remove if item.fcm_token]
+            for item in to_remove:
+                db.delete(item)
+
+    db.commit()
+    db.refresh(device)
+    return device, removed_tokens
+
+
+def update_device_fcm_status(
+    db: Session,
+    device_uuid: str,
+    fcm_enabled: bool,
+    fcm_token: str | None = None,
+    last_error: str | None = None,
+) -> Optional[models.Device]:
+    device = (
+        db.query(models.Device)
+        .filter(models.Device.device_uuid == device_uuid)
+        .one_or_none()
+    )
+    if not device:
+        return None
+
+    if fcm_token:
+        device.fcm_token = fcm_token
+    device.fcm_enabled = bool(fcm_enabled)
+    device.fcm_updated_at = datetime.now(timezone.utc)
+    if last_error is not None:
+        device.fcm_last_error = last_error
+    elif fcm_enabled:
+        device.fcm_last_error = None
+
     db.add(device)
     db.commit()
     db.refresh(device)
@@ -144,6 +229,39 @@ def create_message(db: Session, title: str, body: str, source: str) -> models.Me
     db.commit()
     db.refresh(message)
     return message
+
+
+def upsert_message_audience(
+    db: Session,
+    message_id: str,
+    targets: list[str] | None = None,
+    topics: list[str] | None = None,
+    lan_ports: list[int] | None = None,
+) -> models.MessageAudience:
+    record = (
+        db.query(models.MessageAudience)
+        .filter(models.MessageAudience.message_id == message_id)
+        .one_or_none()
+    )
+    if record:
+        record.targets = list(targets or [])
+        record.topics = list(topics or [])
+        record.lan_ports = list(lan_ports or [])
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+        return record
+
+    record = models.MessageAudience(
+        message_id=message_id,
+        targets=list(targets or []),
+        topics=list(topics or []),
+        lan_ports=list(lan_ports or []),
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+    return record
 
 
 def record_read(db: Session, user_id: int, message_id: str) -> models.Read:
@@ -413,3 +531,179 @@ def cancel_schedules_by_status(
         db.add(schedule)
     db.commit()
     return len(schedules)
+
+
+# ============================================================================
+# READING CONFIRMATIONS - Funciones CRUD para la Arquitectura de Buzón
+# ============================================================================
+
+
+def create_reading_confirmation(
+    db: Session,
+    message_id: str,
+    dni: str,
+    timestamp: datetime,
+    communication_method: str,
+    user_id: Optional[int] = None,
+) -> models.ReadingConfirmation:
+    """
+    Crea una nueva confirmación de lectura desde el "buzón".
+    
+    La confirmación vinculará el DNI recibido con el user_id si existe en BD.
+    """
+    confirmation = models.ReadingConfirmation(
+        message_id=message_id,
+        dni=dni,
+        user_id=user_id,
+        timestamp=timestamp,
+        communication_method=communication_method,
+        processed=False,
+    )
+    db.add(confirmation)
+    db.commit()
+    db.refresh(confirmation)
+    return confirmation
+
+
+def get_unprocessed_confirmations(db: Session) -> list[models.ReadingConfirmation]:
+    """Obtiene todas las confirmaciones que aún no han sido procesadas."""
+    return (
+        db.query(models.ReadingConfirmation)
+        .filter(models.ReadingConfirmation.processed == False)
+        .order_by(models.ReadingConfirmation.received_at.asc())
+        .all()
+    )
+
+
+def process_reading_confirmation(
+    db: Session,
+    confirmation: models.ReadingConfirmation,
+    user_id: Optional[int] = None,
+) -> models.ReadingConfirmation:
+    """
+    Marca una confirmación como procesada.
+    
+    Si se proporciona user_id, actualiza la vinculación.
+    """
+    confirmation.processed = True
+    confirmation.processed_at = datetime.now(timezone.utc)
+    if user_id is not None:
+        confirmation.user_id = user_id
+    db.add(confirmation)
+    db.commit()
+    db.refresh(confirmation)
+    return confirmation
+
+
+def get_confirmations_by_message(
+    db: Session,
+    message_id: str,
+    processed_only: bool = False,
+) -> list[models.ReadingConfirmation]:
+    """Obtiene todas las confirmaciones para un mensaje."""
+    query = db.query(models.ReadingConfirmation).filter(
+        models.ReadingConfirmation.message_id == message_id
+    )
+    if processed_only:
+        query = query.filter(models.ReadingConfirmation.processed == True)
+    return query.order_by(models.ReadingConfirmation.timestamp.asc()).all()
+
+
+def get_or_create_message_read_statistics(
+    db: Session,
+    message_id: str,
+) -> models.MessageReadStatistics:
+    """Obtiene o crea las estadísticas de lectura para un mensaje."""
+    stats = (
+        db.query(models.MessageReadStatistics)
+        .filter(models.MessageReadStatistics.message_id == message_id)
+        .one_or_none()
+    )
+    if stats is None:
+        stats = models.MessageReadStatistics(message_id=message_id)
+        db.add(stats)
+        db.commit()
+        db.refresh(stats)
+    return stats
+
+
+def update_message_read_statistics(
+    db: Session,
+    message_id: str,
+) -> models.MessageReadStatistics:
+    """
+    Actualiza las estadísticas de lectura para un mensaje basado en
+    las confirmaciones procesadas.
+    """
+    confirmations = get_confirmations_by_message(db, message_id, processed_only=True)
+    unique_users = set()
+    last_read_at = None
+    
+    for conf in confirmations:
+        if conf.user_id is not None:
+            unique_users.add(conf.user_id)
+        if last_read_at is None or conf.timestamp > last_read_at:
+            last_read_at = conf.timestamp
+    
+    stats = get_or_create_message_read_statistics(db, message_id)
+    stats.total_confirmations = len(confirmations)
+    stats.total_users_read = len(unique_users)
+    stats.last_read_at = last_read_at
+    db.add(stats)
+    db.commit()
+    db.refresh(stats)
+    return stats
+
+
+def get_message_readers_with_details(
+    db: Session,
+    message_id: str,
+) -> tuple[Optional[models.Message], list[dict]]:
+    """
+    Obtiene un mensaje y lista de usuarios que lo leyeron con sus detalles.
+    
+    Retorna una tupla (message, readers_list) donde readers_list contiene:
+    - user_id, dni, first_name, last_name, read_at, communication_method
+    """
+    message = (
+        db.query(models.Message)
+        .filter(models.Message.message_id == message_id)
+        .one_or_none()
+    )
+    
+    readers = []
+    if message:
+        confirmations = get_confirmations_by_message(db, message_id, processed_only=True)
+        for conf in confirmations:
+            reader_info = {
+                "user_id": conf.user_id,
+                "dni": conf.dni,
+                "first_name": None,
+                "last_name": None,
+                "read_at": conf.timestamp,
+                "communication_method": conf.communication_method,
+            }
+            if conf.user:
+                reader_info["first_name"] = conf.user.first_name
+                reader_info["last_name"] = conf.user.last_name
+            readers.append(reader_info)
+    
+    return message, readers
+
+
+def delete_old_confirmations(
+    db: Session,
+    days: int = 30,
+) -> int:
+    """Elimina confirmaciones procesadas más antiguas que X días."""
+    cutoff_date = datetime.now(timezone.utc) - timedelta(days=days)
+    deleted = (
+        db.query(models.ReadingConfirmation)
+        .filter(
+            models.ReadingConfirmation.processed == True,
+            models.ReadingConfirmation.processed_at < cutoff_date,
+        )
+        .delete()
+    )
+    db.commit()
+    return deleted
