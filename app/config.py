@@ -18,6 +18,7 @@ DEFAULT_CONFIG = {
     "broadcast_address": "<broadcast>",
     "lan_retries": 1,
     "lan_retry_delay_ms": 150,
+    "lan_secret_key": "e07ae586affa247ba279b6d93f0e1c8ac41afc14b02c2cc23a1e8a3cbbf0075a",
     "firebase_credentials_path": "firebase/serviceAccountKey.json",
     "default_event_id": "evento-12345",
     "default_title": "Alerta General",
@@ -41,6 +42,7 @@ class AppConfig:
     broadcast_address: str
     lan_retries: int
     lan_retry_delay_ms: int
+    lan_secret_key: str
     firebase_credentials_path: str
     default_event_id: str
     default_title: str
@@ -83,6 +85,7 @@ class AppConfig:
             broadcast_address=str(merged["broadcast_address"]),
             lan_retries=int(merged["lan_retries"]),
             lan_retry_delay_ms=int(merged["lan_retry_delay_ms"]),
+            lan_secret_key=str(merged["lan_secret_key"]),
             firebase_credentials_path=str(merged["firebase_credentials_path"]),
             default_event_id=str(merged["default_event_id"]),
             default_title=str(merged["default_title"]),
@@ -107,6 +110,7 @@ class AppConfig:
             "broadcast_address": self.broadcast_address,
             "lan_retries": self.lan_retries,
             "lan_retry_delay_ms": self.lan_retry_delay_ms,
+            "lan_secret_key": self.lan_secret_key,
             "firebase_credentials_path": self.firebase_credentials_path,
             "default_event_id": self.default_event_id,
             "default_title": self.default_title,

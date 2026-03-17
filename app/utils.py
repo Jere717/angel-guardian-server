@@ -50,6 +50,7 @@ class Settings:
     broadcast_address: str
     lan_retries: int
     lan_retry_delay_ms: int
+    lan_secret_key: str
     enable_lan: bool
     enable_fcm: bool
     default_source: str
@@ -148,6 +149,10 @@ def load_settings() -> Settings:
     lan_retry_delay_ms = int(
         os.getenv("LAN_RETRY_DELAY_MS", data.get("lan_retry_delay_ms", 150))
     )
+    lan_secret_key = os.getenv(
+        "LAN_SECRET_KEY",
+        data.get("lan_secret_key", ""),
+    )
     enable_lan = _parse_bool(os.getenv("ENABLE_LAN"), bool(data.get("enable_lan", True)))
     enable_fcm = _parse_bool(os.getenv("ENABLE_FCM"), bool(data.get("enable_fcm", True)))
     default_source = os.getenv("DEFAULT_SOURCE", data.get("default_source", "server"))
@@ -223,6 +228,7 @@ def load_settings() -> Settings:
         broadcast_address=str(broadcast_address),
         lan_retries=lan_retries,
         lan_retry_delay_ms=lan_retry_delay_ms,
+        lan_secret_key=str(lan_secret_key),
         enable_lan=enable_lan,
         enable_fcm=enable_fcm,
         default_source=str(default_source),
@@ -263,8 +269,8 @@ def generate_message_id() -> str:
     return f"MSG-{stamp}-{suffix}"
 
 
-def activation_expires_at(hours: int = 24) -> datetime:
-    return utcnow() + timedelta(hours=hours)
+def activation_expires_at(seconds: int = 60) -> datetime:
+    return utcnow() + timedelta(seconds=seconds)
 
 
 def validate_topics(topics: list[str]) -> list[str]:

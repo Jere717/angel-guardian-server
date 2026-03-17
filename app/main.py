@@ -6,7 +6,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 import requests
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Header
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from collections.abc import Generator
@@ -25,6 +25,26 @@ engine = create_engine(settings.database_url, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 app = FastAPI(title="Angel Guardian API", version="1.0.0")
+
+# Función de autenticación obligatoria
+def authenticate_request(authorization: str = Header(None, alias="Authorization")) -> str:
+    """
+    Valida el token de autorización.
+    Espera: "Bearer <token>" o solo <token> en header.
+    """
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Authorization header required")
+    
+    # Soporta "Bearer <token>" o solo <token>
+    if authorization.startswith("Bearer "):
+        token = authorization[7:]
+    else:
+        token = authorization
+    
+    if token != settings.trigger_auth_token:
+        raise HTTPException(status_code=403, detail="Invalid token")
+    
+    return token
 
 _scheduler_thread: threading.Thread | None = None
 _scheduler_stop_event: threading.Event | None = None
@@ -79,6 +99,14 @@ def _normalize_role_value(role: str | None) -> str | None:
     return normalized
 
 
+def _resolve_fcm_state(user: models.User, device: models.Device | None) -> str:
+    if not settings.enable_fcm or not user.active:
+        return "blocked"
+    if device and device.fcm_enabled is True:
+        return "active"
+    return "pending"
+
+
 def _lan_ports_for_topics(topics: list[str]) -> list[int]:
     mapping = {
         settings.fcm_topic_students: settings.lan_port_estudiante,
@@ -110,6 +138,7 @@ def _sync_user_status_to_hosting(
     user: models.User,
     session: requests.Session | None = None,
     log_errors: bool = True,
+    db: Session | None = None,
 ) -> bool:
     if not settings.hosting_sync_enabled:
         return True
@@ -117,6 +146,9 @@ def _sync_user_status_to_hosting(
         return True
     if not user.dni:
         return True
+
+    device = crud.get_latest_device(db, user.id) if db and user.id else None
+    fcm_state = _resolve_fcm_state(user, device)
     base_url = settings.hosting_base_url.rstrip("/")
     endpoint = f"{base_url}/api/angel_guardian/users/status"
     headers = {"Content-Type": "application/json"}
@@ -126,6 +158,7 @@ def _sync_user_status_to_hosting(
         "dni": user.dni,
         "role": user.role,
         "active": bool(user.active),
+        "fcm_state": fcm_state,
     }
     try:
         client = session or requests
@@ -353,6 +386,7 @@ def _send_notification(
     send_fcm: bool,
     lan_ports: list[int] | None = None,
     event_id: str | None = None,
+    message_id: str | None = None,
 ) -> dict:
     if not send_lan and not send_fcm:
         return {"status": "error", "detail": "No hay canales habilitados para el envio"}
@@ -365,7 +399,7 @@ def _send_notification(
     if send_lan:
         ports = _clean_lan_ports(lan_ports or []) if lan_ports else _lan_ports_for_topics(clean_topics)
 
-    message = crud.create_message(db, title, body, settings.default_source)
+    message = crud.create_message(db, title, body, settings.default_source, message_id)
     audience_targets = _resolve_targets_for_delivery(
         clean_topics if send_fcm else [],
         ports if send_lan else [],
@@ -421,6 +455,7 @@ def _send_notification(
                         port,
                         settings.lan_retries,
                         settings.lan_retry_delay_ms,
+                        settings.lan_secret_key,
                     )
                 except Exception as exc:
                     result = {"status": "error", "detail": str(exc), "port": port}
@@ -644,7 +679,7 @@ def _sync_all_user_statuses_once() -> None:
         users = db.query(models.User).all()
         session = requests.Session()
         for user in users:
-            if _sync_user_status_to_hosting(user, session=session, log_errors=False):
+            if _sync_user_status_to_hosting(user, session=session, log_errors=False, db=db):
                 ok_count += 1
             else:
                 fail_count += 1
@@ -761,11 +796,60 @@ def gateway_status() -> dict:
     )
 
 
+@app.get("/api/v1/users/status")
+def get_user_status_v1(
+    dni: str,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
+    user = crud.get_user_by_dni(db, dni)
+    if not user:
+        return api_response(
+            "not_found",
+            "Usuario no encontrado",
+            {
+                "dni": dni,
+                "active": False,
+                "role": None,
+                "fcm_state": "blocked",
+                "lock_fcm": True,
+            },
+        )
+
+    device = crud.get_latest_device(db, user.id)
+    activated = device is not None
+    activated_at = isoformat_z(device.activated_at) if device else None
+    fcm_enabled = device.fcm_enabled if device else None
+    fcm_updated_at = isoformat_z(device.fcm_updated_at) if device and device.fcm_updated_at else None
+    fcm_last_error = device.fcm_last_error if device else None
+    fcm_state = _resolve_fcm_state(user, device)
+    lock_fcm = (not user.active) or (fcm_state == "blocked")
+
+    return api_response(
+        "success",
+        "Estado de usuario",
+        {
+            "dni": user.dni,
+            "active": bool(user.active),
+            "role": user.role,
+            "activated": activated,
+            "activated_at": activated_at,
+            "device_id": device.id if device else None,
+            "fcm_enabled": fcm_enabled,
+            "fcm_updated_at": fcm_updated_at,
+            "fcm_last_error": fcm_last_error,
+            "fcm_state": fcm_state,
+            "lock_fcm": lock_fcm,
+        },
+    )
+
+
 @app.post("/api/v1/trigger_alert")
 def trigger_alert(
     payload: schemas.TriggerAlertRequest,
     request: Request,
     db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
 ) -> dict:
     token = _extract_auth_token(request, payload)
     token = _require_trigger_auth(token)
@@ -781,6 +865,7 @@ def trigger_alert(
 
     title = payload.alert.title.strip()
     body = payload.alert.message.strip()
+    message_id = payload.alert.message_id
     if not title:
         raise HTTPException(status_code=400, detail="Titulo invalido")
     if not body:
@@ -799,6 +884,7 @@ def trigger_alert(
         send_fcm,
         lan_ports,
         event_id=event_id,
+        message_id=message_id,
     )
 
     timestamp = isoformat_z(utcnow())
@@ -846,7 +932,7 @@ def create_user(payload: schemas.UserCreate, db: Session = Depends(get_db)) -> d
         normalized_role or payload.role.value,
         initial_grade,
     )
-    _sync_user_status_to_hosting(user)
+    _sync_user_status_to_hosting(user, db=db)
     return api_response(
         "success",
         "Usuario creado",
@@ -927,7 +1013,7 @@ def update_user(user_id: int, payload: schemas.UserUpdate, db: Session = Depends
         active=payload.active,
         force_grade=force_grade,
     )
-    _sync_user_status_to_hosting(updated)
+    _sync_user_status_to_hosting(updated, db=db)
     _sync_fcm_for_user(db, updated, previous_active, previous_role)
     device = crud.get_latest_device(db, user_id)
     activated = device is not None
@@ -954,17 +1040,18 @@ def update_user(user_id: int, payload: schemas.UserUpdate, db: Session = Depends
 
 
 @app.delete("/api/users/{user_id}")
-def deactivate_user(user_id: int, db: Session = Depends(get_db)) -> dict:
+def delete_user(user_id: int, db: Session = Depends(get_db)) -> dict:
     user = crud.get_user(db, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
 
     previous_active = user.active
     previous_role = user.role
-    crud.deactivate_user(db, user)
-    _sync_user_status_to_hosting(user)
+    user.active = False
     _sync_fcm_for_user(db, user, previous_active, previous_role)
-    return api_response("success", "Usuario desactivado", {"user_id": user.id})
+    _sync_user_status_to_hosting(user, db=db)
+    crud.delete_user(db, user)
+    return api_response("success", "Usuario eliminado", {"user_id": user.id})
 
 @app.post("/api/users/{user_id}/activation")
 def create_activation(user_id: int, db: Session = Depends(get_db)) -> dict:
@@ -1024,7 +1111,7 @@ def get_user_status(user_id: int, db: Session = Depends(get_db)) -> dict:
 
 
 @app.post("/api/activate")
-def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(get_db)) -> dict:
+def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(get_db), token: str = Depends(authenticate_request)) -> dict:
     user = crud.get_user_by_dni(db, payload.dni)
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
@@ -1097,6 +1184,7 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
         fcm_token=payload.fcm_token,
         last_error=None if fcm_enabled else fcm_error,
     )
+    _sync_user_status_to_hosting(user, db=db)
 
     return api_response(
         "success",
@@ -1120,6 +1208,9 @@ def update_fcm_status(payload: schemas.FcmStatusUpdate, db: Session = Depends(ge
     )
     if not device:
         raise HTTPException(status_code=404, detail="Dispositivo no encontrado")
+    user = crud.get_user(db, device.user_id)
+    if user:
+        _sync_user_status_to_hosting(user, db=db)
 
     return api_response(
         "success",
@@ -1584,8 +1675,8 @@ def get_today_readings(
             "familiar": 0,
         }
         role_counts = (
-            db.query(models.User.role, func.count(models.User.id))
-            .filter(models.User.active.is_(True))
+            db.query(models.User.role, func.count(func.distinct(models.User.id)))
+            .join(models.Device, models.Device.user_id == models.User.id)
             .group_by(models.User.role)
             .all()
         )

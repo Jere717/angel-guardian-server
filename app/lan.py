@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hmac
+import hashlib
 import json
 import logging
 import socket
@@ -15,8 +17,23 @@ def send_broadcast(
     port: int,
     retries: int = 1,
     retry_delay_ms: int = 150,
+    secret_key: str = "TU_CLAVE_SUPER_SECRETA_LAN",
 ) -> dict:
-    message_bytes = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+    # Generar la firma HMAC-SHA256 para el payload
+    data_json = json.dumps(payload, separators=(',', ':'), ensure_ascii=True)
+    signature = hmac.new(
+        secret_key.encode(),
+        data_json.encode(),
+        hashlib.sha256
+    ).hexdigest()
+    
+    # Crear el paquete seguro con data y signature
+    secure_packet = {
+        "data": payload,
+        "signature": signature
+    }
+    
+    message_bytes = json.dumps(secure_packet, ensure_ascii=True).encode("utf-8")
     resolved_address, source = resolve_broadcast_address_with_source(broadcast_address)
     udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -30,7 +47,7 @@ def send_broadcast(
             if attempt < attempts - 1:
                 time.sleep(max(0, retry_delay_ms) / 1000.0)
         logger.info(
-            "LAN: Broadcast enviado (%s intentos) a %s (%s).",
+            "LAN: Broadcast seguro enviado (%s intentos) a %s (%s).",
             sent,
             resolved_address,
             source,

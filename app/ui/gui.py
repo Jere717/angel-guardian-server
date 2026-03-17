@@ -102,9 +102,13 @@ class AlertGui:
         self._readings_alert_label_map_by_role: dict[str, dict] = {}
         self._readings_alert_label_by_id_by_role: dict[str, dict] = {}
         self._readings_role_totals = {"estudiante": 0, "personal": 0, "familiar": 0}
+        self._channel_buttons: dict[str, ttk.Button] = {}
+        self._fcm_available = True
+        self._user_totals_cache: dict[str, int] | None = None
+        self._user_totals_cache_at: float | None = None
 
     def _build_styles(self) -> None:
-        self.root.title("Sistema de Alertas Escolares")
+        self.root.title("Angel Guardian - Servidor de Alertas")
         self.root.minsize(980, 700)
 
         available_fonts = set(tkfont.families(self.root))
@@ -146,6 +150,15 @@ class AlertGui:
             "text": "#0E1116",
             "muted": "#5B6472",
             "border": "#E2DDD3",
+            "header_start": "#122034",
+            "header_end": "#135754",
+            "header_orb_1": "#1B3D63",
+            "header_orb_2": "#1F4C5A",
+            "nav_bg": "#EDE9E1",
+            "nav_active": "#1E2A5A",
+            "nav_active_fg": "#FFFFFF",
+            "nav_inactive": "#FFFFFF",
+            "nav_inactive_fg": "#1E2A5A",
             "personal": "#C73E1D",
             "personal_dark": "#9F2F16",
             "personal_light": "#FFF2EC",
@@ -164,6 +177,51 @@ class AlertGui:
 
         style.configure("Main.TFrame", background=self.colors["bg"])
         style.configure("Card.TFrame", background=self.colors["card"])
+        style.configure("Nav.TFrame", background=self.colors["nav_bg"])
+        style.configure(
+            "Nav.TButton",
+            background=self.colors["nav_inactive"],
+            foreground=self.colors["nav_inactive_fg"],
+            font=self.fonts["body_bold"],
+            padding=(14, 6),
+            borderwidth=0,
+        )
+        style.map(
+            "Nav.TButton",
+            background=[("active", self.colors["accent_dark"]), ("!active", self.colors["nav_inactive"])],
+            foreground=[("active", "#FFFFFF"), ("!active", self.colors["nav_inactive_fg"])],
+        )
+        style.configure(
+            "NavActive.TButton",
+            background=self.colors["nav_active"],
+            foreground=self.colors["nav_active_fg"],
+            font=self.fonts["body_bold"],
+            padding=(14, 6),
+            borderwidth=0,
+        )
+        style.map(
+            "NavActive.TButton",
+            background=[("active", self.colors["accent_dark"]), ("!active", self.colors["nav_active"])],
+            foreground=[("active", "#FFFFFF"), ("!active", self.colors["nav_active_fg"])],
+        )
+        style.configure(
+            "HomeCard.TFrame",
+            background=self.colors["card"],
+            relief="raised",
+            borderwidth=1,
+        )
+        style.configure(
+            "HomeTitle.TLabel",
+            background=self.colors["card"],
+            foreground=self.colors["accent"],
+            font=self.fonts["title"],
+        )
+        style.configure(
+            "HomeBody.TLabel",
+            background=self.colors["card"],
+            foreground=self.colors["muted"],
+            font=self.fonts["body"],
+        )
         style.configure(
             "Section.TLabel",
             background=self.colors["card"],
@@ -310,6 +368,43 @@ class AlertGui:
             foreground=[("active", "#6B7687"), ("!active", "#7A8699")],
         )
         style.configure(
+            "ChannelActive.TButton",
+            background=self.colors["accent"],
+            foreground="#FFFFFF",
+            font=self.fonts["body_bold"],
+            padding=(12, 6),
+        )
+        style.map(
+            "ChannelActive.TButton",
+            background=[("active", self.colors["accent_dark"]), ("!active", self.colors["accent"])],
+            foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
+        )
+        style.configure(
+            "ChannelInactive.TButton",
+            background="#F7F4EE",
+            foreground=self.colors["accent"],
+            font=self.fonts["body_bold"],
+            padding=(12, 6),
+        )
+        style.map(
+            "ChannelInactive.TButton",
+            background=[("active", "#EFEAE1"), ("!active", "#F7F4EE")],
+            foreground=[("active", self.colors["accent_dark"]), ("!active", self.colors["accent"])],
+        )
+        style.configure("Inset.TFrame", background="#F7F4EE")
+        style.configure(
+            "Inset.TLabel",
+            background="#F7F4EE",
+            foreground=self.colors["text"],
+            font=self.fonts["body"],
+        )
+        style.configure(
+            "InsetMuted.TLabel",
+            background="#F7F4EE",
+            foreground=self.colors["muted"],
+            font=self.fonts["small"],
+        )
+        style.configure(
             "Treeview",
             background="#FFFFFF",
             fieldbackground="#FFFFFF",
@@ -337,8 +432,87 @@ class AlertGui:
         container = ttk.Frame(self.root, style="Main.TFrame")
         container.pack(fill="both", expand=True)
 
-        canvas = tk.Canvas(container, highlightthickness=0, bg=self.colors["bg"])
-        scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
+        header = tk.Canvas(container, height=96, highlightthickness=0, bg=self.colors["bg"])
+        header.pack(fill="x")
+        header.bind("<Configure>", self._draw_header)
+        self.header = header
+
+        self._views = {}
+        self._view_canvases = {}
+        self._nav_buttons = {}
+        self._current_view = None
+
+        nav = ttk.Frame(container, padding=(18, 8), style="Nav.TFrame")
+        nav.pack(fill="x")
+        self._build_navbar(nav)
+
+        view_stack = ttk.Frame(container, style="Main.TFrame")
+        view_stack.pack(fill="both", expand=True)
+        view_stack.rowconfigure(0, weight=1)
+        view_stack.columnconfigure(0, weight=1)
+        self._view_stack = view_stack
+
+        home_view = self._create_view("home", scrollable=False, padding=18)
+        self._build_home_view(home_view)
+
+        send_view = self._create_view("send", scrollable=True, padding=18)
+        self._build_send_view(send_view)
+
+        schedule_view = self._create_view("schedule", scrollable=True, padding=18)
+        self._build_schedule_view(schedule_view)
+
+        readings_view = self._create_view("readings", scrollable=True, padding=18)
+        self._build_readings_view(readings_view)
+
+        config_view = self._create_view("config", scrollable=True, padding=18)
+        self._build_config_view(config_view)
+
+        activity_view = self._create_view("activity", scrollable=False, padding=18)
+        self._build_activity_view(activity_view)
+
+        self._show_view("home")
+        self._bind_mousewheel()
+
+    def _build_navbar(self, frame: ttk.Frame) -> None:
+        nav_items = [
+            ("home", "Inicio"),
+            ("send", "Enviar"),
+            ("schedule", "Programados"),
+            ("readings", "Lecturas"),
+            ("config", "Configuracion"),
+            ("activity", "Actividad"),
+        ]
+        for idx, (key, label) in enumerate(nav_items):
+            btn = ttk.Button(
+                frame,
+                text=label,
+                style="Nav.TButton",
+                command=lambda k=key: self._show_view(k),
+            )
+            btn.pack(side="left", padx=(0 if idx == 0 else 8, 0))
+            self._nav_buttons[key] = btn
+
+    def _show_view(self, key: str) -> None:
+        view = self._views.get(key)
+        if not view:
+            return
+        view.tkraise()
+        self._current_view = key
+        self._scroll_canvas = self._view_canvases.get(key)
+        for view_key, button in self._nav_buttons.items():
+            style = "NavActive.TButton" if view_key == key else "Nav.TButton"
+            button.configure(style=style)
+        if key == "schedule":
+            self._refresh_schedules(silent=True)
+        elif key == "readings":
+            self._refresh_readings_data()
+
+    def _create_scrollable_view(
+        self, parent: ttk.Frame
+    ) -> tuple[ttk.Frame, ttk.Frame, tk.Canvas]:
+        wrapper = ttk.Frame(parent, style="Main.TFrame")
+        canvas = tk.Canvas(wrapper, highlightthickness=0, bg=self.colors["bg"])
+        scrollbar = ttk.Scrollbar(wrapper, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
@@ -353,46 +527,108 @@ class AlertGui:
             "<Configure>",
             lambda event: canvas.itemconfigure(window_id, width=event.width),
         )
-        self._scroll_canvas = canvas
+        return wrapper, content, canvas
 
-        self._bind_mousewheel()
+    def _create_view(self, key: str, scrollable: bool, padding: int) -> ttk.Frame:
+        if scrollable:
+            wrapper, content, canvas = self._create_scrollable_view(self._view_stack)
+            wrapper.grid(row=0, column=0, sticky="nsew")
+            inner = ttk.Frame(content, padding=padding, style="Main.TFrame")
+            inner.pack(fill="both", expand=True)
+            self._views[key] = wrapper
+            self._view_canvases[key] = canvas
+            return inner
 
-        header = tk.Canvas(content, height=96, highlightthickness=0, bg=self.colors["bg"])
-        header.pack(fill="x")
-        header.bind("<Configure>", self._draw_header)
-        self.header = header
+        frame = ttk.Frame(self._view_stack, padding=padding, style="Main.TFrame")
+        frame.grid(row=0, column=0, sticky="nsew")
+        self._views[key] = frame
+        return frame
 
-        main = ttk.Frame(content, padding=18, style="Main.TFrame")
+    def _build_home_view(self, frame: ttk.Frame) -> None:
+        ttk.Label(frame, text="Inicio", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(
+            frame,
+            text="Accesos rapidos a las funciones principales.",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(0, 12))
+
+        cards = ttk.Frame(frame, style="Main.TFrame")
+        cards.pack(fill="x")
+        for col in range(3):
+            cards.columnconfigure(col, weight=1, uniform="home")
+
+        card_defs = [
+            ("Enviar alertas", "Crea y envia alertas LAN/FCM.", "send"),
+            ("Programados", "Revisa y gestiona envios programados.", "schedule"),
+            ("Lecturas", "Monitorea lecturas de alertas del dia.", "readings"),
+            ("Configuracion", "Ajusta LAN, FCM y API interna.", "config"),
+            ("Actividad", "Consulta el log reciente.", "activity"),
+        ]
+        for idx, (title, subtitle, key) in enumerate(card_defs):
+            row = idx // 3
+            col = idx % 3
+            self._build_home_card(cards, row, col, title, subtitle, key)
+
+    def _build_home_card(
+        self,
+        parent: ttk.Frame,
+        row: int,
+        column: int,
+        title: str,
+        subtitle: str,
+        key: str,
+    ) -> None:
+        card = ttk.Frame(parent, padding=14, style="HomeCard.TFrame")
+        card.grid(row=row, column=column, sticky="nsew", padx=6, pady=6)
+        title_label = ttk.Label(card, text=title, style="HomeTitle.TLabel")
+        title_label.pack(anchor="w")
+        body_label = ttk.Label(
+            card,
+            text=subtitle,
+            style="HomeBody.TLabel",
+            wraplength=260,
+            justify="left",
+        )
+        body_label.pack(anchor="w", pady=(6, 0))
+
+        def _on_click(_event=None) -> None:
+            self._show_view(key)
+
+        for widget in (card, title_label, body_label):
+            widget.bind("<Button-1>", _on_click)
+            widget.configure(cursor="hand2")
+
+    def _build_send_view(self, frame: ttk.Frame) -> None:
+        main = ttk.Frame(frame, style="Main.TFrame")
         main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=1)
-        main.columnconfigure(1, weight=1)
 
-        left = ttk.Frame(main, padding=18, style="Card.TFrame")
-        right = ttk.Frame(main, padding=18, style="Card.TFrame")
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12), pady=(0, 12))
-        right.grid(row=0, column=1, sticky="nsew", padx=(12, 0), pady=(0, 12))
-        main.rowconfigure(0, weight=1)
-
-        self._build_left(left)
-        self._build_right(right)
+        details = ttk.Frame(main, padding=18, style="Card.TFrame")
+        details.pack(fill="x", pady=(0, 12))
+        self._build_left(details)
 
         targets = ttk.Frame(main, padding=18, style="Card.TFrame")
-        targets.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(0, 12))
+        targets.pack(fill="x")
         self._build_targets(targets)
 
-        schedule_frame = ttk.Frame(main, padding=18, style="Card.TFrame")
-        schedule_frame.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(0, 12))
-        self._build_schedule_list(schedule_frame)
+    def _build_schedule_view(self, frame: ttk.Frame) -> None:
+        card = ttk.Frame(frame, padding=18, style="Card.TFrame")
+        card.pack(fill="both", expand=True)
+        self._build_schedule_list(card)
 
-        readings_frame = ttk.Frame(main, padding=18, style="Card.TFrame")
-        readings_frame.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(0, 12))
-        main.rowconfigure(3, weight=1)
-        self._build_readings_dashboard(readings_frame)
+    def _build_readings_view(self, frame: ttk.Frame) -> None:
+        card = ttk.Frame(frame, padding=18, style="Card.TFrame")
+        card.pack(fill="both", expand=True)
+        self._build_readings_dashboard(card)
 
-        log_frame = ttk.Frame(main, padding=18, style="Card.TFrame")
-        log_frame.grid(row=4, column=0, columnspan=2, sticky="nsew")
-        main.rowconfigure(4, weight=0)
-        self._build_log(log_frame)
+    def _build_config_view(self, frame: ttk.Frame) -> None:
+        card = ttk.Frame(frame, padding=18, style="Card.TFrame")
+        card.pack(fill="x")
+        self._build_right(card)
+
+    def _build_activity_view(self, frame: ttk.Frame) -> None:
+        card = ttk.Frame(frame, padding=18, style="Card.TFrame")
+        card.pack(fill="both", expand=True)
+        self._build_log(card)
 
     def _bind_mousewheel(self) -> None:
         self.root.bind_all("<MouseWheel>", self._on_mousewheel)
@@ -565,12 +801,16 @@ class AlertGui:
         self._topic_entries = []
         self._lan_port_entries = []
 
-        schedule_controls = ttk.Frame(frame, padding=10, style="Card.TFrame")
-        schedule_controls.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 12))
+        channel_controls = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        channel_controls.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 12))
+        self._build_channel_controls(channel_controls)
+
+        schedule_controls = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        schedule_controls.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 12))
         self._build_schedule_controls(schedule_controls)
 
         cards = ttk.Frame(frame, style="Card.TFrame")
-        cards.grid(row=3, column=0, columnspan=3, sticky="ew")
+        cards.grid(row=4, column=0, columnspan=3, sticky="ew")
         for col in range(3):
             cards.columnconfigure(col, weight=1, uniform="roles")
 
@@ -616,7 +856,7 @@ class AlertGui:
             style="All.TButton",
             command=self._send_alert_all,
         )
-        send_all_button.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(12, 4))
+        send_all_button.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(12, 4))
         self._register_action_button(send_all_button)
 
         schedule_all_button = ttk.Button(
@@ -625,46 +865,114 @@ class AlertGui:
             style="All.TButton",
             command=self._guard_action(self._schedule_alert_all),
         )
-        schedule_all_button.grid(row=5, column=0, columnspan=3, sticky="ew")
+        schedule_all_button.grid(row=6, column=0, columnspan=3, sticky="ew")
         self._register_action_button(schedule_all_button)
 
         frame.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)
         frame.columnconfigure(2, weight=1)
 
+    def _build_channel_controls(self, frame: ttk.Frame) -> None:
+        ttk.Label(frame, text="Canales de envio", style="Section.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(
+            frame,
+            text="Define si el envio sera por LAN, por FCM o por ambos.",
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, sticky="w", pady=(0, 8))
+
+        buttons_frame = ttk.Frame(frame, style="Card.TFrame")
+        buttons_frame.grid(row=2, column=0, sticky="ew")
+        for col in range(3):
+            buttons_frame.columnconfigure(col, weight=1, uniform="channels")
+
+        self._channel_buttons = {}
+
+        def add_button(col: int, key: str, label: str) -> None:
+            btn = ttk.Button(
+                buttons_frame,
+                text=label,
+                style="ChannelInactive.TButton",
+                command=lambda k=key: self._set_channel_mode(k),
+            )
+            btn.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 6, 0))
+            self._channel_buttons[key] = btn
+
+        add_button(0, "lan", "Solo LAN")
+        add_button(1, "fcm", "Solo FCM")
+        add_button(2, "both", "LAN + FCM")
+
+        ttk.Label(
+            frame,
+            text="LAN = red local · FCM = remoto (Firebase).",
+            style="Muted.TLabel",
+        ).grid(row=3, column=0, sticky="w", pady=(6, 0))
+
+        frame.columnconfigure(0, weight=1)
+        self._sync_channel_buttons()
+
     def _build_schedule_controls(self, frame: ttk.Frame) -> None:
         ttk.Label(frame, text="Programar envio", style="Section.TLabel").grid(
             row=0, column=0, columnspan=6, sticky="w"
         )
-
-        ttk.Label(frame, text="Fecha (YYYY-MM-DD)").grid(row=1, column=0, sticky="w", pady=(6, 0))
-        ttk.Entry(frame, textvariable=self.schedule_date_var, width=14).grid(
-            row=1, column=1, sticky="w", padx=(6, 12), pady=(6, 0)
-        )
-        ttk.Label(frame, text="Hora (HH:MM)").grid(row=1, column=2, sticky="w", pady=(6, 0))
-        ttk.Entry(frame, textvariable=self.schedule_time_var, width=10).grid(
-            row=1, column=3, sticky="w", padx=(6, 0), pady=(6, 0)
-        )
-
-        ttk.Button(
+        ttk.Label(
             frame,
-            text="Ahora +5m",
+            text="Selecciona fecha y hora local para programar el envio.",
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, columnspan=6, sticky="w", pady=(0, 8))
+
+        fields = ttk.Frame(frame, style="Card.TFrame")
+        fields.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 8))
+        fields.columnconfigure(0, weight=1)
+        fields.columnconfigure(1, weight=1)
+
+        date_box = ttk.Frame(fields, padding=8, style="Inset.TFrame")
+        date_box.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ttk.Label(date_box, text="Fecha", style="Inset.TLabel").pack(anchor="w")
+        ttk.Entry(date_box, textvariable=self.schedule_date_var, width=14).pack(fill="x", pady=(4, 0))
+        ttk.Label(date_box, text="Formato: AAAA-MM-DD", style="InsetMuted.TLabel").pack(
+            anchor="w", pady=(4, 0)
+        )
+
+        time_box = ttk.Frame(fields, padding=8, style="Inset.TFrame")
+        time_box.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        ttk.Label(time_box, text="Hora", style="Inset.TLabel").pack(anchor="w")
+        ttk.Entry(time_box, textvariable=self.schedule_time_var, width=10).pack(fill="x", pady=(4, 0))
+        ttk.Label(time_box, text="Formato: HH:MM (24h)", style="InsetMuted.TLabel").pack(
+            anchor="w", pady=(4, 0)
+        )
+
+        quick = ttk.Frame(frame, padding=8, style="Card.TFrame")
+        quick.grid(row=3, column=0, columnspan=6, sticky="ew")
+        ttk.Label(quick, text="Atajos", style="Muted.TLabel").pack(side="left")
+        ttk.Button(
+            quick,
+            text="Ahora",
+            style="Ghost.TButton",
+            command=lambda: self._set_schedule_in(0),
+        ).pack(side="left", padx=(8, 6))
+        ttk.Button(
+            quick,
+            text="+5m",
             style="Ghost.TButton",
             command=lambda: self._set_schedule_in(5),
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).pack(side="left", padx=(0, 6))
         ttk.Button(
-            frame,
-            text="Ahora +15m",
+            quick,
+            text="+15m",
             style="Ghost.TButton",
             command=lambda: self._set_schedule_in(15),
-        ).grid(row=2, column=2, columnspan=2, sticky="w", pady=(6, 0))
-        ttk.Label(frame, text="Hora local del servidor", style="Muted.TLabel").grid(
-            row=2, column=2, columnspan=2, sticky="e", pady=(6, 0)
-        )
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            quick,
+            text="+30m",
+            style="Ghost.TButton",
+            command=lambda: self._set_schedule_in(30),
+        ).pack(side="left")
+        ttk.Label(quick, text="Hora local del servidor", style="Muted.TLabel").pack(side="right")
 
-        for col in range(4):
-            frame.columnconfigure(col, weight=0)
-        frame.columnconfigure(3, weight=1)
+        frame.columnconfigure(0, weight=1)
 
     def _build_target_card(self, frame: ttk.Frame, column: int, role: dict) -> None:
         card = ttk.Frame(frame, padding=12, style=role["card_style"])
@@ -831,23 +1139,33 @@ class AlertGui:
     def _refresh_readings_data(self) -> None:
         """Obtiene datos del endpoint y actualiza la tabla"""
         try:
-            url = f"{self.api_base_url_default}/api/v1/dashboard/today-readings"
-            req = Request(url, method="GET")
-            req.add_header("Content-Type", "application/json")
-            
-            with urlopen(req, timeout=5) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            
+            data = self._api_request("GET", "/api/v1/dashboard/today-readings")
             if data.get("status") != "success":
                 return
-            
+
             alerts = data.get("data", {}).get("alerts", [])
-            totals_by_role = data.get("data", {}).get("totals_by_role", {})
-            self._readings_role_totals = {
-                "estudiante": totals_by_role.get("estudiante", 0),
-                "personal": totals_by_role.get("personal", 0),
-                "familiar": totals_by_role.get("familiar", 0),
+            totals_by_role = data.get("data", {}).get("totals_by_role") or {}
+            role_totals = {
+                "estudiante": int(totals_by_role.get("estudiante", 0) or 0),
+                "personal": int(totals_by_role.get("personal", 0) or 0),
+                "familiar": int(totals_by_role.get("familiar", 0) or 0),
             }
+            should_fetch_fallback = not any(role_totals.values())
+            if not should_fetch_fallback:
+                for alert in alerts:
+                    for user in alert.get("users", []):
+                        role_key = self._normalize_role_key(user.get("role"))
+                        if role_key and role_totals.get(role_key, 0) == 0:
+                            should_fetch_fallback = True
+                            break
+                    if should_fetch_fallback:
+                        break
+            if should_fetch_fallback:
+                fallback_totals = self._fetch_role_totals_from_users()
+                if fallback_totals:
+                    for role_key in role_totals:
+                        role_totals[role_key] = max(role_totals[role_key], fallback_totals.get(role_key, 0))
+            self._readings_role_totals = role_totals
             self._readings_alert_label_map = {}
             self._readings_alert_label_by_id = {}
             self._readings_alert_label_map_by_role = {
@@ -873,7 +1191,8 @@ class AlertGui:
                 if message_id:
                     self._readings_alert_label_by_id[message_id] = label
 
-                targets = [role.strip().lower() for role in alert.get("targets", []) if role]
+                targets = [self._normalize_role_key(role) for role in alert.get("targets", []) if role]
+                targets = [role for role in targets if role]
                 if not targets:
                     targets = ["estudiante", "personal", "familiar"]
 
@@ -934,6 +1253,52 @@ class AlertGui:
             return f"{time_label} · {trimmed_title} [{message_id}]"
         return f"{time_label} · {trimmed_title}"
 
+    @staticmethod
+    def _normalize_role_key(value: str | None) -> str | None:
+        normalized = (value or "").strip().lower()
+        aliases = {
+            "estudiante": "estudiante",
+            "estudiantes": "estudiante",
+            "alumno": "estudiante",
+            "alumnos": "estudiante",
+            "personal": "personal",
+            "staff": "personal",
+            "docente": "personal",
+            "docentes": "personal",
+            "familiar": "familiar",
+            "familia": "familiar",
+            "familias": "familiar",
+        }
+        return aliases.get(normalized)
+
+    def _fetch_role_totals_from_users(self) -> dict[str, int]:
+        now_ts = datetime.now().timestamp()
+        if self._user_totals_cache and self._user_totals_cache_at is not None:
+            if now_ts - self._user_totals_cache_at < 300:
+                return dict(self._user_totals_cache)
+
+        try:
+            response = self._api_request("GET", "/api/users?include_inactive=true")
+        except RuntimeError:
+            return {}
+        if response.get("status") != "success":
+            return {}
+
+        items = response.get("data", {}).get("items", [])
+        counts = {"estudiante": 0, "personal": 0, "familiar": 0}
+        for user in items:
+            role_key = self._normalize_role_key(user.get("role"))
+            if not role_key:
+                continue
+            activated = user.get("activated")
+            if activated is False:
+                continue
+            counts[role_key] += 1
+
+        self._user_totals_cache = counts
+        self._user_totals_cache_at = now_ts
+        return dict(counts)
+
     def _update_role_readings(self, role_key: str) -> None:
         view = self._readings_role_views.get(role_key)
         if not view:
@@ -962,7 +1327,7 @@ class AlertGui:
 
         readers = []
         for user in alert.get("users", []):
-            role = (user.get("role") or "").strip().lower()
+            role = self._normalize_role_key(user.get("role"))
             if role != role_key:
                 continue
             if not user.get("read_at"):
@@ -1145,14 +1510,19 @@ class AlertGui:
 
         threading.Thread(target=task, daemon=True).start()
 
+    @staticmethod
+    def _hex_to_rgb(value: str) -> tuple[int, int, int]:
+        value = value.lstrip("#")
+        return tuple(int(value[i : i + 2], 16) for i in (0, 2, 4))
+
     def _draw_header(self, event: tk.Event) -> None:
         canvas = self.header
         canvas.delete("all")
         width = event.width
         height = event.height
 
-        start_color = (18, 32, 52)
-        end_color = (19, 87, 84)
+        start_color = self._hex_to_rgb(self.colors["header_start"])
+        end_color = self._hex_to_rgb(self.colors["header_end"])
         for i in range(height):
             ratio = i / max(height - 1, 1)
             r = int(start_color[0] + (end_color[0] - start_color[0]) * ratio)
@@ -1161,13 +1531,13 @@ class AlertGui:
             color = f"#{r:02x}{g:02x}{b:02x}"
             canvas.create_line(0, i, width, i, fill=color)
 
-        canvas.create_oval(width - 220, -80, width + 80, 160, fill="#1B3D63", outline="")
-        canvas.create_oval(width - 140, 10, width + 140, 280, fill="#1F4C5A", outline="")
+        canvas.create_oval(width - 220, -80, width + 80, 160, fill=self.colors["header_orb_1"], outline="")
+        canvas.create_oval(width - 140, 10, width + 140, 280, fill=self.colors["header_orb_2"], outline="")
 
         canvas.create_text(
             24,
             40,
-            text="Sistema de Alertas Escolares",
+            text="Servidor de Alertas",
             anchor="w",
             fill="#FFFFFF",
             font=self.fonts["display"],
@@ -1175,7 +1545,7 @@ class AlertGui:
         canvas.create_text(
             24,
             68,
-            text="Envios LAN y FCM con control centralizado",
+            text="Envios LAN y FCM",
             anchor="w",
             fill="#D6E2F0",
             font=self.fonts["small"],
@@ -1371,6 +1741,46 @@ class AlertGui:
         color = self.colors["personal"] if used_bytes > FCM_TOPIC_MAX_BYTES else self.colors["muted"]
         label.configure(foreground=color, text=text)
 
+    def _set_channel_mode(self, mode: str) -> None:
+        if mode == "lan":
+            self.enable_lan_var.set(True)
+            self.enable_fcm_var.set(False)
+        elif mode == "fcm":
+            self.enable_lan_var.set(False)
+            self.enable_fcm_var.set(True)
+        elif mode == "both":
+            self.enable_lan_var.set(True)
+            self.enable_fcm_var.set(True)
+        self._toggle_lan()
+        self._toggle_fcm()
+        self._sync_channel_buttons()
+
+    def _sync_channel_buttons(self) -> None:
+        if not self._channel_buttons:
+            return
+        enable_lan = self.enable_lan_var.get()
+        enable_fcm = self.enable_fcm_var.get()
+        if enable_lan and enable_fcm:
+            active = "both"
+        elif enable_lan:
+            active = "lan"
+        elif enable_fcm:
+            active = "fcm"
+        else:
+            active = None
+
+        fcm_allowed = True
+        if getattr(self, "fcm_toggle", None) and self.fcm_toggle.instate(["disabled"]):
+            fcm_allowed = False
+
+        for key, button in self._channel_buttons.items():
+            if key in {"fcm", "both"} and not fcm_allowed:
+                button.configure(state="disabled", style="ChannelInactive.TButton")
+                continue
+            button.configure(state="normal")
+            style = "ChannelActive.TButton" if key == active else "ChannelInactive.TButton"
+            button.configure(style=style)
+
     def _sync_mode_toggles(self) -> None:
         if getattr(self, "lan_toggle", None):
             if self.enable_lan_var.get():
@@ -1398,6 +1808,7 @@ class AlertGui:
         self._broadcast_entry.configure(state=state)
         self._update_detected_broadcast()
         self._sync_mode_toggles()
+        self._sync_channel_buttons()
 
     def _toggle_fcm(self) -> None:
         enabled = self.enable_fcm_var.get()
@@ -1409,10 +1820,12 @@ class AlertGui:
         self._enforce_payload_limit()
         self._update_payload_bytes()
         self._sync_mode_toggles()
+        self._sync_channel_buttons()
 
     def _update_fcm_availability(self) -> None:
         sender = FcmSender(self.config.firebase_credentials_path, self.config.fcm_topic_students)
-        if not sender.is_available():
+        self._fcm_available = sender.is_available()
+        if not self._fcm_available:
             self.enable_fcm_var.set(False)
             if getattr(self, "fcm_toggle", None):
                 self.fcm_toggle.configure(state="disabled")
@@ -1421,6 +1834,7 @@ class AlertGui:
             self._credentials_entry.configure(state="disabled")
             self._browse_button.configure(state="disabled")
             self._sync_mode_toggles()
+        self._sync_channel_buttons()
 
     def _update_detected_broadcast(self, *_: object) -> None:
         if not self.enable_lan_var.get():

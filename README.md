@@ -199,6 +199,42 @@ Estados posibles: `scheduled`, `sending`, `sent`, `expired`, `failed`, `cancelle
 
 Nota: los envios programados se procesan cuando la API esta en ejecucion.
 
+---
+
+## Escalabilidad y Optimización de Base de Datos
+
+Para asegurar que la BD soporte crecimiento a largo plazo (miles de usuarios, millones de alertas) sin problemas en pruebas o producción:
+
+### Aplicar Mejoras
+Después de actualizar el código, ejecuta el script para aplicar índices y triggers a la BD existente:
+
+```bash
+python3 apply_db_improvements.py
+```
+
+Esto creará índices, la tabla `audit_log` y triggers de auditoría sin afectar datos existentes.
+
+### Auditoría y Recuperación
+- Tabla `audit_log` para trackear cambios (INSERT/UPDATE/DELETE) en tablas críticas.
+- Triggers automáticos para logging (ver `db_scalability.sql`).
+
+### Mejoras de Rendimiento
+- Ejecuta `db_scalability.sql` en PostgreSQL para triggers de auditoría.
+- Configura VACUUM automático para mantener la BD optimizada.
+- Monitorea queries lentas habilitando logs en `postgresql.conf`.
+
+### Backups y Recuperación
+- Backups diarios con `pg_dump`.
+- Pruebas de restauración periódicas.
+- Replicación (master-slave) para alta disponibilidad.
+
+### Escalabilidad Futura
+- Particionamiento por fecha en tablas grandes (e.g., `scheduled_notifications` por mes).
+- Normalización de columnas JSON si el crecimiento lo requiere.
+- Migración a PostgreSQL en la nube (RDS/Aurora) para auto-scaling.
+
+Si la BD crece mucho, considera sharding o read replicas.
+
 Si usas la GUI para programar, ajusta `api_base_url` en `config.json`
 o la variable `SAE_API_BASE_URL` para que apunte a la API correcta.
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import uuid
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func, JSON
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func, JSON, Index
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -24,13 +24,13 @@ class User(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    dni: Mapped[str] = mapped_column(String(32), unique=True, nullable=True)
+    dni: Mapped[str] = mapped_column(String(32), unique=True, nullable=True, index=True)
     first_name: Mapped[str] = mapped_column(String(80), nullable=True)
     last_name: Mapped[str] = mapped_column(String(80), nullable=True)
     initial_grade: Mapped[int] = mapped_column(Integer, nullable=True)
-    role: Mapped[str] = mapped_column(String(20), nullable=False)
-    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    role: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
     devices: Mapped[list["Device"]] = relationship("Device", back_populates="user")
     activations: Mapped[list["Activation"]] = relationship("Activation", back_populates="user")
@@ -40,11 +40,11 @@ class Device(Base):
     __tablename__ = "devices"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
-    device_uuid: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    device_uuid: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
     fcm_token: Mapped[str] = mapped_column(String(512), nullable=False)
-    activated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    fcm_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    activated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    fcm_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True, index=True)
     fcm_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     fcm_last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -55,10 +55,10 @@ class Activation(Base):
     __tablename__ = "activations"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
-    code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
 
     user: Mapped[User] = relationship("User", back_populates="activations")
 
@@ -67,11 +67,11 @@ class Message(Base):
     __tablename__ = "messages"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    message_id: Mapped[str] = mapped_column(String(40), unique=True, nullable=False)
+    message_id: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     body: Mapped[str] = mapped_column(Text, nullable=False)
-    source: Mapped[str] = mapped_column(String(40), nullable=False, default="server")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    source: Mapped[str] = mapped_column(String(40), nullable=False, default="server", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
 
 class MessageAudience(Base):
@@ -82,16 +82,20 @@ class MessageAudience(Base):
     targets: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     topics: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     lan_ports: Mapped[list[int]] = mapped_column(JSON, nullable=False, default=list)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
 
 class Read(Base):
     __tablename__ = "reads"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
-    message_id: Mapped[str] = mapped_column(String(40), nullable=False)
-    read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    message_id: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+    __table_args__ = (
+        Index('idx_reads_user_message', 'user_id', 'message_id', unique=True),
+    )
 
 
 class ScheduledNotification(Base):
@@ -104,15 +108,15 @@ class ScheduledNotification(Base):
     lan_ports: Mapped[list[int]] = mapped_column(JSON, nullable=False, default=list)
     send_lan: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     send_fcm: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    status: Mapped[str] = mapped_column(String(20), nullable=False, default=SCHEDULE_STATUS_SCHEDULED)
-    scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default=SCHEDULE_STATUS_SCHEDULED, index=True)
+    scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     sending_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    message_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    message_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
@@ -179,14 +183,18 @@ class ReadingConfirmation(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     message_id: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
     dni: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
-    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    communication_method: Mapped[str] = mapped_column(String(20), nullable=False)
-    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    processed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    communication_method: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    processed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     
     user: Mapped[User | None] = relationship("User")
+
+    __table_args__ = (
+        Index('idx_reading_confirmations_message_dni', 'message_id', 'dni', unique=True),
+    )
 
 
 class MessageReadStatistics(Base):
@@ -202,5 +210,22 @@ class MessageReadStatistics(Base):
     message_id: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
     total_confirmations: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_users_read: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), index=True)
+
+
+class AuditLog(Base):
+    """
+    Tabla de auditoría para trackear cambios en datos críticos.
+    Útil para recuperación de borrados accidentales y compliance.
+    """
+    __tablename__ = "audit_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    table_name: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    record_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(10), nullable=False, index=True)  # INSERT, UPDATE, DELETE
+    old_values: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    new_values: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    changed_by: Mapped[str | None] = mapped_column(String(100), nullable=True)  # Usuario o sistema
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)

@@ -67,7 +67,7 @@ def create_activation(db: Session, user_id: int) -> models.Activation:
     activation = models.Activation(
         user_id=user_id,
         code=code,
-        expires_at=activation_expires_at(24),
+        expires_at=activation_expires_at(seconds=60),
         used=False,
     )
     db.add(activation)
@@ -209,20 +209,21 @@ def update_device_fcm_status(
     return device
 
 
-def create_message(db: Session, title: str, body: str, source: str) -> models.Message:
-    message_id = None
-    for _ in range(5):
-        candidate = generate_message_id()
-        exists = (
-            db.query(models.Message)
-            .filter(models.Message.message_id == candidate)
-            .one_or_none()
-        )
-        if not exists:
-            message_id = candidate
-            break
+def create_message(db: Session, title: str, body: str, source: str, message_id: str | None = None) -> models.Message:
     if message_id is None:
-        message_id = generate_message_id()
+        message_id = None
+        for _ in range(5):
+            candidate = generate_message_id()
+            exists = (
+                db.query(models.Message)
+                .filter(models.Message.message_id == candidate)
+                .one_or_none()
+            )
+            if not exists:
+                message_id = candidate
+                break
+        if message_id is None:
+            message_id = generate_message_id()
 
     message = models.Message(message_id=message_id, title=title, body=body, source=source)
     db.add(message)
@@ -320,6 +321,19 @@ def deactivate_user(db: Session, user: models.User) -> models.User:
     db.commit()
     db.refresh(user)
     return user
+
+
+def delete_user(db: Session, user: models.User) -> None:
+    if not user.id:
+        return
+    db.query(models.Device).filter(models.Device.user_id == user.id).delete(synchronize_session=False)
+    db.query(models.Activation).filter(models.Activation.user_id == user.id).delete(synchronize_session=False)
+    db.query(models.Read).filter(models.Read.user_id == user.id).delete(synchronize_session=False)
+    db.query(models.ReadingConfirmation).filter(
+        models.ReadingConfirmation.user_id == user.id
+    ).update({"user_id": None}, synchronize_session=False)
+    db.delete(user)
+    db.commit()
 
 
 def create_scheduled_notification(

@@ -12,6 +12,7 @@
   "broadcast_address": "auto",
   "lan_retries": 1,
   "lan_retry_delay_ms": 150,
+  "lan_secret_key": "REEMPLAZAR_CON_TU_SECRETO",
   "default_event_id": "evento-12345",
   "default_title": "Alerta General",
   "default_message": "Se requiere atencion inmediata en el punto de encuentro.",
