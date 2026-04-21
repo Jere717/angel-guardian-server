@@ -156,29 +156,35 @@ Endpoints:
 
 Autenticación:
 
-- JSON: `auth_token`
-- Header: `X-Auth-Token` o `Authorization: Bearer <token>`
+- Header obligatorio: `Authorization: Bearer <token>` (o `Authorization: <token>`)
+- Compatibilidad: también se acepta `X-Auth-Token`, `X-Gatillador-Token` o `auth_token` en el JSON, **pero actualmente el servidor igual exige `Authorization`**.
 
 Payload ejemplo:
 
 ```json
 {
-  "auth_token": "Gatillador321",
-  "targets": ["students", "staff", "families"],
-  "modes": ["LAN", "FCM"],
+  "targets": ["estudiantes", "personal", "familiar"],
+  "modes": ["lan", "fcm"],
   "alert": {
     "title": "Alerta de Emergencia",
     "message": "Evacuación inmediata al punto de encuentro.",
-    "event_id": "EV-999"
+    "event_id": "EV-999",
+    "message_id": "MSG-20240520-1234"
   }
 }
 ```
 
+Notas:
+
+- `modes` acepta `lan`/`fcm` sin importar mayúsculas/minúsculas.
+- `event_id` es opcional: si no se envía, el servidor genera uno.
+- `message_id` es opcional: si no se envía, el servidor lo genera.
+
 Mapping:
 
-- `students` -> LAN `5005`, FCM `school_alerts`
-- `staff` -> LAN `5006`, FCM `staff`
-- `families` -> LAN `5007`, FCM `familias`
+- `estudiantes` -> LAN `lan_port_estudiante` (default `5005`), FCM `fcm_topic_students` (default `alerts_estudiante`)
+- `personal` -> LAN `lan_port_personal` (default `5006`), FCM `fcm_topic_staff` (default `alerts_personal`)
+- `familiar` -> LAN `lan_port_familiar` (default `5007`), FCM `fcm_topic_families` (default `alerts_familia`)
 
 Si queres usar otro puerto (ej. `5000`):
 
@@ -322,8 +328,8 @@ ip a | rg "inet "
 - `dni`
 - `first_name`
 - `last_name`
-- `role`: student | staff
-- `initial_grade`: **solo para student (1–7)**
+- `role`: estudiante | personal | familiar
+- `initial_grade`: **solo para estudiante (1–7)**
 
 ---
 

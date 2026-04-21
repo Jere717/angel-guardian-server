@@ -256,6 +256,11 @@ class SyncService:
             return True, None
             
         except Exception as e:
+            # Ensure the session is usable for the next confirmation
+            try:
+                db.rollback()
+            except Exception:
+                pass
             logger.exception(f"Error procesando confirmación (DNI: {dni}, msg: {message_id}): {e}")
             return False, str(e)
     

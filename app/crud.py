@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from app import models
 from app.utils import activation_expires_at, generate_activation_code, generate_message_id
@@ -123,6 +124,14 @@ def upsert_device(
     db.commit()
     db.refresh(device)
     return device
+
+
+def count_user_devices(db: Session, user_id: int) -> int:
+    return (
+        db.query(models.Device)
+        .filter(models.Device.user_id == user_id)
+        .count()
+    )
 
 
 def upsert_device_with_limit(
@@ -574,9 +583,25 @@ def create_reading_confirmation(
         processed=False,
     )
     db.add(confirmation)
-    db.commit()
-    db.refresh(confirmation)
-    return confirmation
+    try:
+        db.commit()
+        db.refresh(confirmation)
+        return confirmation
+    except IntegrityError:
+        # Duplicate (message_id, dni) or other integrity violation. Rollback
+        # to keep the session usable and try to fetch the existing record.
+        db.rollback()
+        existing = (
+            db.query(models.ReadingConfirmation)
+            .filter(
+                models.ReadingConfirmation.message_id == message_id,
+                models.ReadingConfirmation.dni == dni,
+            )
+            .one_or_none()
+        )
+        if existing is not None:
+            return existing
+        raise
 
 
 def get_unprocessed_confirmations(db: Session) -> list[models.ReadingConfirmation]:

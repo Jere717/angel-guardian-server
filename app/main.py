@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import requests
 from fastapi import Depends, FastAPI, HTTPException, Request, Header
@@ -26,6 +27,30 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 app = FastAPI(title="Angel Guardian API", version="1.0.0")
 
+_auth_debug_env = os.getenv("AUTH_DEBUG_LOG_PATH")
+AUTH_DEBUG_LOG_PATH = _auth_debug_env.strip() if _auth_debug_env else "auth_debug.log"
+
+
+def _write_auth_debug(
+    token: str,
+    configured: str,
+    match: bool,
+    reason: str | None = None,
+) -> None:
+    try:
+        timestamp = isoformat_z(utcnow())
+        directory = os.path.dirname(AUTH_DEBUG_LOG_PATH)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        reason_part = f" reason={reason}" if reason else ""
+        with open(AUTH_DEBUG_LOG_PATH, "a", encoding="utf-8") as handle:
+            handle.write(
+                f"{timestamp} token={token} configured={configured} match={match}{reason_part}\n"
+            )
+    except Exception as exc:  # pragma: no cover - debug helper
+        logger.warning("Auth debug log failed: %s", exc)
+
+
 # Función de autenticación obligatoria
 def authenticate_request(authorization: str = Header(None, alias="Authorization")) -> str:
     """
@@ -33,15 +58,24 @@ def authenticate_request(authorization: str = Header(None, alias="Authorization"
     Espera: "Bearer <token>" o solo <token> en header.
     """
     if not authorization:
+        configured = (settings.trigger_auth_token or "").strip()
+        _write_auth_debug("", configured, False, "missing_authorization_header")
         raise HTTPException(status_code=401, detail="Authorization header required")
-    
-    # Soporta "Bearer <token>" o solo <token>
-    if authorization.startswith("Bearer "):
-        token = authorization[7:]
+
+    raw = authorization.strip()
+    parts = raw.split()
+    # Soporta "Bearer <token>" (case-insensitive) o solo <token>
+    if len(parts) >= 2 and parts[0].lower() == "bearer":
+        token = parts[1].strip()
     else:
-        token = authorization
-    
-    if token != settings.trigger_auth_token:
+        token = raw.strip()
+
+    configured = (settings.trigger_auth_token or "").strip()
+    match = token == configured
+    # TEMP: log de depuracion (remover luego)
+    _write_auth_debug(token, configured, match)
+
+    if not match:
         raise HTTPException(status_code=403, detail="Invalid token")
     
     return token
@@ -97,6 +131,33 @@ def _normalize_role_value(role: str | None) -> str | None:
     if normalized == "familiar":
         return "familiar"
     return normalized
+
+
+def _ensure_activation_fcm_ready() -> None:
+    if not settings.enable_fcm:
+        raise HTTPException(status_code=503, detail="FCM deshabilitado en el servidor")
+    if not fcm.is_available():
+        raise HTTPException(status_code=503, detail="Firebase Admin SDK no disponible en el servidor")
+
+    credentials_path = Path(settings.firebase_credentials_path)
+    if not credentials_path.exists():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "No se encontraron las credenciales de Firebase en "
+                f"{settings.firebase_credentials_path}"
+            ),
+        )
+
+    try:
+        fcm.initialize_firebase(settings.firebase_credentials_path)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"FCM no esta listo para activaciones: {exc}",
+        ) from exc
 
 
 def _resolve_fcm_state(user: models.User, device: models.Device | None) -> str:
@@ -918,7 +979,11 @@ def trigger_alert(
 
 
 @app.post("/api/users")
-def create_user(payload: schemas.UserCreate, db: Session = Depends(get_db)) -> dict:
+def create_user(
+    payload: schemas.UserCreate,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     if crud.get_user_by_dni(db, payload.dni):
         raise HTTPException(status_code=400, detail="DNI ya registrado")
 
@@ -943,11 +1008,16 @@ def create_user(payload: schemas.UserCreate, db: Session = Depends(get_db)) -> d
 
 
 @app.get("/api/users")
-def list_users(include_inactive: bool = True, db: Session = Depends(get_db)) -> dict:
+def list_users(
+    include_inactive: bool = True,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     users = crud.list_users(db, include_inactive)
     items = []
     for user in users:
         device = crud.get_latest_device(db, user.id)
+        device_count = crud.count_user_devices(db, user.id)
         activated = device is not None
         activated_at = isoformat_z(device.activated_at) if device else None
         fcm_enabled = device.fcm_enabled if device else None
@@ -965,7 +1035,7 @@ def list_users(include_inactive: bool = True, db: Session = Depends(get_db)) -> 
                 "active": user.active,
                 "created_at": isoformat_z(user.created_at),
                 "activated": activated,
-                "device_id": device.id if device else None,
+                "device_count": device_count,
                 "activated_at": activated_at,
                 "fcm_enabled": fcm_enabled,
                 "fcm_updated_at": fcm_updated_at,
@@ -976,7 +1046,12 @@ def list_users(include_inactive: bool = True, db: Session = Depends(get_db)) -> 
 
 
 @app.patch("/api/users/{user_id}")
-def update_user(user_id: int, payload: schemas.UserUpdate, db: Session = Depends(get_db)) -> dict:
+def update_user(
+    user_id: int,
+    payload: schemas.UserUpdate,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     user = crud.get_user(db, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
@@ -1040,7 +1115,11 @@ def update_user(user_id: int, payload: schemas.UserUpdate, db: Session = Depends
 
 
 @app.delete("/api/users/{user_id}")
-def delete_user(user_id: int, db: Session = Depends(get_db)) -> dict:
+def delete_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     user = crud.get_user(db, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
@@ -1054,12 +1133,20 @@ def delete_user(user_id: int, db: Session = Depends(get_db)) -> dict:
     return api_response("success", "Usuario eliminado", {"user_id": user.id})
 
 @app.post("/api/users/{user_id}/activation")
-def create_activation(user_id: int, db: Session = Depends(get_db)) -> dict:
+def create_activation(
+    user_id: int,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     user = crud.get_user(db, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
     if not user.dni:
         raise HTTPException(status_code=400, detail="Usuario sin DNI")
+    if not user.active:
+        raise HTTPException(status_code=409, detail="La cuenta del usuario esta inactiva")
+
+    _ensure_activation_fcm_ready()
 
     activation = crud.create_activation(db, user_id)
     qr_data = f"angelguardian://activate?dni={user.dni}&code={activation.code}"
@@ -1075,12 +1162,17 @@ def create_activation(user_id: int, db: Session = Depends(get_db)) -> dict:
 
 
 @app.get("/api/users/{user_id}")
-def get_user_status(user_id: int, db: Session = Depends(get_db)) -> dict:
+def get_user_status(
+    user_id: int,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     user = crud.get_user(db, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
 
     device = crud.get_latest_device(db, user_id)
+    device_count = crud.count_user_devices(db, user_id)
     activated = device is not None
     activated_at = isoformat_z(device.activated_at) if device else None
     fcm_enabled = device.fcm_enabled if device else None
@@ -1102,6 +1194,7 @@ def get_user_status(user_id: int, db: Session = Depends(get_db)) -> dict:
             "created_at": isoformat_z(user.created_at),
             "activated": activated,
             "device_id": device.id if device else None,
+            "device_count": device_count,
             "activated_at": activated_at,
             "fcm_enabled": fcm_enabled,
             "fcm_updated_at": fcm_updated_at,
@@ -1115,6 +1208,10 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
     user = crud.get_user_by_dni(db, payload.dni)
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    if not user.active:
+        raise HTTPException(status_code=409, detail="La cuenta del usuario esta inactiva")
+
+    _ensure_activation_fcm_ready()
 
     activation = crud.get_activation(db, user.id, payload.code)
     if not activation:
@@ -1127,63 +1224,92 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
     if expires_at < utcnow():
         raise HTTPException(status_code=400, detail="Codigo de activacion expirado")
 
-    crud.mark_activation_used(db, activation)
-    device, removed_tokens = crud.upsert_device_with_limit(
-        db,
-        user.id,
-        payload.device_uuid,
-        payload.fcm_token,
-        settings.max_devices_per_user,
-    )
-
     topics = [_topic_for_role(user.role)]
     cleanup_topics = [
         settings.fcm_topic_students,
         settings.fcm_topic_staff,
         settings.fcm_topic_families,
     ]
-    subscription_result = {"status": "skipped", "detail": "FCM disabled"}
-    if settings.enable_fcm:
-        cleanup_tokens = [token for token in removed_tokens if token and token != payload.fcm_token]
-        for token in cleanup_tokens:
-            try:
-                fcm.unsubscribe_token_from_topics(
-                    token,
-                    cleanup_topics,
-                    settings.firebase_credentials_path,
-                )
-                logger.info("FCM: token ..%s desuscripto (cleanup dispositivos)", token[-8:])
-            except Exception as exc:  # pragma: no cover - external dependency
-                logger.warning("FCM: error al desuscribir token ..%s: %s", token[-8:], exc)
-        token_tail = payload.fcm_token[-8:] if payload.fcm_token else "n/a"
+    token_tail = payload.fcm_token[-8:] if payload.fcm_token else "n/a"
+    try:
+        fcm.unsubscribe_token_from_topics(
+            payload.fcm_token,
+            cleanup_topics,
+            settings.firebase_credentials_path,
+        )
+        logger.info("FCM: token ..%s desuscripto de topics %s", token_tail, cleanup_topics)
+    except Exception as exc:  # pragma: no cover - external dependency
+        logger.warning("FCM: error al desuscribir token ..%s: %s", token_tail, exc)
+
+    try:
+        subscription_result = fcm.subscribe_token_to_topics(
+            payload.fcm_token,
+            topics,
+            settings.firebase_credentials_path,
+        )
+        logger.info("FCM: token ..%s suscripto a topics %s", token_tail, topics)
+    except Exception as exc:  # pragma: no cover - external dependency
+        raise HTTPException(
+            status_code=503,
+            detail=f"No se pudo activar FCM para el dispositivo: {exc}",
+        ) from exc
+
+    if (subscription_result or {}).get("status") != "success":
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                (subscription_result or {}).get("detail")
+                or "No se pudo completar la suscripcion FCM del dispositivo"
+            ),
+        )
+
+    try:
+        device, removed_tokens = crud.upsert_device_with_limit(
+            db,
+            user.id,
+            payload.device_uuid,
+            payload.fcm_token,
+            settings.max_devices_per_user,
+        )
+        crud.mark_activation_used(db, activation)
+        crud.update_device_fcm_status(
+            db,
+            payload.device_uuid,
+            True,
+            fcm_token=payload.fcm_token,
+            last_error=None,
+        )
+    except Exception as exc:
         try:
             fcm.unsubscribe_token_from_topics(
-                payload.fcm_token,
-                cleanup_topics,
-                settings.firebase_credentials_path,
-            )
-            logger.info("FCM: token ..%s desuscripto de topics %s", token_tail, cleanup_topics)
-        except Exception as exc:  # pragma: no cover - external dependency
-            logger.warning("FCM: error al desuscribir token ..%s: %s", token_tail, exc)
-        try:
-            subscription_result = fcm.subscribe_token_to_topics(
                 payload.fcm_token,
                 topics,
                 settings.firebase_credentials_path,
             )
-            logger.info("FCM: token ..%s suscripto a topics %s", token_tail, topics)
-        except Exception as exc:  # pragma: no cover - external dependency
-            subscription_result = {"status": "error", "detail": str(exc)}
+        except Exception as cleanup_exc:  # pragma: no cover - external dependency
+            logger.warning(
+                "FCM: no se pudo revertir token ..%s tras error de BD: %s",
+                token_tail,
+                cleanup_exc,
+            )
+        logger.exception("Activacion: error persistiendo el dispositivo %s", payload.device_uuid)
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo completar la activacion del dispositivo",
+        ) from exc
 
-    fcm_error = (subscription_result or {}).get("detail")
-    fcm_enabled = (subscription_result or {}).get("status") == "success"
-    crud.update_device_fcm_status(
-        db,
-        payload.device_uuid,
-        fcm_enabled,
-        fcm_token=payload.fcm_token,
-        last_error=None if fcm_enabled else fcm_error,
-    )
+    cleanup_tokens = [token for token in removed_tokens if token and token != payload.fcm_token]
+    for token in cleanup_tokens:
+        try:
+            fcm.unsubscribe_token_from_topics(
+                token,
+                cleanup_topics,
+                settings.firebase_credentials_path,
+            )
+            logger.info("FCM: token ..%s desuscripto (cleanup dispositivos)", token[-8:])
+        except Exception as exc:  # pragma: no cover - external dependency
+            logger.warning("FCM: error al desuscribir token ..%s: %s", token[-8:], exc)
+
     _sync_user_status_to_hosting(user, db=db)
 
     return api_response(
@@ -1225,7 +1351,11 @@ def update_fcm_status(payload: schemas.FcmStatusUpdate, db: Session = Depends(ge
 
 
 @app.post("/api/send")
-def send_notification(payload: schemas.SendNotification, db: Session = Depends(get_db)) -> dict:
+def send_notification(
+    payload: schemas.SendNotification,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     send_fcm = True if payload.send_fcm is None else bool(payload.send_fcm)
     if not payload.send_lan and not send_fcm:
         raise HTTPException(status_code=400, detail="Debe habilitar LAN, FCM o ambos")
@@ -1252,7 +1382,11 @@ def send_notification(payload: schemas.SendNotification, db: Session = Depends(g
 
 
 @app.post("/api/schedules")
-def create_schedule(payload: schemas.ScheduleNotification, db: Session = Depends(get_db)) -> dict:
+def create_schedule(
+    payload: schemas.ScheduleNotification,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     send_fcm = True if payload.send_fcm is None else bool(payload.send_fcm)
     if not payload.send_lan and not send_fcm:
         raise HTTPException(status_code=400, detail="Debe habilitar LAN, FCM o ambos")
@@ -1312,6 +1446,7 @@ def list_schedules(
     limit: int = 100,
     offset: int = 0,
     db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
 ) -> dict:
     capped_limit = min(max(1, limit), 200)
     items = crud.list_scheduled_notifications(db, status=status, limit=capped_limit, offset=offset)
@@ -1323,7 +1458,11 @@ def list_schedules(
 
 
 @app.get("/api/schedules/{schedule_id}")
-def get_schedule(schedule_id: int, db: Session = Depends(get_db)) -> dict:
+def get_schedule(
+    schedule_id: int,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     schedule = crud.get_scheduled_notification(db, schedule_id)
     if not schedule:
         raise HTTPException(status_code=404, detail="Envio programado no encontrado")
@@ -1335,7 +1474,11 @@ def get_schedule(schedule_id: int, db: Session = Depends(get_db)) -> dict:
 
 
 @app.delete("/api/schedules/{schedule_id}")
-def cancel_schedule(schedule_id: int, db: Session = Depends(get_db)) -> dict:
+def cancel_schedule(
+    schedule_id: int,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     schedule = crud.get_scheduled_notification(db, schedule_id)
     if not schedule:
         raise HTTPException(status_code=404, detail="Envio programado no encontrado")
@@ -1353,7 +1496,11 @@ def cancel_schedule(schedule_id: int, db: Session = Depends(get_db)) -> dict:
 
 
 @app.post("/api/schedules/cancel")
-def cancel_schedules(status: str = models.SCHEDULE_STATUS_SCHEDULED, db: Session = Depends(get_db)) -> dict:
+def cancel_schedules(
+    status: str = models.SCHEDULE_STATUS_SCHEDULED,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     if status != models.SCHEDULE_STATUS_SCHEDULED:
         raise HTTPException(status_code=400, detail="Solo se permite cancelar envios scheduled")
     count = crud.cancel_schedules_by_status(db, status, utcnow())
@@ -1549,6 +1696,7 @@ async def receive_confirmation(
 def get_message_readers(
     message_id: str,
     db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
 ) -> dict:
     """
     Obtiene quién leyó una alerta.
@@ -1618,6 +1766,7 @@ def get_message_readers(
 @app.get("/api/v1/confirmations/pending")
 def get_pending_confirmations(
     db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
 ) -> dict:
     """
     Endpoint administrativo para listar confirmaciones sin procesar.
@@ -1661,6 +1810,7 @@ def get_pending_confirmations(
 @app.get("/api/v1/dashboard/today-readings")
 def get_today_readings(
     db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
 ) -> dict:
     """
     Endpoint para dashboard: Retorna alertas de hoy con estado de lecturas.

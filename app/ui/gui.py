@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
@@ -27,16 +28,53 @@ class TkLogHandler(logging.Handler):
     def __init__(self, text_widget: tk.Text) -> None:
         super().__init__()
         self.text_widget = text_widget
+        self._queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._closed = False
+        self._poll_ms = 100
+        self._schedule_drain()
 
     def emit(self, record: logging.LogRecord) -> None:
         msg = self.format(record)
-        self.text_widget.after(0, self._append, msg)
+        if self._closed:
+            return
+        self._queue.put(msg)
 
     def _append(self, msg: str) -> None:
-        self.text_widget.configure(state="normal")
-        self.text_widget.insert("end", msg + "\n")
-        self.text_widget.configure(state="disabled")
-        self.text_widget.see("end")
+        try:
+            if not self.text_widget.winfo_exists():
+                return
+            self.text_widget.configure(state="normal")
+            self.text_widget.insert("end", msg + "\n")
+            self.text_widget.configure(state="disabled")
+            self.text_widget.see("end")
+        except tk.TclError:
+            return
+
+    def _schedule_drain(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.text_widget.after(self._poll_ms, self._drain)
+        except (tk.TclError, RuntimeError):
+            self._closed = True
+
+    def _drain(self) -> None:
+        if self._closed:
+            return
+        try:
+            if not self.text_widget.winfo_exists():
+                self._closed = True
+                return
+        except tk.TclError:
+            self._closed = True
+            return
+        while True:
+            try:
+                msg = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            self._append(msg)
+        self._schedule_drain()
 
 
 class AlertGui:
@@ -644,7 +682,9 @@ class AlertGui:
             return getattr(event, "widget", None)
         try:
             return self.root.winfo_containing(x_root, y_root)
-        except tk.TclError:
+        except (tk.TclError, KeyError):
+            # Tk can surface stale widget names (e.g. combobox popdown) that
+            # fail _nametowidget lookups; fall back to the event widget.
             return getattr(event, "widget", None)
 
     def _is_descendant(self, widget: tk.Widget | None, ancestor: tk.Widget) -> bool:
@@ -1769,9 +1809,7 @@ class AlertGui:
         else:
             active = None
 
-        fcm_allowed = True
-        if getattr(self, "fcm_toggle", None) and self.fcm_toggle.instate(["disabled"]):
-            fcm_allowed = False
+        fcm_allowed = self._fcm_available
 
         for key, button in self._channel_buttons.items():
             if key in {"fcm", "both"} and not fcm_allowed:
@@ -1782,16 +1820,25 @@ class AlertGui:
             button.configure(style=style)
 
     def _sync_mode_toggles(self) -> None:
-        if getattr(self, "lan_toggle", None):
+        if getattr(self, "lan_status_label", None):
             if self.enable_lan_var.get():
-                self.lan_toggle.configure(text="LAN ACTIVO", style="ModeOn.TButton")
+                text = "LAN ACTIVO (se controla en Enviar)"
+                color = self.colors["accent"]
             else:
-                self.lan_toggle.configure(text="LAN DESACTIVADO", style="ModeOff.TButton")
-        if getattr(self, "fcm_toggle", None):
-            if self.enable_fcm_var.get():
-                self.fcm_toggle.configure(text="FCM ACTIVO", style="ModeOn.TButton")
+                text = "LAN DESACTIVADO (se controla en Enviar)"
+                color = self.colors["muted"]
+            self.lan_status_label.configure(text=text, foreground=color)
+        if getattr(self, "fcm_status_label", None):
+            if not self._fcm_available:
+                text = "FCM NO DISPONIBLE (ver credenciales/SDK)"
+                color = self.colors["muted"]
+            elif self.enable_fcm_var.get():
+                text = "FCM ACTIVO (se controla en Enviar)"
+                color = self.colors["accent"]
             else:
-                self.fcm_toggle.configure(text="FCM DESACTIVADO", style="ModeOff.TButton")
+                text = "FCM DESACTIVADO (se controla en Enviar)"
+                color = self.colors["muted"]
+            self.fcm_status_label.configure(text=text, foreground=color)
 
     def _toggle_lan_mode(self) -> None:
         self.enable_lan_var.set(not self.enable_lan_var.get())
@@ -1827,12 +1874,12 @@ class AlertGui:
         self._fcm_available = sender.is_available()
         if not self._fcm_available:
             self.enable_fcm_var.set(False)
-            if getattr(self, "fcm_toggle", None):
-                self.fcm_toggle.configure(state="disabled")
             for widget in self._topic_entries:
                 widget.configure(state="disabled")
-            self._credentials_entry.configure(state="disabled")
-            self._browse_button.configure(state="disabled")
+            if self._credentials_entry is not None:
+                self._credentials_entry.configure(state="disabled")
+            if self._browse_button is not None:
+                self._browse_button.configure(state="disabled")
             self._sync_mode_toggles()
         self._sync_channel_buttons()
 
@@ -1893,6 +1940,9 @@ class AlertGui:
         url = f"{base_url}{path}"
         data = None
         headers = {"Accept": "application/json"}
+        auth_token = (self.config.trigger_auth_token or "").strip()
+        if auth_token:
+            headers["Authorization"] = f"Bearer {auth_token}"
         if payload is not None:
             data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -2160,24 +2210,25 @@ class AlertGui:
         self._refresh_schedules(silent=True)
 
     def _build_current_config(self) -> AppConfig:
-        enable_lan = self.enable_lan_var.get()
-        enable_fcm = self.enable_fcm_var.get()
+        send_lan = self.enable_lan_var.get()
+        enable_lan = self.config.enable_lan
+        enable_fcm = self.config.enable_fcm
         lan_port_estudiante = self._resolve_port(
             self.lan_port_estudiante_var.get(),
             self.config.lan_port_estudiante,
-            enable_lan,
+            send_lan,
             "estudiantes",
         )
         lan_port_personal = self._resolve_port(
             self.lan_port_personal_var.get(),
             self.config.lan_port_personal,
-            enable_lan,
+            send_lan,
             "personal",
         )
         lan_port_familiar = self._resolve_port(
             self.lan_port_familiar_var.get(),
             self.config.lan_port_familiar,
-            enable_lan,
+            send_lan,
             "familiar",
         )
         message = self.message_text.get("1.0", "end").strip() or self.config.default_message
@@ -2275,6 +2326,8 @@ class AlertGui:
             return
 
         alert = self._build_alert()
+        send_lan = self.enable_lan_var.get()
+        send_fcm = self.enable_fcm_var.get()
         role_map = {
             "estudiantes": (
                 "Estudiantes",
@@ -2308,8 +2361,8 @@ class AlertGui:
                 message=alert.message,
                 topics=[topic],
                 lan_ports=[port],
-                send_lan=current_config.enable_lan,
-                send_fcm=current_config.enable_fcm,
+                send_lan=send_lan,
+                send_fcm=send_fcm,
             )
             try:
                 results = self._send_alert_via_api(payload)
@@ -2321,8 +2374,8 @@ class AlertGui:
                 results = dispatch_alert(
                     alert,
                     current_config,
-                    send_lan=current_config.enable_lan,
-                    send_fcm=current_config.enable_fcm,
+                    send_lan=send_lan,
+                    send_fcm=send_fcm,
                     topics=[topic],
                     lan_ports=[port],
                 )
@@ -2339,6 +2392,8 @@ class AlertGui:
             return
 
         alert = self._build_alert()
+        send_lan = self.enable_lan_var.get()
+        send_fcm = self.enable_fcm_var.get()
         topics = [
             current_config.fcm_topic_students,
             current_config.fcm_topic_staff,
@@ -2356,8 +2411,8 @@ class AlertGui:
                 message=alert.message,
                 topics=topics,
                 lan_ports=ports,
-                send_lan=current_config.enable_lan,
-                send_fcm=current_config.enable_fcm,
+                send_lan=send_lan,
+                send_fcm=send_fcm,
             )
             try:
                 results = self._send_alert_via_api(payload)
@@ -2369,8 +2424,8 @@ class AlertGui:
                 results = dispatch_alert(
                     alert,
                     current_config,
-                    send_lan=current_config.enable_lan,
-                    send_fcm=current_config.enable_fcm,
+                    send_lan=send_lan,
+                    send_fcm=send_fcm,
                     topics=topics,
                     lan_ports=ports,
                 )
@@ -2409,29 +2464,34 @@ class AlertGui:
         self._api_url_entry = None
         self.lan_toggle = None
         self.fcm_toggle = None
+        self.lan_status_label = None
+        self.fcm_status_label = None
 
         ttk.Label(frame, text="Canales y configuracion", style="Section.TLabel").grid(
             row=0, column=0, columnspan=3, sticky="w"
         )
         ttk.Label(
             frame,
-            text="Controla LAN, FCM y credenciales.",
+            text="Configura LAN, FCM y credenciales. El canal se controla en Enviar.",
             style="Muted.TLabel",
         ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 12))
 
         lan_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
         lan_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 10))
         ttk.Label(lan_frame, text="LAN", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(lan_frame, text="Envio local por broadcast.", style="Muted.TLabel").grid(
+        ttk.Label(
+            lan_frame,
+            text="Envio local por broadcast. El canal se controla en Enviar.",
+            style="Muted.TLabel",
+        ).grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
         )
-        self.lan_toggle = ttk.Button(
+        self.lan_status_label = ttk.Label(
             lan_frame,
-            text="LAN DESACTIVADO",
-            style="ModeOff.TButton",
-            command=self._toggle_lan_mode,
+            text="LAN DESACTIVADO (se controla en Enviar)",
+            style="Muted.TLabel",
         )
-        self.lan_toggle.grid(row=2, column=0, columnspan=3, sticky="w")
+        self.lan_status_label.grid(row=2, column=0, columnspan=3, sticky="w")
         ttk.Label(lan_frame, text="Broadcast").grid(row=3, column=0, sticky="w", pady=(8, 0))
         self._broadcast_entry = ttk.Entry(lan_frame, textvariable=self.broadcast_var)
         self._broadcast_entry.grid(row=4, column=0, columnspan=3, sticky="ew")
@@ -2454,16 +2514,19 @@ class AlertGui:
         fcm_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
         fcm_frame.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 10))
         ttk.Label(fcm_frame, text="FCM", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(fcm_frame, text="Envio remoto via Firebase.", style="Muted.TLabel").grid(
+        ttk.Label(
+            fcm_frame,
+            text="Envio remoto via Firebase. El canal se controla en Enviar.",
+            style="Muted.TLabel",
+        ).grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
         )
-        self.fcm_toggle = ttk.Button(
+        self.fcm_status_label = ttk.Label(
             fcm_frame,
-            text="FCM DESACTIVADO",
-            style="ModeOff.TButton",
-            command=self._toggle_fcm_mode,
+            text="FCM DESACTIVADO (se controla en Enviar)",
+            style="Muted.TLabel",
         )
-        self.fcm_toggle.grid(row=2, column=0, columnspan=3, sticky="w")
+        self.fcm_status_label.grid(row=2, column=0, columnspan=3, sticky="w")
         ttk.Label(fcm_frame, text="Credenciales (JSON)").grid(row=3, column=0, sticky="w", pady=(8, 0))
         self._credentials_entry = ttk.Entry(fcm_frame, textvariable=self.credentials_var)
         self._credentials_entry.grid(row=4, column=0, columnspan=2, sticky="ew")

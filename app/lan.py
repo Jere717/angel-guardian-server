@@ -7,7 +7,7 @@ import logging
 import socket
 import time
 
-from app.utils import resolve_broadcast_address_with_source
+from app.utils import isoformat_z, resolve_broadcast_address_with_source, utcnow
 logger = logging.getLogger(__name__)
 
 
@@ -19,8 +19,12 @@ def send_broadcast(
     retry_delay_ms: int = 150,
     secret_key: str = "TU_CLAVE_SUPER_SECRETA_LAN",
 ) -> dict:
+    # Incluir timestamp en el data firmado para evitar replays.
+    payload_to_sign = dict(payload or {})
+    payload_to_sign.setdefault("timestamp", isoformat_z(utcnow()))
+
     # Generar la firma HMAC-SHA256 para el payload
-    data_json = json.dumps(payload, separators=(',', ':'), ensure_ascii=True)
+    data_json = json.dumps(payload_to_sign, separators=(',', ':'), ensure_ascii=True)
     signature = hmac.new(
         secret_key.encode(),
         data_json.encode(),
@@ -29,7 +33,7 @@ def send_broadcast(
     
     # Crear el paquete seguro con data y signature
     secure_packet = {
-        "data": payload,
+        "data": payload_to_sign,
         "signature": signature
     }
     

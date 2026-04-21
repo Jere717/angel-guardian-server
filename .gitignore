@@ -6,3 +6,4 @@ build
 output
 main.spec
 api_hosting_php
+auth_debug.log
