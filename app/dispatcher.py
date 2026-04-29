@@ -36,19 +36,14 @@ def dispatch_alert(
             if port not in unique_ports:
                 unique_ports.append(port)
         try:
-            lan_results = []
-            for port in unique_ports:
-                try:
-                    LanSender(
-                        port,
-                        config.broadcast_address,
-                        retries=config.lan_retries,
-                        retry_delay_ms=config.lan_retry_delay_ms,
-                    ).send(alert)
-                    lan_results.append({"status": "success", "port": port})
-                except Exception as exc:
-                    logger.exception("LAN: Error al enviar la alerta: %s", exc)
-                    lan_results.append({"status": "error", "detail": str(exc), "port": port})
+            lan_results = LanSender.send_many(
+                alert,
+                unique_ports,
+                config.broadcast_address,
+                retries=config.lan_retries,
+                retry_delay_ms=config.lan_retry_delay_ms,
+                low_resource_mode=config.low_resource_mode,
+            )
             if not lan_results:
                 results["lan"] = {"status": "skipped", "detail": "No LAN ports resolved"}
             else:
@@ -74,7 +69,11 @@ def dispatch_alert(
             try:
                 fcm_results = []
                 for topic in topics_to_send:
-                    FcmSender(config.firebase_credentials_path, topic).send(alert)
+                    topic_sender = sender if topic == topics_to_send[0] else FcmSender(
+                        config.firebase_credentials_path,
+                        topic,
+                    )
+                    topic_sender.send(alert)
                     fcm_results.append({"status": "success", "topic": topic})
                 results["fcm"] = {"status": "success", "targets": fcm_results}
             except Exception as exc:

@@ -25,6 +25,7 @@ DEFAULT_CONFIG = {
     "default_message": "Se requiere atención inmediata en el punto de encuentro.",
     "enable_lan": True,
     "enable_fcm": True,
+    "low_resource_mode": False,
     "api_base_url": "http://127.0.0.1:8000",
     "trigger_auth_token": "",
     "max_devices_per_user": 5,
@@ -49,6 +50,7 @@ class AppConfig:
     default_message: str
     enable_lan: bool
     enable_fcm: bool
+    low_resource_mode: bool
     api_base_url: str
     trigger_auth_token: str
     max_devices_per_user: int
@@ -92,6 +94,7 @@ class AppConfig:
             default_message=str(merged["default_message"]),
             enable_lan=bool(merged["enable_lan"]),
             enable_fcm=bool(merged["enable_fcm"]),
+            low_resource_mode=bool(merged.get("low_resource_mode", False)),
             api_base_url=api_base_url,
             trigger_auth_token=str(merged.get("trigger_auth_token", "")),
             max_devices_per_user=max(0, int(max_devices_per_user)),
@@ -117,6 +120,7 @@ class AppConfig:
             "default_message": self.default_message,
             "enable_lan": self.enable_lan,
             "enable_fcm": self.enable_fcm,
+            "low_resource_mode": self.low_resource_mode,
             "api_base_url": self.api_base_url,
             "trigger_auth_token": self.trigger_auth_token,
             "max_devices_per_user": self.max_devices_per_user,
@@ -144,6 +148,7 @@ def load_config(path: str) -> AppConfig:
     env_lan_port_familiar = os.getenv("SAE_LAN_PORT_FAMILIAR")
     env_broadcast = os.getenv("SAE_BROADCAST_ADDRESS")
     env_api_base_url = os.getenv("SAE_API_BASE_URL")
+    env_low_resource_mode = os.getenv("SAE_LOW_RESOURCE_MODE")
 
     if env_credentials:
         data["firebase_credentials_path"] = env_credentials
@@ -167,6 +172,14 @@ def load_config(path: str) -> AppConfig:
         data["broadcast_address"] = env_broadcast
     if env_api_base_url:
         data["api_base_url"] = env_api_base_url
+    if env_low_resource_mode is not None:
+        data["low_resource_mode"] = env_low_resource_mode.strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "y",
+            "on",
+        }
 
     return AppConfig.from_dict(data)
 

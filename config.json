@@ -18,6 +18,7 @@
   "default_message": "Se requiere atencion inmediata en el punto de encuentro.",
   "enable_lan": true,
   "enable_fcm": true,
+  "low_resource_mode": false,
   "default_source": "server",
   "trigger_auth_token": "b39c097ad66041d7b3bbccb7b90dde5795ee1c1ffd77cd6a6c100b7569511a1f",
   "hosting_base_url": "https://agrotecnica717.edu.ar",

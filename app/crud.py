@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
@@ -132,6 +133,59 @@ def count_user_devices(db: Session, user_id: int) -> int:
         .filter(models.Device.user_id == user_id)
         .count()
     )
+
+
+def get_user_device_snapshot(db: Session, user_ids: list[int]) -> dict[int, dict]:
+    clean_user_ids = sorted({int(user_id) for user_id in user_ids if user_id is not None})
+    if not clean_user_ids:
+        return {}
+
+    latest_devices_subquery = (
+        db.query(
+            models.Device.user_id.label("user_id"),
+            models.Device.id.label("device_id"),
+            models.Device.activated_at.label("activated_at"),
+            models.Device.fcm_enabled.label("fcm_enabled"),
+            models.Device.fcm_updated_at.label("fcm_updated_at"),
+            models.Device.fcm_last_error.label("fcm_last_error"),
+            func.row_number()
+            .over(
+                partition_by=models.Device.user_id,
+                order_by=(models.Device.activated_at.desc(), models.Device.id.desc()),
+            )
+            .label("row_num"),
+        )
+        .filter(models.Device.user_id.in_(clean_user_ids))
+        .subquery()
+    )
+
+    latest_rows = (
+        db.query(latest_devices_subquery)
+        .filter(latest_devices_subquery.c.row_num == 1)
+        .all()
+    )
+    device_counts = (
+        db.query(models.Device.user_id, func.count(models.Device.id))
+        .filter(models.Device.user_id.in_(clean_user_ids))
+        .group_by(models.Device.user_id)
+        .all()
+    )
+
+    snapshot: dict[int, dict] = {
+        int(user_id): {"device_count": int(device_count), "device": None}
+        for user_id, device_count in device_counts
+    }
+    for row in latest_rows:
+        user_id = int(row.user_id)
+        entry = snapshot.setdefault(user_id, {"device_count": 0, "device": None})
+        entry["device"] = {
+            "id": row.device_id,
+            "activated_at": row.activated_at,
+            "fcm_enabled": row.fcm_enabled,
+            "fcm_updated_at": row.fcm_updated_at,
+            "fcm_last_error": row.fcm_last_error,
+        }
+    return snapshot
 
 
 def upsert_device_with_limit(
@@ -272,6 +326,68 @@ def upsert_message_audience(
     db.commit()
     db.refresh(record)
     return record
+
+
+def get_message_audiences_map(
+    db: Session,
+    message_ids: list[str],
+) -> dict[str, models.MessageAudience]:
+    clean_message_ids = [message_id for message_id in message_ids if message_id]
+    if not clean_message_ids:
+        return {}
+    records = (
+        db.query(models.MessageAudience)
+        .filter(models.MessageAudience.message_id.in_(clean_message_ids))
+        .all()
+    )
+    return {record.message_id: record for record in records}
+
+
+def get_reading_confirmations_by_message_ids(
+    db: Session,
+    message_ids: list[str],
+) -> dict[str, list[models.ReadingConfirmation]]:
+    clean_message_ids = [message_id for message_id in message_ids if message_id]
+    if not clean_message_ids:
+        return {}
+
+    confirmations = (
+        db.query(models.ReadingConfirmation)
+        .filter(models.ReadingConfirmation.message_id.in_(clean_message_ids))
+        .order_by(
+            models.ReadingConfirmation.message_id.asc(),
+            models.ReadingConfirmation.timestamp.asc(),
+        )
+        .all()
+    )
+
+    grouped: dict[str, list[models.ReadingConfirmation]] = {}
+    for confirmation in confirmations:
+        grouped.setdefault(confirmation.message_id, []).append(confirmation)
+    return grouped
+
+
+def get_users_by_ids_or_dnis(
+    db: Session,
+    user_ids: list[int] | None = None,
+    dnis: list[str] | None = None,
+) -> tuple[dict[int, models.User], dict[str, models.User]]:
+    clean_user_ids = sorted({int(user_id) for user_id in (user_ids or []) if user_id is not None})
+    clean_dnis = sorted({dni for dni in (dnis or []) if dni})
+    if not clean_user_ids and not clean_dnis:
+        return {}, {}
+
+    filters = []
+    if clean_user_ids:
+        filters.append(models.User.id.in_(clean_user_ids))
+    if clean_dnis:
+        filters.append(models.User.dni.in_(clean_dnis))
+
+    users = db.query(models.User).filter(or_(*filters)).all()
+    return (
+        {user.id: user for user in users if user.id is not None},
+        {user.dni: user for user in users if user.dni},
+    )
 
 
 def record_read(db: Session, user_id: int, message_id: str) -> models.Read:

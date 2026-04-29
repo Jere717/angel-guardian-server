@@ -40,6 +40,7 @@ Copia `config.example.json` a `config.json` y edita según tu entorno:
 - `database_url`: conexión a PostgreSQL
 - `firebase_credentials_path`: credenciales FCM (JSON)
 - `broadcast_address`: `auto` para detectar broadcast
+- `low_resource_mode`: aplica limites conservadores de RAM/latencia para equipos de 4GB
 - `api_base_url`: URL de la API usada por la GUI para programar envios
 - `trigger_auth_token`: token para autorizar el gateway remoto (`/api/v1/trigger_alert`)
 
@@ -49,6 +50,7 @@ Ejemplo mínimo:
 {
   "database_url": "postgresql+psycopg2://angel_guardian_user:CLAVE@localhost:5432/angel_guardian",
   "firebase_credentials_path": "firebase/serviceAccountKey.json",
+  "low_resource_mode": false,
   "enable_fcm": true,
   "enable_lan": true
 }
@@ -63,8 +65,11 @@ LAN_PORT=5005
 BROADCAST_ADDRESS=auto
 ENABLE_FCM=true|false
 ENABLE_LAN=true|false
+LOW_RESOURCE_MODE=true|false
 TRIGGER_AUTH_TOKEN=...
 ```
+
+Si ejecutas la GUI/dispatcher local con `app/config.py`, también puedes sobrescribirlo con `SAE_LOW_RESOURCE_MODE=true|false`.
 
 ---
 

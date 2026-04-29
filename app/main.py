@@ -5,7 +5,6 @@ import logging
 import os
 import socket
 import threading
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -19,6 +18,7 @@ from sqlalchemy import create_engine, func
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import crud, fcm, lan, models, schemas
+from app.firebase_registry import close_all_apps
 from app.services.sync_service import SyncService
 from app.utils import api_response, get_ip_local, isoformat_z, load_settings, utcnow, validate_topics
 
@@ -63,7 +63,12 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 app = FastAPI(title="Angel Guardian API", version="1.0.0")
 
 _auth_debug_env = os.getenv("AUTH_DEBUG_LOG_PATH")
-AUTH_DEBUG_LOG_PATH = _auth_debug_env.strip() if _auth_debug_env else "auth_debug.log"
+if _auth_debug_env:
+    AUTH_DEBUG_LOG_PATH = _auth_debug_env.strip()
+elif settings.low_resource_mode:
+    AUTH_DEBUG_LOG_PATH = ""
+else:
+    AUTH_DEBUG_LOG_PATH = "auth_debug.log"
 
 
 def _write_auth_debug(
@@ -72,6 +77,8 @@ def _write_auth_debug(
     match: bool,
     reason: str | None = None,
 ) -> None:
+    if not AUTH_DEBUG_LOG_PATH:
+        return
     try:
         timestamp = isoformat_z(utcnow())
         directory = os.path.dirname(AUTH_DEBUG_LOG_PATH)
@@ -626,20 +633,18 @@ def _send_notification(
                 lan_payload["eventId"] = models.build_channel_event_id(event_id, "lan")
                 lan_payload["correlationId"] = event_id
                 lan_payload["channel"] = "LAN"
-            lan_results = []
-            for port in ports:
-                try:
-                    result = lan.send_broadcast(
-                        lan_payload,
-                        settings.broadcast_address,
-                        port,
-                        settings.lan_retries,
-                        settings.lan_retry_delay_ms,
-                        settings.lan_secret_key,
-                    )
-                except Exception as exc:
-                    result = {"status": "error", "detail": str(exc), "port": port}
-                lan_results.append(result)
+            try:
+                lan_results = lan.send_broadcast_to_ports(
+                    lan_payload,
+                    settings.broadcast_address,
+                    ports,
+                    settings.lan_retries,
+                    settings.lan_retry_delay_ms,
+                    settings.lan_secret_key,
+                    low_resource_mode=settings.low_resource_mode,
+                )
+            except Exception as exc:
+                lan_results = [{"status": "error", "detail": str(exc), "port": port} for port in ports]
             if lan_results:
                 has_error = any(item.get("status") == "error" for item in lan_results)
                 has_success = any(item.get("status") == "success" for item in lan_results)
@@ -945,6 +950,7 @@ def on_shutdown() -> None:
     _stop_scheduler()
     _stop_sync_service()
     _stop_user_status_sync()
+    close_all_apps()
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -1150,15 +1156,21 @@ def list_users(
     token: str = Depends(authenticate_request),
 ) -> dict:
     users = crud.list_users(db, include_inactive)
+    snapshot = crud.get_user_device_snapshot(db, [user.id for user in users if user.id is not None])
     items = []
     for user in users:
-        device = crud.get_latest_device(db, user.id)
-        device_count = crud.count_user_devices(db, user.id)
-        activated = device is not None
-        activated_at = isoformat_z(device.activated_at) if device else None
-        fcm_enabled = device.fcm_enabled if device else None
-        fcm_updated_at = isoformat_z(device.fcm_updated_at) if device and device.fcm_updated_at else None
-        fcm_last_error = device.fcm_last_error if device else None
+        device_info = snapshot.get(user.id, {})
+        latest_device = device_info.get("device")
+        device_count = int(device_info.get("device_count", 0))
+        activated = latest_device is not None
+        activated_at = isoformat_z(latest_device["activated_at"]) if latest_device else None
+        fcm_enabled = latest_device["fcm_enabled"] if latest_device else None
+        fcm_updated_at = (
+            isoformat_z(latest_device["fcm_updated_at"])
+            if latest_device and latest_device.get("fcm_updated_at")
+            else None
+        )
+        fcm_last_error = latest_device["fcm_last_error"] if latest_device else None
         items.append(
             {
                 "user_id": user.id,
@@ -1995,25 +2007,35 @@ def get_today_readings(
             .order_by(models.Message.created_at.desc())
             .all()
         )
-        
+
+        message_ids = [msg.message_id for msg in messages if msg.message_id]
+        audiences_by_message_id = crud.get_message_audiences_map(db, message_ids)
+        confirmations_by_message_id = crud.get_reading_confirmations_by_message_ids(db, message_ids)
+        confirmation_user_ids = [
+            conf.user_id
+            for confirmations in confirmations_by_message_id.values()
+            for conf in confirmations
+            if conf.user_id is not None
+        ]
+        confirmation_dnis = [
+            conf.dni
+            for confirmations in confirmations_by_message_id.values()
+            for conf in confirmations
+            if conf.dni
+        ]
+        users_by_id, users_by_dni = crud.get_users_by_ids_or_dnis(
+            db,
+            confirmation_user_ids,
+            confirmation_dnis,
+        )
+
         result = []
-        
+
         for msg in messages:
-            audience = (
-                db.query(models.MessageAudience)
-                .filter(models.MessageAudience.message_id == msg.message_id)
-                .one_or_none()
-            )
+            audience = audiences_by_message_id.get(msg.message_id)
             targets = list(audience.targets) if audience and audience.targets else []
-            # Confirmaciones de este mensaje
-            confirmations = (
-                db.query(models.ReadingConfirmation)
-                .filter(models.ReadingConfirmation.message_id == msg.message_id)
-                .order_by(models.ReadingConfirmation.timestamp.asc())
-                .all()
-            )
-            
-            # Usuarios que leyeron
+            confirmations = confirmations_by_message_id.get(msg.message_id, [])
+
             read_users = []
             read_counts_by_role = {
                 "estudiante": 0,
@@ -2022,15 +2044,9 @@ def get_today_readings(
             }
             seen_users = set()
             for conf in confirmations:
-                user = None
-                if conf.user_id:
-                    user = db.query(models.User).get(conf.user_id)
-                elif conf.dni:
-                    user = (
-                        db.query(models.User)
-                        .filter(models.User.dni == conf.dni)
-                        .one_or_none()
-                    )
+                user = users_by_id.get(conf.user_id) if conf.user_id is not None else None
+                if user is None and conf.dni:
+                    user = users_by_dni.get(conf.dni)
                 if not user:
                     continue
 
@@ -2055,9 +2071,8 @@ def get_today_readings(
                     "status": "✅ Leído"
                 })
             
-            # Estadísticas
             read_count = len(read_users)
-            
+
             result.append({
                 "message_id": msg.message_id,
                 "title": msg.title,

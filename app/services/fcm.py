@@ -1,19 +1,16 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
+from app.firebase_registry import (
+    get_firebase_app,
+    get_messaging_module,
+    initialize_firebase as _initialize_firebase_registry,
+    is_available,
+)
 from app.models import AlertPayload, build_channel_event_id
 
 logger = logging.getLogger(__name__)
-
-try:
-    import firebase_admin
-    from firebase_admin import credentials, messaging
-except Exception:  # pragma: no cover - depende del entorno
-    firebase_admin = None
-    credentials = None
-    messaging = None
 
 
 class FcmSender:
@@ -22,23 +19,15 @@ class FcmSender:
         self.topic = topic
 
     def is_available(self) -> bool:
-        return firebase_admin is not None and messaging is not None
+        return is_available()
 
     def _initialize(self) -> None:
-        if not self.is_available():
-            raise RuntimeError("Firebase Admin SDK no esta disponible en el entorno.")
-        if not firebase_admin._apps:
-            cred_path = Path(self.credentials_path)
-            if not cred_path.exists():
-                raise FileNotFoundError(
-                    f"No se encontro el archivo de credenciales: {self.credentials_path}"
-                )
-            cred = credentials.Certificate(str(cred_path))
-            firebase_admin.initialize_app(cred)
-            logger.info("Firebase App inicializada.")
+        _initialize_firebase_registry(self.credentials_path)
 
     def send(self, alert: AlertPayload) -> str:
         self._initialize()
+        app = get_firebase_app(self.credentials_path)
+        messaging = get_messaging_module()
         payload = alert.with_channel_suffix("FCM")
         body = payload.message or "Contenido no disponible"
         channel_event_id = build_channel_event_id(alert.event_id, "fcm")
@@ -54,6 +43,6 @@ class FcmSender:
             topic=self.topic,
             android=messaging.AndroidConfig(priority="high"),
         )
-        response = messaging.send(message)
+        response = messaging.send(message, app=app)
         logger.info("FCM: Notificacion enviada exitosamente (ID: %s)", response)
         return response

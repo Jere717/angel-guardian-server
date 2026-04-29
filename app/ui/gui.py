@@ -5,7 +5,6 @@ import logging
 import queue
 import threading
 import tkinter as tk
-import tkinter.font as tkfont
 from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from urllib.error import HTTPError, URLError
@@ -16,6 +15,7 @@ from app.dispatcher import dispatch_alert
 from app.logging_utils import configure_logging
 from app.models import AlertPayload, generate_event_id
 from app.services.fcm import FcmSender
+from app.ui.theme import apply_theme
 from app.utils import resolve_broadcast_address_with_source
 
 TITLE_LIMIT = 38
@@ -148,322 +148,8 @@ class AlertGui:
     def _build_styles(self) -> None:
         self.root.title("Angel Guardian - Servidor de Alertas")
         self.root.minsize(980, 700)
-
-        available_fonts = set(tkfont.families(self.root))
-
-        def pick_font(candidates: list[str], fallback: str) -> str:
-            for name in candidates:
-                if name in available_fonts:
-                    return name
-            return fallback
-
-        display_font = pick_font(
-            ["Montserrat", "Fira Sans", "Source Sans 3", "Avenir Next", "Avenir", "Ubuntu", "Noto Sans"],
-            "Segoe UI",
-        )
-        body_font = pick_font(
-            ["Fira Sans", "Source Sans 3", "Montserrat", "Avenir Next", "Avenir", "Ubuntu", "Noto Sans"],
-            "Segoe UI",
-        )
-        mono_font = pick_font(
-            ["JetBrains Mono", "Fira Code", "Cascadia Mono", "Consolas", "Courier New"],
-            "Consolas",
-        )
-
-        self.fonts = {
-            "display": (display_font, 20, "bold"),
-            "title": (display_font, 14, "bold"),
-            "section": (display_font, 12, "bold"),
-            "body": (body_font, 10),
-            "body_bold": (body_font, 10, "bold"),
-            "small": (body_font, 9),
-            "mono": (mono_font, 9),
-        }
-
-        self.colors = {
-            "bg": "#F2EFEA",
-            "card": "#FFFFFF",
-            "accent": "#1E2A5A",
-            "accent_dark": "#162047",
-            "text": "#0E1116",
-            "muted": "#5B6472",
-            "border": "#E2DDD3",
-            "header_start": "#122034",
-            "header_end": "#135754",
-            "header_orb_1": "#1B3D63",
-            "header_orb_2": "#1F4C5A",
-            "nav_bg": "#EDE9E1",
-            "nav_active": "#1E2A5A",
-            "nav_active_fg": "#FFFFFF",
-            "nav_inactive": "#FFFFFF",
-            "nav_inactive_fg": "#1E2A5A",
-            "personal": "#C73E1D",
-            "personal_dark": "#9F2F16",
-            "personal_light": "#FFF2EC",
-            "estudiantes": "#1D6F42",
-            "estudiantes_dark": "#145231",
-            "estudiantes_light": "#ECF8F1",
-            "familiar": "#1A67B0",
-            "familiar_dark": "#144F86",
-            "familiar_light": "#EAF2FB",
-            "all": "#3A3F4B",
-            "all_dark": "#2B2F38",
-        }
-
         style = ttk.Style()
-        style.theme_use("clam")
-
-        style.configure("Main.TFrame", background=self.colors["bg"])
-        style.configure("Card.TFrame", background=self.colors["card"])
-        style.configure("Nav.TFrame", background=self.colors["nav_bg"])
-        style.configure(
-            "Nav.TButton",
-            background=self.colors["nav_inactive"],
-            foreground=self.colors["nav_inactive_fg"],
-            font=self.fonts["body_bold"],
-            padding=(14, 6),
-            borderwidth=0,
-        )
-        style.map(
-            "Nav.TButton",
-            background=[("active", self.colors["accent_dark"]), ("!active", self.colors["nav_inactive"])],
-            foreground=[("active", "#FFFFFF"), ("!active", self.colors["nav_inactive_fg"])],
-        )
-        style.configure(
-            "NavActive.TButton",
-            background=self.colors["nav_active"],
-            foreground=self.colors["nav_active_fg"],
-            font=self.fonts["body_bold"],
-            padding=(14, 6),
-            borderwidth=0,
-        )
-        style.map(
-            "NavActive.TButton",
-            background=[("active", self.colors["accent_dark"]), ("!active", self.colors["nav_active"])],
-            foreground=[("active", "#FFFFFF"), ("!active", self.colors["nav_active_fg"])],
-        )
-        style.configure(
-            "HomeCard.TFrame",
-            background=self.colors["card"],
-            relief="raised",
-            borderwidth=1,
-        )
-        style.configure(
-            "HomeTitle.TLabel",
-            background=self.colors["card"],
-            foreground=self.colors["accent"],
-            font=self.fonts["title"],
-        )
-        style.configure(
-            "HomeBody.TLabel",
-            background=self.colors["card"],
-            foreground=self.colors["muted"],
-            font=self.fonts["body"],
-        )
-        style.configure(
-            "Section.TLabel",
-            background=self.colors["card"],
-            foreground=self.colors["text"],
-            font=self.fonts["section"],
-        )
-        style.configure(
-            "Muted.TLabel",
-            background=self.colors["card"],
-            foreground=self.colors["muted"],
-            font=self.fonts["small"],
-        )
-        style.configure("TLabel", background=self.colors["card"], foreground=self.colors["text"], font=self.fonts["body"])
-        style.configure("TEntry", fieldbackground="#FFFFFF", foreground=self.colors["text"])
-        style.configure("TCheckbutton", background=self.colors["card"], foreground=self.colors["text"], font=self.fonts["body"])
-        style.configure(
-            "Accent.TButton",
-            background=self.colors["accent"],
-            foreground="#FFFFFF",
-            font=self.fonts["body_bold"],
-            padding=(12, 6),
-        )
-        style.map(
-            "Accent.TButton",
-            background=[("active", self.colors["accent_dark"]), ("!active", self.colors["accent"])],
-            foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
-        )
-        style.configure(
-            "Ghost.TButton",
-            background=self.colors["card"],
-            foreground=self.colors["accent"],
-            font=self.fonts["body_bold"],
-            padding=(10, 5),
-        )
-        style.configure("PersonalCard.TFrame", background=self.colors["personal_light"])
-        style.configure("EstudianteCard.TFrame", background=self.colors["estudiantes_light"])
-        style.configure("FamiliarCard.TFrame", background=self.colors["familiar_light"])
-        style.configure(
-            "PersonalBody.TLabel",
-            background=self.colors["personal_light"],
-            foreground=self.colors["text"],
-            font=self.fonts["body"],
-        )
-        style.configure(
-            "EstudianteBody.TLabel",
-            background=self.colors["estudiantes_light"],
-            foreground=self.colors["text"],
-            font=self.fonts["body"],
-        )
-        style.configure(
-            "FamiliarBody.TLabel",
-            background=self.colors["familiar_light"],
-            foreground=self.colors["text"],
-            font=self.fonts["body"],
-        )
-        style.configure(
-            "PersonalHeader.TLabel",
-            background=self.colors["personal"],
-            foreground="#FFFFFF",
-            font=self.fonts["body_bold"],
-        )
-        style.configure(
-            "EstudianteHeader.TLabel",
-            background=self.colors["estudiantes"],
-            foreground="#FFFFFF",
-            font=self.fonts["body_bold"],
-        )
-        style.configure(
-            "FamiliarHeader.TLabel",
-            background=self.colors["familiar"],
-            foreground="#FFFFFF",
-            font=self.fonts["body_bold"],
-        )
-        style.configure(
-            "Personal.TButton",
-            background=self.colors["personal"],
-            foreground="#FFFFFF",
-            font=self.fonts["body_bold"],
-            padding=(10, 5),
-        )
-        style.map(
-            "Personal.TButton",
-            background=[("active", self.colors["personal_dark"]), ("!active", self.colors["personal"])],
-            foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
-        )
-        style.configure(
-            "Estudiante.TButton",
-            background=self.colors["estudiantes"],
-            foreground="#FFFFFF",
-            font=self.fonts["body_bold"],
-            padding=(10, 5),
-        )
-        style.map(
-            "Estudiante.TButton",
-            background=[("active", self.colors["estudiantes_dark"]), ("!active", self.colors["estudiantes"])],
-            foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
-        )
-        style.configure(
-            "Familiar.TButton",
-            background=self.colors["familiar"],
-            foreground="#FFFFFF",
-            font=self.fonts["body_bold"],
-            padding=(10, 5),
-        )
-        style.map(
-            "Familiar.TButton",
-            background=[("active", self.colors["familiar_dark"]), ("!active", self.colors["familiar"])],
-            foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
-        )
-        style.configure(
-            "All.TButton",
-            background=self.colors["all"],
-            foreground="#FFFFFF",
-            font=self.fonts["body_bold"],
-            padding=(12, 6),
-        )
-        style.map(
-            "All.TButton",
-            background=[("active", self.colors["all_dark"]), ("!active", self.colors["all"])],
-            foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
-        )
-        style.configure(
-            "ModeOn.TButton",
-            background=self.colors["estudiantes_light"],
-            foreground=self.colors["estudiantes_dark"],
-            font=self.fonts["body_bold"],
-            padding=(10, 6),
-        )
-        style.map(
-            "ModeOn.TButton",
-            background=[("active", self.colors["estudiantes_light"]), ("!active", self.colors["estudiantes_light"])],
-            foreground=[("active", self.colors["estudiantes_dark"]), ("!active", self.colors["estudiantes_dark"])],
-        )
-        style.configure(
-            "ModeOff.TButton",
-            background="#ECEFF3",
-            foreground="#7A8699",
-            font=self.fonts["body_bold"],
-            padding=(10, 6),
-        )
-        style.map(
-            "ModeOff.TButton",
-            background=[("active", "#E1E6ED"), ("!active", "#ECEFF3")],
-            foreground=[("active", "#6B7687"), ("!active", "#7A8699")],
-        )
-        style.configure(
-            "ChannelActive.TButton",
-            background=self.colors["accent"],
-            foreground="#FFFFFF",
-            font=self.fonts["body_bold"],
-            padding=(12, 6),
-        )
-        style.map(
-            "ChannelActive.TButton",
-            background=[("active", self.colors["accent_dark"]), ("!active", self.colors["accent"])],
-            foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
-        )
-        style.configure(
-            "ChannelInactive.TButton",
-            background="#F7F4EE",
-            foreground=self.colors["accent"],
-            font=self.fonts["body_bold"],
-            padding=(12, 6),
-        )
-        style.map(
-            "ChannelInactive.TButton",
-            background=[("active", "#EFEAE1"), ("!active", "#F7F4EE")],
-            foreground=[("active", self.colors["accent_dark"]), ("!active", self.colors["accent"])],
-        )
-        style.configure("Inset.TFrame", background="#F7F4EE")
-        style.configure(
-            "Inset.TLabel",
-            background="#F7F4EE",
-            foreground=self.colors["text"],
-            font=self.fonts["body"],
-        )
-        style.configure(
-            "InsetMuted.TLabel",
-            background="#F7F4EE",
-            foreground=self.colors["muted"],
-            font=self.fonts["small"],
-        )
-        style.configure(
-            "Treeview",
-            background="#FFFFFF",
-            fieldbackground="#FFFFFF",
-            foreground=self.colors["text"],
-            rowheight=26,
-            font=self.fonts["small"],
-            borderwidth=0,
-        )
-        style.configure(
-            "Treeview.Heading",
-            background=self.colors["bg"],
-            foreground=self.colors["accent"],
-            font=self.fonts["body_bold"],
-            relief="flat",
-        )
-        style.map(
-            "Treeview",
-            background=[("selected", self.colors["accent"])],
-            foreground=[("selected", "#FFFFFF")],
-        )
-
+        self.colors, self.fonts = apply_theme(style, self.root)
         self.root.configure(background=self.colors["bg"])
 
     def _build_layout(self) -> None:
@@ -583,11 +269,11 @@ class AlertGui:
         return frame
 
     def _build_home_view(self, frame: ttk.Frame) -> None:
-        ttk.Label(frame, text="Inicio", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(frame, text="Inicio", style="PageTitle.TLabel").pack(anchor="w")
         ttk.Label(
             frame,
             text="Accesos rapidos a las funciones principales.",
-            style="Muted.TLabel",
+            style="PageMuted.TLabel",
         ).pack(anchor="w", pady=(0, 12))
 
         cards = ttk.Frame(frame, style="Main.TFrame")
@@ -640,31 +326,31 @@ class AlertGui:
         main = ttk.Frame(frame, style="Main.TFrame")
         main.pack(fill="both", expand=True)
 
-        details = ttk.Frame(main, padding=18, style="Card.TFrame")
+        details = ttk.Frame(main, padding=18, style="Panel.TFrame")
         details.pack(fill="x", pady=(0, 12))
         self._build_left(details)
 
-        targets = ttk.Frame(main, padding=18, style="Card.TFrame")
+        targets = ttk.Frame(main, padding=18, style="Panel.TFrame")
         targets.pack(fill="x")
         self._build_targets(targets)
 
     def _build_schedule_view(self, frame: ttk.Frame) -> None:
-        card = ttk.Frame(frame, padding=18, style="Card.TFrame")
+        card = ttk.Frame(frame, padding=18, style="Panel.TFrame")
         card.pack(fill="both", expand=True)
         self._build_schedule_list(card)
 
     def _build_readings_view(self, frame: ttk.Frame) -> None:
-        card = ttk.Frame(frame, padding=18, style="Card.TFrame")
+        card = ttk.Frame(frame, padding=18, style="Panel.TFrame")
         card.pack(fill="both", expand=True)
         self._build_readings_dashboard(card)
 
     def _build_config_view(self, frame: ttk.Frame) -> None:
-        card = ttk.Frame(frame, padding=18, style="Card.TFrame")
+        card = ttk.Frame(frame, padding=18, style="Panel.TFrame")
         card.pack(fill="x")
         self._build_right(card)
 
     def _build_activity_view(self, frame: ttk.Frame) -> None:
-        card = ttk.Frame(frame, padding=18, style="Card.TFrame")
+        card = ttk.Frame(frame, padding=18, style="Panel.TFrame")
         card.pack(fill="both", expand=True)
         self._build_log(card)
 
@@ -749,7 +435,7 @@ class AlertGui:
             style="Muted.TLabel",
         ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 12))
 
-        event_row = ttk.Frame(frame, style="Card.TFrame")
+        event_row = ttk.Frame(frame, style="Toolbar.TFrame")
         event_row.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 10))
         ttk.Label(event_row, text="Event ID").grid(row=0, column=0, sticky="w")
         event_entry = ttk.Entry(event_row, textvariable=self.event_id_var)
@@ -764,11 +450,9 @@ class AlertGui:
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
         event_row.columnconfigure(0, weight=1)
 
-        ttk.Separator(frame, orient="horizontal").grid(
-            row=3, column=0, columnspan=3, sticky="ew", pady=(0, 12)
-        )
+        ttk.Frame(frame, height=1, style="Card.TFrame").grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 12))
 
-        title_header = ttk.Frame(frame, style="Card.TFrame")
+        title_header = ttk.Frame(frame, style="Toolbar.TFrame")
         title_header.grid(row=4, column=0, columnspan=3, sticky="ew")
         ttk.Label(title_header, text="Titulo").pack(side="left")
         self.title_count_label = ttk.Label(title_header, text=f"{0}/{TITLE_LIMIT}", style="Muted.TLabel")
@@ -785,11 +469,9 @@ class AlertGui:
         )
         self.use_default_title_check.grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-        ttk.Separator(frame, orient="horizontal").grid(
-            row=7, column=0, columnspan=3, sticky="ew", pady=(12, 12)
-        )
+        ttk.Frame(frame, height=1, style="Card.TFrame").grid(row=7, column=0, columnspan=3, sticky="ew", pady=(12, 12))
 
-        message_header = ttk.Frame(frame, style="Card.TFrame")
+        message_header = ttk.Frame(frame, style="Toolbar.TFrame")
         message_header.grid(row=8, column=0, columnspan=3, sticky="ew")
         ttk.Label(message_header, text="Mensaje").pack(side="left")
         ttk.Button(
@@ -804,6 +486,9 @@ class AlertGui:
             height=9,
             wrap="word",
             font=self.fonts["body"],
+            background=self.colors["input_bg"],
+            foreground=self.colors["text"],
+            insertbackground=self.colors["accent_dark"],
             relief="solid",
             borderwidth=1,
         )
@@ -1051,18 +736,19 @@ class AlertGui:
 
     def _build_readings_dashboard(self, frame: ttk.Frame) -> None:
         """Panel para visualizar lecturas de alertas del día"""
-        header = ttk.Frame(frame, style="Card.TFrame")
+        header = ttk.Frame(frame, style="Toolbar.TFrame")
         header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
 
         ttk.Label(
             header,
-            text="📖 Lecturas de Alertas - Hoy",
+            text="Lecturas de Alertas de Hoy",
             style="Section.TLabel"
         ).pack(side="left", fill="x", expand=True)
 
         ttk.Button(
             header,
-            text="🔄 Actualizar",
+            text="Actualizar",
+            style="Ghost.TButton",
             command=self._refresh_readings_data
         ).pack(side="right")
 
@@ -1397,11 +1083,11 @@ class AlertGui:
             height=8,
             wrap="word",
             font=self.fonts["mono"],
-            background="#0E1116",
-            foreground="#E6EDF7",
-            insertbackground="#E6EDF7",
-            relief="solid",
-            borderwidth=1,
+            background=self.colors["log_bg"],
+            foreground=self.colors["log_fg"],
+            insertbackground=self.colors["log_fg"],
+            relief="flat",
+            borderwidth=0,
             state="disabled",
         )
         self.log_text.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
@@ -1409,7 +1095,7 @@ class AlertGui:
         frame.rowconfigure(1, weight=1)
 
     def _build_schedule_list(self, frame: ttk.Frame) -> None:
-        header = ttk.Frame(frame, style="Card.TFrame")
+        header = ttk.Frame(frame, style="Toolbar.TFrame")
         header.grid(row=0, column=0, columnspan=2, sticky="ew")
         ttk.Label(header, text="Envios programados", style="Section.TLabel").grid(
             row=0, column=0, sticky="w"
@@ -1421,7 +1107,7 @@ class AlertGui:
         ).grid(row=0, column=1, sticky="e")
         header.columnconfigure(0, weight=1)
 
-        filter_frame = ttk.Frame(frame, padding=8, style="Card.TFrame")
+        filter_frame = ttk.Frame(frame, padding=(0, 8, 0, 0), style="Toolbar.TFrame")
         filter_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Label(filter_frame, text="Estado").pack(side="left")
         status_values = ["todos", "scheduled", "sending", "sent", "expired", "failed", "cancelled"]
@@ -1441,7 +1127,7 @@ class AlertGui:
             command=self._refresh_schedules,
         ).pack(side="left")
 
-        action_frame = ttk.Frame(frame, padding=8, style="Card.TFrame")
+        action_frame = ttk.Frame(frame, padding=(0, 6, 0, 0), style="Toolbar.TFrame")
         action_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         cancel_selected = ttk.Button(
             action_frame,
@@ -1461,7 +1147,7 @@ class AlertGui:
         cancel_all.pack(side="left", padx=(6, 0))
         self._register_action_button(cancel_all)
 
-        ttk.Separator(frame, orient="horizontal").grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Frame(frame, height=1, style="Card.TFrame").grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
 
         columns = ("id", "status", "send_at", "targets", "title")
         tree = ttk.Treeview(frame, columns=columns, show="headings", height=8)
@@ -1571,8 +1257,8 @@ class AlertGui:
             color = f"#{r:02x}{g:02x}{b:02x}"
             canvas.create_line(0, i, width, i, fill=color)
 
-        canvas.create_oval(width - 220, -80, width + 80, 160, fill=self.colors["header_orb_1"], outline="")
-        canvas.create_oval(width - 140, 10, width + 140, 280, fill=self.colors["header_orb_2"], outline="")
+        canvas.create_oval(width - 190, -52, width + 28, 128, fill=self.colors["header_orb_1"], outline="")
+        canvas.create_oval(width - 76, 8, width + 112, 192, fill=self.colors["header_orb_2"], outline="")
 
         canvas.create_text(
             24,
@@ -1587,7 +1273,7 @@ class AlertGui:
             68,
             text="Envios LAN y FCM",
             anchor="w",
-            fill="#D6E2F0",
+            fill=self.colors["header_subtext"],
             font=self.fonts["small"],
         )
 

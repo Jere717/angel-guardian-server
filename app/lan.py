@@ -4,11 +4,43 @@ import hmac
 import hashlib
 import json
 import logging
-import socket
-import time
 
+from app.lan_transport import resolve_retry_delay_ms, send_udp_bytes, send_udp_bytes_to_ports
 from app.utils import isoformat_z, resolve_broadcast_address_with_source, utcnow
 logger = logging.getLogger(__name__)
+
+
+def _build_signed_packet(payload: dict, secret_key: str) -> bytes:
+    payload_to_sign = dict(payload or {})
+    payload_to_sign.setdefault("timestamp", isoformat_z(utcnow()))
+
+    data_json = json.dumps(payload_to_sign, separators=(",", ":"), ensure_ascii=True)
+    signature = hmac.new(
+        secret_key.encode(),
+        data_json.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+    secure_packet = {
+        "data": payload_to_sign,
+        "signature": signature,
+    }
+
+    return json.dumps(secure_packet, ensure_ascii=True).encode("utf-8")
+
+
+def _log_retry(port: int, attempt: int, retry_total: int) -> None:
+    logger.info("LAN: Reintentando broadcast seguro en puerto %s (%s/%s)...", port, attempt, retry_total)
+
+
+def _log_success(port: int, attempts: int, resolved_address: str, source: str) -> None:
+    logger.info(
+        "LAN: Broadcast seguro enviado por puerto %s (%s intentos) a %s (%s).",
+        port,
+        attempts,
+        resolved_address,
+        source,
+    )
 
 
 def send_broadcast(
@@ -18,51 +50,55 @@ def send_broadcast(
     retries: int = 1,
     retry_delay_ms: int = 150,
     secret_key: str = "TU_CLAVE_SUPER_SECRETA_LAN",
+    resolved_address: str | None = None,
+    address_source: str | None = None,
+    low_resource_mode: bool = False,
 ) -> dict:
-    # Incluir timestamp en el data firmado para evitar replays.
-    payload_to_sign = dict(payload or {})
-    payload_to_sign.setdefault("timestamp", isoformat_z(utcnow()))
+    message_bytes = _build_signed_packet(payload, secret_key)
+    if resolved_address is None or address_source is None:
+        resolved_address, address_source = resolve_broadcast_address_with_source(broadcast_address)
+    retry_delay_ms = resolve_retry_delay_ms(
+        retry_delay_ms,
+        low_resource_mode=low_resource_mode,
+    )
+    return send_udp_bytes(
+        message_bytes,
+        resolved_address,
+        port,
+        retries=max(0, int(retries)),
+        retry_delay_ms=retry_delay_ms,
+        address_source=address_source,
+        on_retry=_log_retry,
+        on_success=_log_success,
+    )
 
-    # Generar la firma HMAC-SHA256 para el payload
-    data_json = json.dumps(payload_to_sign, separators=(',', ':'), ensure_ascii=True)
-    signature = hmac.new(
-        secret_key.encode(),
-        data_json.encode(),
-        hashlib.sha256
-    ).hexdigest()
-    
-    # Crear el paquete seguro con data y signature
-    secure_packet = {
-        "data": payload_to_sign,
-        "signature": signature
-    }
-    
-    message_bytes = json.dumps(secure_packet, ensure_ascii=True).encode("utf-8")
+
+def send_broadcast_to_ports(
+    payload: dict,
+    broadcast_address: str,
+    ports: list[int],
+    retries: int = 1,
+    retry_delay_ms: int = 150,
+    secret_key: str = "TU_CLAVE_SUPER_SECRETA_LAN",
+    low_resource_mode: bool = False,
+) -> list[dict]:
+    if not ports:
+        return []
+
+    message_bytes = _build_signed_packet(payload, secret_key)
     resolved_address, source = resolve_broadcast_address_with_source(broadcast_address)
-    udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-
-    attempts = max(1, retries + 1)
-    sent = 0
-    try:
-        for attempt in range(attempts):
-            udp_socket.sendto(message_bytes, (resolved_address, port))
-            sent += 1
-            if attempt < attempts - 1:
-                time.sleep(max(0, retry_delay_ms) / 1000.0)
-        logger.info(
-            "LAN: Broadcast seguro enviado (%s intentos) a %s (%s).",
-            sent,
-            resolved_address,
-            source,
-        )
-    finally:
-        udp_socket.close()
-
-    return {
-        "status": "success",
-        "attempts": sent,
-        "address": resolved_address,
-        "address_source": source,
-        "port": port,
-    }
+    effective_delay_ms = resolve_retry_delay_ms(
+        retry_delay_ms,
+        low_resource_mode=low_resource_mode,
+    )
+    return send_udp_bytes_to_ports(
+        message_bytes,
+        resolved_address,
+        ports,
+        retries=max(0, int(retries)),
+        retry_delay_ms=effective_delay_ms,
+        address_source=source,
+        max_workers=min(3, len(ports)),
+        on_retry=_log_retry,
+        on_success=_log_success,
+    )
