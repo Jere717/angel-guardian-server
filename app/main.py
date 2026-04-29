@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
+import socket
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -17,9 +20,41 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app import crud, fcm, lan, models, schemas
 from app.services.sync_service import SyncService
-from app.utils import api_response, isoformat_z, load_settings, utcnow, validate_topics
+from app.utils import api_response, get_ip_local, isoformat_z, load_settings, utcnow, validate_topics
 
 logger = logging.getLogger(__name__)
+
+# ==================== ENVIRONMENT DETECTION BLOCK ====================
+def _detect_environment():
+    """Detecta y registra información del entorno de ejecución."""
+    import platform
+    
+    os_name = platform.system()
+    os_version = platform.release()
+    python_version = platform.python_version()
+    detected_ip = get_ip_local()
+    
+    print("\n" + "="*70)
+    print("  Angel Guardian Server - Environment Detection")
+    print("="*70)
+    print(f"Operating System: {os_name} {os_version}")
+    print(f"Python Version: {python_version}")
+    print(f"Detected Server IP: {detected_ip if detected_ip else '127.0.0.1 (LOCALHOST ONLY)'}")
+    
+    if not detected_ip or detected_ip == "127.0.0.1":
+        print("\n⚠️  WARNING: Server IP is 127.0.0.1 (localhost)")
+        print("    - App will NOT be reachable from other devices on the network")
+        print("    - QR codes may be invalid for mobile apps")
+        print("    - Check network configuration if this is not intentional\n")
+    else:
+        print(f"✓ Server will be accessible at: http://{detected_ip}:8000\n")
+    
+    print("="*70 + "\n")
+    
+    return detected_ip
+
+# Run environment detection at startup
+_detected_ip = _detect_environment()
 
 settings = load_settings()
 engine = create_engine(settings.database_url, pool_pre_ping=True)
@@ -80,6 +115,16 @@ def authenticate_request(authorization: str = Header(None, alias="Authorization"
     
     return token
 
+
+def authenticate_hosting_or_request(
+    authorization: str = Header(None, alias="Authorization"),
+    x_api_key: str | None = Header(None, alias="X-API-Key"),
+) -> str:
+    configured_hosting_key = (settings.hosting_api_key or "").strip()
+    if configured_hosting_key and x_api_key and x_api_key.strip() == configured_hosting_key:
+        return "hosting"
+    return authenticate_request(authorization)
+
 _scheduler_thread: threading.Thread | None = None
 _scheduler_stop_event: threading.Event | None = None
 
@@ -87,6 +132,80 @@ _sync_service: SyncService | None = None
 _sync_thread: threading.Thread | None = None
 _user_status_sync_thread: threading.Thread | None = None
 _user_status_sync_stop_event: threading.Event | None = None
+
+_beacon_broadcaster: "BeaconBroadcaster | None" = None
+_beacon_stop_event: threading.Event | None = None
+
+
+class BeaconBroadcaster:
+    """
+    Emite un beacon UDP cada 5 segundos con la información del servidor.
+    Permite que otros dispositivos (ej: Activador) descubran automáticamente
+    la IP del servidor en la red local.
+    """
+
+    def __init__(self, port: int = 5008, interval: float = 5.0):
+        self.port = port
+        self.interval = interval
+        self.stop_event = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Inicia el thread de broadcast en background."""
+        if self.thread is not None and self.thread.is_alive():
+            logger.warning("Beacon broadcaster already running")
+            return
+        self.stop_event.clear()
+        self.thread = threading.Thread(target=self._broadcast_loop, daemon=True)
+        self.thread.start()
+        logger.info("Beacon iniciado en puerto %s (intervalo=%ss)", self.port, self.interval)
+
+    def stop(self) -> None:
+        """Detiene gracefully el thread de broadcast."""
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+        self.thread = None
+        logger.info("Beacon detenido")
+
+    def _broadcast_loop(self) -> None:
+        """Loop principal: emite beacon cada N segundos."""
+        while not self.stop_event.is_set():
+            try:
+                self._send_beacon()
+            except Exception as e:
+                logger.warning(f"Error sending beacon: {e}")
+
+            # Wait interval or until stop event is set
+            self.stop_event.wait(timeout=self.interval)
+
+    def _send_beacon(self) -> None:
+        """Construye y envía un paquete beacon UDP."""
+        ip = get_ip_local()
+        if ip is None:
+            logger.warning("Cannot determine local IP for beacon")
+            return
+
+        payload = {
+            "service": "angel_guardian_server",
+            "ip": ip,
+            "port": 8000,
+        }
+
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            try:
+                message = json.dumps(payload).encode("utf-8")
+                sock.sendto(message, ("<broadcast>", self.port))
+                logger.debug(f"Beacon sent: {payload}")
+            finally:
+                sock.close()
+        except OSError as e:
+            logger.warning(f"Socket error sending beacon: {e}")
+        except Exception as e:
+            logger.error(f"Unexpected error in beacon: {e}")
+
 
 
 def _clean_topics(topics: list[str]) -> list[str]:
@@ -664,6 +783,21 @@ def _process_scheduled_notification(schedule_id: int) -> None:
             crud.mark_schedule_failed(db, schedule, str(exc))
 
 
+def _start_beacon() -> None:
+    global _beacon_broadcaster, _beacon_stop_event
+    if _beacon_broadcaster is not None:
+        return
+    _beacon_broadcaster = BeaconBroadcaster(port=5008, interval=5.0)
+    _beacon_broadcaster.start()
+
+
+def _stop_beacon() -> None:
+    global _beacon_broadcaster
+    if _beacon_broadcaster is not None:
+        _beacon_broadcaster.stop()
+    _beacon_broadcaster = None
+
+
 def _start_scheduler() -> None:
     global _scheduler_thread, _scheduler_stop_event
     if _scheduler_thread and _scheduler_thread.is_alive():
@@ -799,6 +933,7 @@ def _stop_user_status_sync() -> None:
 @app.on_event("startup")
 def on_startup() -> None:
     models.Base.metadata.create_all(bind=engine)
+    _start_beacon()
     _start_scheduler()
     _start_sync_service()
     _start_user_status_sync()
@@ -806,6 +941,7 @@ def on_startup() -> None:
 
 @app.on_event("shutdown")
 def on_shutdown() -> None:
+    _stop_beacon()
     _stop_scheduler()
     _stop_sync_service()
     _stop_user_status_sync()
@@ -1324,7 +1460,11 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
 
 
 @app.post("/api/devices/fcm-status")
-def update_fcm_status(payload: schemas.FcmStatusUpdate, db: Session = Depends(get_db)) -> dict:
+def update_fcm_status(
+    payload: schemas.FcmStatusUpdate,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     device = crud.update_device_fcm_status(
         db,
         payload.device_uuid,
@@ -1512,7 +1652,11 @@ def cancel_schedules(
 
 
 @app.post("/api/read")
-def register_read(payload: schemas.ReadRequest, db: Session = Depends(get_db)) -> dict:
+def register_read(
+    payload: schemas.ReadRequest,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
     user = crud.get_user_by_device_uuid(db, payload.device_uuid)
     if not user:
         raise HTTPException(status_code=404, detail="Dispositivo no encontrado")
@@ -1539,6 +1683,7 @@ async def receive_confirmation(
     payload: schemas.ReadingConfirmationRequest,
     request: Request,
     db: Session = Depends(get_db),
+    auth_source: str = Depends(authenticate_hosting_or_request),
 ) -> dict:
     """
     Endpoint para recibir confirmaciones de lectura desde:

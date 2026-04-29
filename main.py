@@ -56,6 +56,7 @@ def _resolve_api_base_url(host: str, port: int) -> str:
 
 def main() -> None:
     args = parse_args()
+    configure_logging()
 
     run_gui_only = args.gui
     run_api_only = args.api
@@ -71,7 +72,6 @@ def main() -> None:
         return
 
     # GUI + API
-    configure_logging()
     logger.info("Iniciando API en http://%s:%s", args.host, args.port)
     server, thread = _start_api_thread(args.host, args.port)
 

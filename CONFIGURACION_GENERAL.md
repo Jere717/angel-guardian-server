@@ -127,6 +127,89 @@ Permite:
 
 ---
 
+## 6.5) IP FIJA (RECOMENDADO para Servidor)
+
+**¿Por qué?** Sin IP fija, puede cambiar después de reiniciar y romper la conexión del Activador.
+
+### Paso 1: Obtener datos de tu red
+
+Abre `CMD` (Windows) y ejecuta:
+```
+ipconfig
+```
+
+Busca en tu WiFi actual:
+```
+IPv4 Address . . . . . . . . . . . . : 10.0.20.232    ← IP ACTUAL
+Máscara de subred . . . . . . . . . . : 255.255.255.0  ← Esto necesitas
+Puerta de enlace predeterminada . . . : 10.0.20.1      ← Esto necesitas
+```
+
+### Paso 2: Calcular rango seguro
+
+**La máscara te dice cuántos números puedes cambiar.**
+
+| Máscara | Último número puede ser |
+|---------|------------------------|
+| `255.255.255.0` | 1-254 |
+| `255.255.240.0` | Varía (escuela, ignora esta) |
+| `255.255.0.0` | 1-65534 |
+
+**Ejemplo (máscara `255.255.255.0`):**
+- IP actual: `10.0.20.232`
+- Puedes usar: `10.0.20.1` a `10.0.20.254`
+- **Elige la última disponible para evitar conflictos:** `10.0.20.240` o `10.0.20.250`
+
+### Paso 3: Configurar en Windows
+
+1. Abre: **Configuración > Red e Internet > WiFi > Propiedades avanzadas**
+2. Busca: **Configuración de IP**
+3. Cambia a: **Editar** (manual)
+4. Llena así:
+
+```
+IPv4 Address:        10.0.20.240          (Elige un número alto/libre)
+Máscara:             255.255.255.0        (La que viste en ipconfig)
+Gateway:             10.0.20.1            (La que viste en ipconfig)
+DNS (Preferido):     8.8.8.8              (Google, o déjalo como estaba)
+```
+
+5. **Guarda**
+
+### Paso 4: Verificar
+
+```
+ipconfig
+```
+
+Debe mostrar tu nueva IP fija. Si ves "DHCP habilitado: No" = ✓ Funcionó.
+
+### Paso 5: Actualizar Activador (si está en otra PC)
+
+```json
+{
+  "base_url": "http://10.0.20.240:8000",  ← Usa tu nueva IP
+  "auto_refresh": true
+}
+```
+
+---
+
+### ⚠️ Números a EVITAR:
+
+- **No uses .1 a .10** → Reservados para equipos de red
+- **No uses .255** → Broadcast
+- **No uses .254 y más** → Suele estar ocupado
+
+**Recomendación:** Usa números **entre .100 y .200** para estar seguro.
+
+### Ejemplo seguro:
+- Máscara: `255.255.255.0`
+- Rango seguro: `10.0.20.100` a `10.0.20.200`
+- Elige: `10.0.20.150` (está en mitad, libre)
+
+---
+
 ## 7) Nota final
 
 Si no usas `.exe`, instala dependencias:

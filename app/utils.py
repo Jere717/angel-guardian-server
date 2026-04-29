@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
+import logging
 import os
 import random
 import re
@@ -24,6 +25,8 @@ except Exception:  # pragma: no cover - optional dependency
     psutil = None
 
 import ipaddress
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_DATABASE_URL = "postgresql+psycopg2://angel_guardian_user:angelguardian@localhost:5432/angel_guardian"
 DEFAULT_CONFIG_PATH = "config.json"
@@ -365,3 +368,108 @@ def resolve_broadcast_address_with_source(value: Optional[str]) -> Tuple[str, st
 def resolve_broadcast_address(value: Optional[str]) -> str:
     resolved, _source = resolve_broadcast_address_with_source(value)
     return resolved
+
+
+def _is_usable_ipv4(ip: str | None) -> bool:
+    if not ip:
+        return False
+    try:
+        parsed = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return (
+        parsed.version == 4
+        and not parsed.is_loopback
+        and not parsed.is_link_local
+        and not parsed.is_multicast
+        and not parsed.is_unspecified
+    )
+
+
+def _is_virtual_interface(iface_name: str) -> bool:
+    """
+    Detecta si una interfaz de red es virtual (VMware, VirtualBox, Docker, VPN, etc.)
+    
+    Args:
+        iface_name: Nombre de la interfaz de red
+        
+    Returns:
+        True si es virtual, False si es física
+    """
+    virtual_patterns = {
+        'vmware', 'virtualbox', 'vbox', 'docker', 'br-', 'veth',
+        'tap', 'tun', 'vlan', 'vpn', 'tappan', 'wg', 'utun',
+        'lo', 'localhost', 'virt', 'hyperv'
+    }
+    iface_lower = iface_name.lower()
+    return any(pattern in iface_lower for pattern in virtual_patterns)
+
+
+def get_ip_local() -> Optional[str]:
+    """
+    Obtiene la dirección IP local del servidor de forma robusta y multiplataforma.
+    
+    Método: Consulta al stack de red del SO (Linux/Windows) qué IP usaría para 
+    conectarse a internet, evitando:
+    - localhost/loopback (127.*)
+    - Direcciones link-local (169.254.*)
+    - Interfaces virtuales (VMware, VirtualBox, Docker, VPNs)
+    - Interfaces inactivas
+    
+    Returns:
+        IP local válida (ej: "10.0.20.232") o None si no se encuentra
+    """
+    # Intento 1: Método UDP socket (ROBUSTO - Funciona igual en Linux/Windows)
+    # Consulta la tabla de ruteo del SO sin enviar datos reales
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # Conecta a una IP externa (8.8.8.8) para forzar al OS a elegir 
+            # la interfaz con salida a internet. No envía datos reales.
+            sock.connect(("8.8.8.8", 80))
+            ip = sock.getsockname()[0]
+            if _is_usable_ipv4(ip):
+                logger.debug("IP detectada via socket UDP method: %s", ip)
+                return ip
+        finally:
+            sock.close()
+    except Exception as e:
+        logger.debug("Socket UDP method failed: %s", e)
+
+    # Intento 2: Recorrer interfaces activas (descartando virtuales)
+    if psutil is not None:
+        try:
+            stats = psutil.net_if_stats()
+            for iface_name, addrs in psutil.net_if_addrs().items():
+                # Saltar interfaces virtuales
+                if _is_virtual_interface(iface_name):
+                    logger.debug("Skipping virtual interface: %s", iface_name)
+                    continue
+                    
+                iface_stats = stats.get(iface_name)
+                if iface_stats is not None and not iface_stats.isup:
+                    logger.debug("Skipping inactive interface: %s", iface_name)
+                    continue
+                    
+                for addr in addrs:
+                    if addr.family != socket.AF_INET:
+                        continue
+                    ip = addr.address
+                    if _is_usable_ipv4(ip):
+                        logger.debug("IP detectada via interface scan: %s from %s", ip, iface_name)
+                        return ip
+        except Exception as e:
+            logger.debug("Interface iteration failed: %s", e)
+
+    # Fallback: resolver hostname local (menos confiable en redes complejas)
+    try:
+        hostname = socket.gethostname()
+        ip = socket.gethostbyname(hostname)
+        if _is_usable_ipv4(ip):
+            logger.warning("IP detectada via hostname (fallback): %s", ip)
+            return ip
+    except Exception as e:
+        logger.debug("gethostname/gethostbyname fallback failed: %s", e)
+
+    logger.error("Could not determine local IP address - server may not be reachable from network")
+    return None
