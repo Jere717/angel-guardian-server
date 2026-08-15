@@ -160,31 +160,70 @@ Puerta de enlace predeterminada . . . : 10.0.20.1      ← Esto necesitas
 - Puedes usar: `10.0.20.1` a `10.0.20.254`
 - **Elige la última disponible para evitar conflictos:** `10.0.20.240` o `10.0.20.250`
 
-### Paso 3: Configurar en Windows
+### Paso 3: Descargar e instalar NetSetMan
 
-1. Abre: **Configuración > Red e Internet > WiFi > Propiedades avanzadas**
-2. Busca: **Configuración de IP**
-3. Cambia a: **Editar** (manual)
-4. Llena así:
+1. Descarga **NetSetMan** desde: https://www.netsetman.com/download
+2. Instala el programa (versión gratuita es suficiente)
+3. Abre NetSetMan
 
-```
-IPv4 Address:        10.0.20.240          (Elige un número alto/libre)
-Máscara:             255.255.255.0        (La que viste en ipconfig)
-Gateway:             10.0.20.1            (La que viste en ipconfig)
-DNS (Preferido):     8.8.8.8              (Google, o déjalo como estaba)
-```
+### Paso 4: Crear un perfil de IP fija en NetSetMan
 
-5. **Guarda**
+1. En NetSetMan, haz clic en **"Add Profile"** (o botón +)
+2. Asigna un nombre: `Angel Guardian (IP Fija)` o similar
+3. En la sección de **Network Settings**:
+   - **IPv4 Address:** `10.0.20.240` (elige un número alto/libre)
+   - **Subnet Mask:** `255.255.255.0` (la que viste en ipconfig del Paso 1)
+   - **Default Gateway:** `10.0.20.1` (la que viste en ipconfig del Paso 1)
+   - **DNS Server:** `8.8.8.8` (Google, o déjalo como estaba)
+4. **Guarda el perfil**
 
-### Paso 4: Verificar
+## EJEMPLOS CON LOS DATOS REALES DE LAS REDES ESCOLARES:
+Cómo configurar NetSetMan
+# Perfil 1 — Maestros
+Nombre del perfil: Maestros
+IP fija: 10.0.20.240
+Máscara: 255.255.255.0
+Puerta de enlace: 10.0.20.1
+DNS: usa los que te dé la red o deja automáticos si no los necesitas manualmente
+# Perfil 2 — Estudiantes / Familias
+Nombre del perfil: Estudiantes
+IP fija: 10.0.10.100
+Máscara: 255.255.240.0
+Puerta de enlace: 10.0.0.1
+DNS: igual que en la red, o automático si la escuela lo provee
 
+### Paso 5: Activar el perfil manualmente (opcional)
+
+1. Selecciona el perfil que acabas de crear: `Angel Guardian (IP Fija)`
+2. Haz clic en **"Apply"** (o el botón de activación)
+3. NetSetMan aplicará la IP fija automáticamente
+
+### Paso 5b: Automatizar el cambio de perfil según la red (RECOMENDADO)
+
+NetSetMan puede **cambiar automáticamente el perfil** cuando se conecta a tu red específica:
+
+1. En NetSetMan, ve a **Preferences** (o Configuración)
+2. Busca **"Auto-Switch"** o **"Auto Switching"**
+3. Habilita **Auto-Switch**
+4. Configura la regla:
+   - **Conectarse automáticamente a este perfil cuando la red sea:** `[Tu WiFi actual]`
+   - Selecciona el perfil: `Angel Guardian (IP Fija)`
+5. **Guarda y cierra**
+
+Ahora, **cada vez que te conectes a esa red**, NetSetMan aplicará automáticamente la IP fija sin que hagas nada.
+
+> **Ventaja:** No tienes que acordarte de cambiar el perfil manualmente cada vez que reinicias o te desconectas de WiFi.
+
+### Paso 6: Verificar
+
+Abre `CMD` y ejecuta:
 ```
 ipconfig
 ```
 
-Debe mostrar tu nueva IP fija. Si ves "DHCP habilitado: No" = ✓ Funcionó.
+Debe mostrar tu nueva IP fija (`10.0.20.240`). Si ves "DHCP habilitado: No" = ✓ Funcionó.
 
-### Paso 5: Actualizar Activador (si está en otra PC)
+### Paso 7: Actualizar Activador (si está en otra PC)
 
 ```json
 {

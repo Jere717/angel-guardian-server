@@ -141,6 +141,7 @@ _user_status_sync_thread: threading.Thread | None = None
 _user_status_sync_stop_event: threading.Event | None = None
 
 _beacon_broadcaster: "BeaconBroadcaster | None" = None
+_beacon_echo_responder: "BeaconEchoResponder | None" = None
 _beacon_stop_event: threading.Event | None = None
 
 
@@ -151,9 +152,10 @@ class BeaconBroadcaster:
     la IP del servidor en la red local.
     """
 
-    def __init__(self, port: int = 5008, interval: float = 5.0):
+    def __init__(self, port: int = 5008, interval: float = 5.0, extra_broadcast_ports: list[int] | None = None):
         self.port = port
         self.interval = interval
+        self.extra_broadcast_ports = extra_broadcast_ports or []
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
 
@@ -186,32 +188,129 @@ class BeaconBroadcaster:
             # Wait interval or until stop event is set
             self.stop_event.wait(timeout=self.interval)
 
-    def _send_beacon(self) -> None:
-        """Construye y envía un paquete beacon UDP."""
+    def _build_signed_message(self) -> tuple[bytes, dict]:
+        """Construye el paquete beacon firmado."""
         ip = get_ip_local()
         if ip is None:
             logger.warning("Cannot determine local IP for beacon")
-            return
+            raise RuntimeError("Cannot determine local IP for beacon")
 
         payload = {
             "service": "angel_guardian_server",
             "ip": ip,
             "port": 8000,
         }
+        signed_packet = lan.build_signed_packet_dict(payload, settings.lan_secret_key)
+        signed_packet.update(payload)
+        message = json.dumps(signed_packet, ensure_ascii=True).encode("utf-8")
+        return message, payload
+
+    def send_beacon_to_ports(self, address: str, ports: list[int]) -> None:
+        """Envía el beacon firmado a una dirección y lista de puertos."""
+        if not ports:
+            return
+        message, payload = self._build_signed_message()
+
+        for port in ports:
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                try:
+                    sock.sendto(message, (address, int(port)))
+                    logger.debug("Signed beacon sent to %s:%s: %s", address, port, payload)
+                finally:
+                    sock.close()
+            except OSError as e:
+                logger.warning("Socket error sending beacon to %s:%s: %s", address, port, e)
+
+    def _send_beacon(self) -> None:
+        """Construye y envía un paquete beacon UDP."""
 
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            try:
-                message = json.dumps(payload).encode("utf-8")
-                sock.sendto(message, ("<broadcast>", self.port))
-                logger.debug(f"Beacon sent: {payload}")
-            finally:
-                sock.close()
+            ports = _clean_lan_ports([self.port, *self.extra_broadcast_ports])
+            self.send_beacon_to_ports("<broadcast>", ports)
         except OSError as e:
             logger.warning(f"Socket error sending beacon: {e}")
         except Exception as e:
             logger.error(f"Unexpected error in beacon: {e}")
+
+
+class BeaconEchoResponder:
+    """
+    Escucha solicitudes UDP de descubrimiento en el puerto 9.
+    Cuando recibe la letra H, responde con el beacon firmado en los puertos LAN
+    que usa la app Android para escuchar alertas.
+    """
+
+    def __init__(
+        self,
+        broadcaster: BeaconBroadcaster,
+        listen_port: int = 9,
+        response_ports: list[int] | None = None,
+    ) -> None:
+        self.broadcaster = broadcaster
+        self.listen_port = listen_port
+        self.response_ports = response_ports or []
+        self.stop_event = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self.thread is not None and self.thread.is_alive():
+            return
+        self.stop_event.clear()
+        self.thread = threading.Thread(target=self._listen_loop, daemon=True)
+        self.thread.start()
+        logger.info(
+            "Beacon echo listener iniciado en puerto %s (respuesta=%s)",
+            self.listen_port,
+            self.response_ports,
+        )
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+        self.thread = None
+        logger.info("Beacon echo listener detenido")
+
+    def _listen_loop(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(1.0)
+        try:
+            sock.bind(("0.0.0.0", self.listen_port))
+        except PermissionError as exc:
+            logger.warning(
+                "No se pudo abrir UDP/%s para eco de descubrimiento: %s. "
+                "En Linux, los puertos menores a 1024 suelen requerir permisos elevados.",
+                self.listen_port,
+                exc,
+            )
+            sock.close()
+            return
+        except OSError as exc:
+            logger.warning("No se pudo abrir UDP/%s para eco de descubrimiento: %s", self.listen_port, exc)
+            sock.close()
+            return
+
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    data, addr = sock.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                except OSError as exc:
+                    logger.warning("Error recibiendo eco de descubrimiento: %s", exc)
+                    continue
+
+                if data.strip().upper() != b"H":
+                    continue
+
+                client_ip = addr[0]
+                logger.debug("Eco de descubrimiento recibido desde %s:%s", client_ip, addr[1])
+                self.broadcaster.send_beacon_to_ports(client_ip, self.response_ports)
+        finally:
+            sock.close()
 
 
 
@@ -789,17 +888,35 @@ def _process_scheduled_notification(schedule_id: int) -> None:
 
 
 def _start_beacon() -> None:
-    global _beacon_broadcaster, _beacon_stop_event
+    global _beacon_broadcaster, _beacon_echo_responder, _beacon_stop_event
     if _beacon_broadcaster is not None:
         return
-    _beacon_broadcaster = BeaconBroadcaster(port=5008, interval=5.0)
+    response_ports = [
+        settings.lan_port_estudiante,
+        settings.lan_port_personal,
+        settings.lan_port_familiar,
+    ]
+    _beacon_broadcaster = BeaconBroadcaster(
+        port=5008,
+        interval=5.0,
+        extra_broadcast_ports=_clean_lan_ports(response_ports),
+    )
     _beacon_broadcaster.start()
+    _beacon_echo_responder = BeaconEchoResponder(
+        _beacon_broadcaster,
+        listen_port=9,
+        response_ports=_clean_lan_ports(response_ports),
+    )
+    _beacon_echo_responder.start()
 
 
 def _stop_beacon() -> None:
-    global _beacon_broadcaster
+    global _beacon_broadcaster, _beacon_echo_responder
+    if _beacon_echo_responder is not None:
+        _beacon_echo_responder.stop()
     if _beacon_broadcaster is not None:
         _beacon_broadcaster.stop()
+    _beacon_echo_responder = None
     _beacon_broadcaster = None
 
 

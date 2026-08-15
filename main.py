@@ -11,7 +11,7 @@ import uvicorn
 from app.config import load_config
 from app.logging_utils import configure_logging
 from app.ui.gui import run_gui
-from app.utils import get_default_config_path
+from app.utils import get_default_config_path, get_ip_local
 
 
 logger = logging.getLogger(__name__)
@@ -50,7 +50,8 @@ def _start_api_thread(host: str, port: int) -> Tuple[uvicorn.Server, threading.T
 def _resolve_api_base_url(host: str, port: int) -> str:
     normalized = host.strip()
     if normalized in {"0.0.0.0", "::"}:
-        normalized = "127.0.0.1"
+        actual_ip = get_ip_local()
+        normalized = actual_ip if actual_ip else "127.0.0.1"
     return f"http://{normalized}:{port}"
 
 

@@ -10,7 +10,7 @@ from app.utils import isoformat_z, resolve_broadcast_address_with_source, utcnow
 logger = logging.getLogger(__name__)
 
 
-def _build_signed_packet(payload: dict, secret_key: str) -> bytes:
+def build_signed_packet_dict(payload: dict, secret_key: str) -> dict:
     payload_to_sign = dict(payload or {})
     payload_to_sign.setdefault("timestamp", isoformat_z(utcnow()))
 
@@ -21,12 +21,19 @@ def _build_signed_packet(payload: dict, secret_key: str) -> bytes:
         hashlib.sha256,
     ).hexdigest()
 
-    secure_packet = {
+    return {
         "data": payload_to_sign,
         "signature": signature,
     }
 
+
+def build_signed_packet(payload: dict, secret_key: str) -> bytes:
+    secure_packet = build_signed_packet_dict(payload, secret_key)
     return json.dumps(secure_packet, ensure_ascii=True).encode("utf-8")
+
+
+def _build_signed_packet(payload: dict, secret_key: str) -> bytes:
+    return build_signed_packet(payload, secret_key)
 
 
 def _log_retry(port: int, attempt: int, retry_total: int) -> None:
