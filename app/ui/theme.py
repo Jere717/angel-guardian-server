@@ -92,6 +92,12 @@ def apply_theme(style: ttk.Style, root: tk.Tk) -> tuple[dict, dict]:
         "all_light": "#F7FAFC",
         "ok_soft": "#ECFDF3",
         "pending_soft": "#FFF7E5",
+        "operational": "#D97706",
+        "operational_dark": "#B45309",
+        "operational_soft": "#FEF3C7",
+        "emergency": "#DC2626",
+        "emergency_dark": "#B91C1C",
+        "emergency_soft": "#FEE2E2",
         "log_bg": "#0F172A",
         "log_fg": "#E5EDF7",
         "tooltip_bg": "#FFFFFF",
@@ -366,6 +372,59 @@ def apply_theme(style: ttk.Style, root: tk.Tk) -> tuple[dict, dict]:
         "ChannelInactive.TButton",
         background=[("active", colors["accent_soft"]), ("!active", colors["card_alt"])],
         foreground=[("active", colors["accent_dark"]), ("!active", colors["accent_dark"])],
+    )
+
+    style.configure(
+        "OperationalActive.TButton",
+        background=colors["operational"],
+        foreground="#FFFFFF",
+        font=fonts["body_bold"],
+        padding=(12, 10),
+        borderwidth=0,
+    )
+    style.map(
+        "OperationalActive.TButton",
+        background=[("active", colors["operational_dark"]), ("!active", colors["operational"])],
+        foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
+    )
+    style.configure(
+        "OperationalInactive.TButton",
+        background=colors["operational_soft"],
+        foreground=colors["operational_dark"],
+        font=fonts["body_bold"],
+        padding=(12, 10),
+        borderwidth=0,
+    )
+    style.map(
+        "OperationalInactive.TButton",
+        background=[("active", "#FDE68A"), ("!active", colors["operational_soft"])],
+        foreground=[("active", colors["operational_dark"]), ("!active", colors["operational_dark"])],
+    )
+    style.configure(
+        "EmergencyActive.TButton",
+        background=colors["emergency"],
+        foreground="#FFFFFF",
+        font=fonts["body_bold"],
+        padding=(12, 10),
+        borderwidth=0,
+    )
+    style.map(
+        "EmergencyActive.TButton",
+        background=[("active", colors["emergency_dark"]), ("!active", colors["emergency"])],
+        foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
+    )
+    style.configure(
+        "EmergencyInactive.TButton",
+        background=colors["emergency_soft"],
+        foreground=colors["emergency_dark"],
+        font=fonts["body_bold"],
+        padding=(12, 10),
+        borderwidth=0,
+    )
+    style.map(
+        "EmergencyInactive.TButton",
+        background=[("active", "#FECACA"), ("!active", colors["emergency_soft"])],
+        foreground=[("active", colors["emergency_dark"]), ("!active", colors["emergency_dark"])],
     )
 
     style.configure("Inset.TFrame", background=colors["card_alt"], relief="flat", borderwidth=0)

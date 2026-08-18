@@ -19,9 +19,14 @@ from app.ui.theme import apply_theme
 from app.utils import resolve_broadcast_address_with_source
 
 TITLE_LIMIT = 38
-FCM_TOPIC_MAX_BYTES = 2048
+MESSAGE_BODY_LIMIT = 500
 SCHEDULE_MAX_ITEMS = 30
 SCHEDULE_AUTO_REFRESH_SECONDS = 20
+READINGS_REFRESH_ACTIVE_SECONDS = 20
+READINGS_REFRESH_IDLE_SECONDS = 300
+OPERATIONAL_DAILY_LIMIT = 9
+OPERATIONAL_LIMIT_MESSAGE = "Límite diario de avisos operativos alcanzado"
+OPERATIONAL_LIMIT_PREFIX = "Límite alcanzado para"
 
 
 class TkLogHandler(logging.Handler):
@@ -109,6 +114,9 @@ class AlertGui:
         self.broadcast_detected_var = tk.StringVar()
         self.credentials_var = tk.StringVar()
         self.api_base_url_var = tk.StringVar()
+        self.alert_category_var = tk.StringVar(value="OPERATIONAL")
+        self.sender_name_var = tk.StringVar(value="Servidor Central")
+        self.sender_role_var = tk.StringVar(value="Administración")
         self.enable_lan_var = tk.BooleanVar(value=True)
         self.enable_fcm_var = tk.BooleanVar(value=True)
         self.use_default_title_var = tk.BooleanVar(value=True)
@@ -128,6 +136,9 @@ class AlertGui:
         self._schedule_tree = None
         self._schedule_scrollbar = None
         self._schedule_refresh_job = None
+        self._category_buttons = {}
+        self._operational_credits_label = None
+        self._operational_credits_remaining: int | None = None
         self._action_buttons: list[ttk.Button] = []
         self._action_in_progress = False
         self._mouse_down = False
@@ -230,6 +241,11 @@ class AlertGui:
             self._refresh_schedules(silent=True)
         elif key == "readings":
             self._refresh_readings_data()
+        elif key == "send":
+            self.root.after(50, self._refresh_operational_credits)
+            self._stop_readings_auto_refresh()
+        else:
+            self._stop_readings_auto_refresh()
 
     def _create_scrollable_view(
         self, parent: ttk.Frame
@@ -497,7 +513,7 @@ class AlertGui:
 
         self._payload_bytes_label = ttk.Label(
             frame,
-            text="Total FCM (incluye '(FCM)'): 0/2048 bytes · 0 caracteres",
+            text=f"Cuerpo del mensaje: 0/{MESSAGE_BODY_LIMIT} caracteres",
             style="Muted.TLabel",
         )
         self._payload_bytes_label.grid(row=10, column=0, columnspan=3, sticky="w")
@@ -634,7 +650,75 @@ class AlertGui:
             style="Muted.TLabel",
         ).grid(row=3, column=0, sticky="w", pady=(6, 0))
 
+        metadata_frame = ttk.Frame(frame, style="Card.TFrame")
+        metadata_frame.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        for col in range(3):
+            metadata_frame.columnconfigure(col, weight=1, uniform="metadata")
+
+        category_header = ttk.Frame(metadata_frame, style="Card.TFrame")
+        category_header.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        ttk.Label(category_header, text="Categoría", style="Muted.TLabel").pack(side="left")
+        ttk.Button(
+            category_header,
+            text="i",
+            width=3,
+            style="Ghost.TButton",
+            command=self._show_category_info,
+        ).pack(side="right")
+
+        category_buttons = ttk.Frame(metadata_frame, style="Card.TFrame")
+        category_buttons.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(4, 0))
+        category_buttons.columnconfigure(0, weight=1)
+        category_buttons.columnconfigure(1, weight=1)
+        self._category_buttons = {
+            "OPERATIONAL": ttk.Button(
+                category_buttons,
+                text="Aviso operativo",
+                command=lambda: self._set_alert_category("OPERATIONAL"),
+            ),
+            "EMERGENCY": ttk.Button(
+                category_buttons,
+                text="Emergencia",
+                command=lambda: self._set_alert_category("EMERGENCY"),
+            ),
+        }
+        self._category_buttons["OPERATIONAL"].grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self._category_buttons["EMERGENCY"].grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self._operational_credits_label = ttk.Label(
+            metadata_frame,
+            text="Avisos operativos restantes hoy: -/9",
+            style="Muted.TLabel",
+        )
+        self._operational_credits_label.grid(row=2, column=0, sticky="w", padx=(0, 8), pady=(5, 0))
+
+        ttk.Label(metadata_frame, text="Nombre emisor", style="Muted.TLabel").grid(
+            row=0, column=1, sticky="w"
+        )
+        ttk.Label(
+            metadata_frame,
+            text="Servidor Central",
+            style="Subtle.TLabel",
+            anchor="center",
+            padding=(8, 7),
+        ).grid(
+            row=1, column=1, sticky="ew", padx=(0, 8), pady=(4, 0)
+        )
+
+        ttk.Label(metadata_frame, text="Cargo", style="Muted.TLabel").grid(
+            row=0, column=2, sticky="w"
+        )
+        ttk.Label(
+            metadata_frame,
+            text="Administración",
+            style="Subtle.TLabel",
+            anchor="center",
+            padding=(8, 7),
+        ).grid(
+            row=1, column=2, sticky="ew", pady=(4, 0)
+        )
+
         frame.columnconfigure(0, weight=1)
+        self._sync_category_buttons()
         self._sync_channel_buttons()
 
     def _build_schedule_controls(self, frame: ttk.Frame) -> None:
@@ -707,14 +791,20 @@ class AlertGui:
         header.pack(fill="x")
 
         ttk.Label(card, text="Topic", style=role["body_style"]).pack(anchor="w", pady=(8, 0))
-        topic_entry = ttk.Entry(card, textvariable=role["topic_var"])
-        topic_entry.pack(fill="x")
-        self._topic_entries.append(topic_entry)
+        ttk.Label(
+            card,
+            textvariable=role["topic_var"],
+            style=role["body_style"],
+            anchor="center",
+        ).pack(fill="x", pady=(2, 0))
 
         ttk.Label(card, text="Puerto LAN", style=role["body_style"]).pack(anchor="w", pady=(8, 0))
-        port_entry = ttk.Entry(card, textvariable=role["port_var"])
-        port_entry.pack(fill="x")
-        self._lan_port_entries.append(port_entry)
+        ttk.Label(
+            card,
+            textvariable=role["port_var"],
+            style=role["body_style"],
+            anchor="center",
+        ).pack(fill="x", pady=(2, 0))
 
         send_button = ttk.Button(
             card,
@@ -859,17 +949,20 @@ class AlertGui:
                 "selected_id": None,
             }
 
-        # Auto-refresh cada 20 segundos
-        self._refresh_readings_data()
-
     def _refresh_readings_data(self) -> None:
         """Obtiene datos del endpoint y actualiza la tabla"""
+        next_refresh_seconds = READINGS_REFRESH_IDLE_SECONDS
         try:
             data = self._api_request("GET", "/api/v1/dashboard/today-readings")
             if data.get("status") != "success":
                 return
 
             alerts = data.get("data", {}).get("alerts", [])
+            next_refresh_seconds = (
+                READINGS_REFRESH_ACTIVE_SECONDS
+                if alerts
+                else READINGS_REFRESH_IDLE_SECONDS
+            )
             totals_by_role = data.get("data", {}).get("totals_by_role") or {}
             role_totals = {
                 "estudiante": int(totals_by_role.get("estudiante", 0) or 0),
@@ -959,10 +1052,21 @@ class AlertGui:
             # Si hay error (servidor no disponible), simplemente ignorar
             pass
         finally:
-            # Re-schedule en 20 segundos
-            if self._readings_refresh_job:
+            if self._current_view == "readings":
+                if self._readings_refresh_job:
+                    self.root.after_cancel(self._readings_refresh_job)
+                self._readings_refresh_job = self.root.after(
+                    next_refresh_seconds * 1000,
+                    self._refresh_readings_data,
+                )
+
+    def _stop_readings_auto_refresh(self) -> None:
+        if self._readings_refresh_job:
+            try:
                 self.root.after_cancel(self._readings_refresh_job)
-            self._readings_refresh_job = self.root.after(20000, self._refresh_readings_data)
+            except tk.TclError:
+                pass
+            self._readings_refresh_job = None
 
     def _format_alert_label(self, alert: dict) -> str:
         title = (alert.get("title") or "Sin título").strip()
@@ -1289,6 +1393,9 @@ class AlertGui:
         self.broadcast_var.set(self.config.broadcast_address)
         self.credentials_var.set(self.config.firebase_credentials_path)
         self.api_base_url_var.set(self.config.api_base_url or self.api_base_url_default)
+        self.alert_category_var.set("OPERATIONAL")
+        self.sender_name_var.set("Servidor Central")
+        self.sender_role_var.set("Administración")
         self.enable_lan_var.set(self.config.enable_lan)
         self.enable_fcm_var.set(self.config.enable_fcm)
         self.use_default_title_var.set(True)
@@ -1301,7 +1408,10 @@ class AlertGui:
         self._toggle_lan()
         self._toggle_fcm()
         self._toggle_title()
+        self._sync_category_buttons()
         self._set_schedule_in(5)
+        for delay_ms in (250, 1500, 4000):
+            self.root.after(delay_ms, self._refresh_operational_credits)
         self.root.after(200, lambda: self._refresh_schedules(silent=True))
         self._start_schedule_auto_refresh()
 
@@ -1420,31 +1530,19 @@ class AlertGui:
         self._limit_hint_label.configure(text="", foreground=self.colors["muted"])
 
     def _enforce_payload_limit(self) -> bool:
-        if not self.enable_fcm_var.get():
-            self._clear_limit_hint()
-            return False
-        title, message = self._current_payload()
-        used_bytes, _used_chars = self._payload_size(title, message)
-        if used_bytes <= FCM_TOPIC_MAX_BYTES:
+        _title, message = self._current_payload()
+        if len(message) <= MESSAGE_BODY_LIMIT:
             self._clear_limit_hint()
             return False
 
         self._suppress_text_events = True
-        if title != self._last_title:
-            self.title_var.set(self._last_title)
-            count_color = (
-                self.colors["personal"] if len(self._last_title) >= TITLE_LIMIT else self.colors["muted"]
-            )
-            self.title_count_label.configure(
-                text=f"{len(self._last_title)}/{TITLE_LIMIT}",
-                foreground=count_color,
-            )
-        if message != self._last_message:
-            self._set_message_text(self._last_message)
+        truncated = message[:MESSAGE_BODY_LIMIT]
+        self._set_message_text(truncated)
+        self._last_message = truncated
         self._suppress_text_events = False
 
         self._show_limit_hint(
-            "Limite FCM alcanzado (2048 bytes). Reduce titulo o mensaje."
+            f"Limite de mensaje alcanzado ({MESSAGE_BODY_LIMIT} caracteres)."
         )
         return True
 
@@ -1453,19 +1551,74 @@ class AlertGui:
         if label is None:
             return
         title, message = self._current_payload()
-        used_bytes, used_chars = self._payload_size(title, message)
-        if not self.enable_fcm_var.get():
-            label.configure(
-                foreground=self.colors["muted"],
-                text="Total FCM (titulo + mensaje): FCM desactivado",
-            )
-            return
+        _used_bytes, _used_chars = self._payload_size(title, message)
+        used_chars = len(message)
         text = (
-            "Total FCM (incluye '(FCM)'): "
-            f"{used_bytes}/{FCM_TOPIC_MAX_BYTES} bytes · {used_chars} caracteres"
+            "Cuerpo del mensaje: "
+            f"{used_chars}/{MESSAGE_BODY_LIMIT} caracteres"
         )
-        color = self.colors["personal"] if used_bytes > FCM_TOPIC_MAX_BYTES else self.colors["muted"]
+        color = self.colors["personal"] if used_chars >= MESSAGE_BODY_LIMIT else self.colors["muted"]
         label.configure(foreground=color, text=text)
+
+    def _set_alert_category(self, category: str) -> None:
+        normalized = category.strip().upper()
+        if normalized not in {"OPERATIONAL", "EMERGENCY"}:
+            normalized = "OPERATIONAL"
+        self.alert_category_var.set(normalized)
+        self._sync_category_buttons()
+
+    def _sync_category_buttons(self) -> None:
+        if not self._category_buttons:
+            return
+        active = (self.alert_category_var.get() or "OPERATIONAL").strip().upper()
+        for key, button in self._category_buttons.items():
+            if key == "OPERATIONAL":
+                style = "OperationalActive.TButton" if key == active else "OperationalInactive.TButton"
+            else:
+                style = "EmergencyActive.TButton" if key == active else "EmergencyInactive.TButton"
+            button.configure(style=style)
+
+    def _show_category_info(self) -> None:
+        messagebox.showinfo(
+            "Categorías de alerta",
+            "Aviso operativo: comunicaciones del día. Consume 1 de los 9 avisos operativos diarios.\n\n"
+            "Emergencia: situaciones críticas. No tiene límite diario.",
+        )
+
+    def _refresh_operational_credits(self) -> None:
+        label = getattr(self, "_operational_credits_label", None)
+        if label is None:
+            return
+        try:
+            response = self._api_request("GET", "/api/v1/operational-credits")
+            data = response.get("data", {})
+            remaining = int(data.get("remaining", 0))
+            limit = int(data.get("limit", OPERATIONAL_DAILY_LIMIT))
+            used = int(data.get("used", 0))
+            self._operational_credits_remaining = remaining
+            color = self.colors["personal"] if remaining <= 0 else self.colors["muted"]
+            label.configure(
+                text=f"Avisos operativos restantes hoy: {remaining}/{limit} (usados {used})",
+                foreground=color,
+            )
+        except Exception:
+            self._operational_credits_remaining = None
+            label.configure(
+                text=f"Avisos operativos restantes hoy: -/{OPERATIONAL_DAILY_LIMIT}",
+                foreground=self.colors["muted"],
+            )
+
+    def _ensure_operational_credit_available(self) -> bool:
+        if (self.alert_category_var.get() or "").strip().upper() != "OPERATIONAL":
+            return True
+        self._refresh_operational_credits()
+        if self._operational_credits_remaining == 0:
+            messagebox.showerror("Límite diario", OPERATIONAL_LIMIT_MESSAGE)
+            return False
+        return True
+
+    def _show_async_error(self, title: str, message: str) -> None:
+        self.root.after(0, lambda: messagebox.showerror(title, message))
 
     def _set_channel_mode(self, mode: str) -> None:
         if mode == "lan":
@@ -1480,6 +1633,8 @@ class AlertGui:
         self._toggle_lan()
         self._toggle_fcm()
         self._sync_channel_buttons()
+        self._enforce_payload_limit()
+        self._update_payload_bytes()
 
     def _sync_channel_buttons(self) -> None:
         if not self._channel_buttons:
@@ -1540,6 +1695,8 @@ class AlertGui:
             widget.configure(state=state)
         self._broadcast_entry.configure(state=state)
         self._update_detected_broadcast()
+        self._enforce_payload_limit()
+        self._update_payload_bytes()
         self._sync_mode_toggles()
         self._sync_channel_buttons()
 
@@ -1683,6 +1840,7 @@ class AlertGui:
             "sendFCM": send_fcm,
             "sendAll": send_all,
         }
+        payload.update(self._build_alert_metadata())
         if not send_all:
             payload["topics"] = topics
             payload["lanPorts"] = lan_ports
@@ -1737,6 +1895,7 @@ class AlertGui:
 
         logging.getLogger(__name__).info("Envio programado para %s.", label)
         self._refresh_schedules(silent=True)
+        self._refresh_operational_credits()
 
     def _schedule_alert_all(self) -> None:
         try:
@@ -1762,6 +1921,7 @@ class AlertGui:
 
         logging.getLogger(__name__).info("Envio programado para todos los roles.")
         self._refresh_schedules(silent=True)
+        self._refresh_operational_credits()
 
     def _format_schedule_targets(self, schedule: dict) -> str:
         parts = []
@@ -1875,6 +2035,7 @@ class AlertGui:
             return
         logging.getLogger(__name__).info("Envio programado %s cancelado.", schedule_id)
         self._refresh_schedules(silent=True)
+        self._refresh_operational_credits()
 
     def _cancel_all_schedules(self) -> None:
         proceed = messagebox.askyesno(
@@ -1894,29 +2055,11 @@ class AlertGui:
         count = response.get("data", {}).get("count", 0)
         logging.getLogger(__name__).info("Envios cancelados: %s", count)
         self._refresh_schedules(silent=True)
+        self._refresh_operational_credits()
 
     def _build_current_config(self) -> AppConfig:
-        send_lan = self.enable_lan_var.get()
         enable_lan = self.config.enable_lan
         enable_fcm = self.config.enable_fcm
-        lan_port_estudiante = self._resolve_port(
-            self.lan_port_estudiante_var.get(),
-            self.config.lan_port_estudiante,
-            send_lan,
-            "estudiantes",
-        )
-        lan_port_personal = self._resolve_port(
-            self.lan_port_personal_var.get(),
-            self.config.lan_port_personal,
-            send_lan,
-            "personal",
-        )
-        lan_port_familiar = self._resolve_port(
-            self.lan_port_familiar_var.get(),
-            self.config.lan_port_familiar,
-            send_lan,
-            "familiar",
-        )
         message = self.message_text.get("1.0", "end").strip() or self.config.default_message
         if self.use_default_title_var.get():
             default_title = self.config.default_title
@@ -1925,15 +2068,12 @@ class AlertGui:
         data = self.config.to_dict()
         data.update(
             {
-                "fcm_topic_students": self.topic_students_var.get().strip()
-                or self.config.fcm_topic_students,
-                "fcm_topic_staff": self.topic_staff_var.get().strip()
-                or self.config.fcm_topic_staff,
-                "fcm_topic_families": self.topic_families_var.get().strip()
-                or self.config.fcm_topic_families,
-                "lan_port_estudiante": lan_port_estudiante,
-                "lan_port_personal": lan_port_personal,
-                "lan_port_familiar": lan_port_familiar,
+                "fcm_topic_students": self.config.fcm_topic_students,
+                "fcm_topic_staff": self.config.fcm_topic_staff,
+                "fcm_topic_families": self.config.fcm_topic_families,
+                "lan_port_estudiante": self.config.lan_port_estudiante,
+                "lan_port_personal": self.config.lan_port_personal,
+                "lan_port_familiar": self.config.lan_port_familiar,
                 "broadcast_address": self.broadcast_var.get().strip() or self.config.broadcast_address,
                 "firebase_credentials_path": self.credentials_var.get().strip()
                 or self.config.firebase_credentials_path,
@@ -1975,9 +2115,25 @@ class AlertGui:
             messagebox.showwarning("Mensaje vacio", "El mensaje esta vacio. Se enviara igual.")
         return AlertPayload(event_id=event_id, title=title, message=message)
 
+    def _build_alert_metadata(self) -> dict:
+        category = (self.alert_category_var.get() or "OPERATIONAL").strip().upper()
+        if category not in {"EMERGENCY", "OPERATIONAL"}:
+            category = "OPERATIONAL"
+            self.alert_category_var.set(category)
+        sender_name = "Servidor Central"
+        sender_role = "Administración"
+        return {
+            "category": category,
+            "sender_name": sender_name,
+            "senderName": sender_name,
+            "sender_role": sender_role,
+            "senderRole": sender_role,
+        }
+
     def _after_send(self) -> None:
         if self._event_id_auto:
             self._set_event_id(generate_event_id(), auto=True)
+        self._refresh_operational_credits()
 
     def _build_send_payload(
         self,
@@ -1991,9 +2147,11 @@ class AlertGui:
         payload = {
             "title": title,
             "body": message,
+            "message": message,
             "sendLAN": bool(send_lan),
             "sendFCM": bool(send_fcm),
         }
+        payload.update(self._build_alert_metadata())
         if send_fcm:
             payload["topics"] = topics
         if send_lan:
@@ -2009,6 +2167,8 @@ class AlertGui:
         try:
             current_config = self._build_current_config()
         except ValueError:
+            return
+        if not self._ensure_operational_credit_available():
             return
 
         alert = self._build_alert()
@@ -2054,6 +2214,20 @@ class AlertGui:
                 results = self._send_alert_via_api(payload)
                 logging.getLogger(__name__).info("Resultado de envio (%s) [API]: %s", label, results)
             except Exception as exc:
+                if OPERATIONAL_LIMIT_MESSAGE in str(exc) or OPERATIONAL_LIMIT_PREFIX in str(exc):
+                    self._show_async_error("Límite diario", str(exc))
+                    logging.getLogger(__name__).warning("Envio cancelado: %s", exc)
+                    return
+                if (self.alert_category_var.get() or "").strip().upper() == "OPERATIONAL":
+                    self._show_async_error(
+                        "API requerida",
+                        "Los avisos operativos deben pasar por la API para validar el límite diario.",
+                    )
+                    logging.getLogger(__name__).warning(
+                        "Envio operativo cancelado: API no disponible para validar creditos (%s).",
+                        exc,
+                    )
+                    return
                 logging.getLogger(__name__).warning(
                     "API no disponible, fallback a envio local (%s).", exc
                 )
@@ -2064,6 +2238,7 @@ class AlertGui:
                     send_fcm=send_fcm,
                     topics=[topic],
                     lan_ports=[port],
+                    alert_metadata=self._build_alert_metadata(),
                 )
                 logging.getLogger(__name__).info("Resultado de envio (%s) [LOCAL]: %s", label, results)
 
@@ -2075,6 +2250,8 @@ class AlertGui:
         try:
             current_config = self._build_current_config()
         except ValueError:
+            return
+        if not self._ensure_operational_credit_available():
             return
 
         alert = self._build_alert()
@@ -2104,6 +2281,20 @@ class AlertGui:
                 results = self._send_alert_via_api(payload)
                 logging.getLogger(__name__).info("Resultado de envio (todos) [API]: %s", results)
             except Exception as exc:
+                if OPERATIONAL_LIMIT_MESSAGE in str(exc) or OPERATIONAL_LIMIT_PREFIX in str(exc):
+                    self._show_async_error("Límite diario", str(exc))
+                    logging.getLogger(__name__).warning("Envio cancelado: %s", exc)
+                    return
+                if (self.alert_category_var.get() or "").strip().upper() == "OPERATIONAL":
+                    self._show_async_error(
+                        "API requerida",
+                        "Los avisos operativos deben pasar por la API para validar el límite diario.",
+                    )
+                    logging.getLogger(__name__).warning(
+                        "Envio operativo cancelado: API no disponible para validar creditos (%s).",
+                        exc,
+                    )
+                    return
                 logging.getLogger(__name__).warning(
                     "API no disponible, fallback a envio local (%s).", exc
                 )
@@ -2114,6 +2305,7 @@ class AlertGui:
                     send_fcm=send_fcm,
                     topics=topics,
                     lan_ports=ports,
+                    alert_metadata=self._build_alert_metadata(),
                 )
                 logging.getLogger(__name__).info("Resultado de envio (todos) [LOCAL]: %s", results)
 

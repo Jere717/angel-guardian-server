@@ -70,16 +70,31 @@ def send_notification_to_topics(
     responses = []
     for topic in clean_topics:
         data_payload = {
-            "messageId": str(message_id),
-            "source": str(source),
+            "message_id": str(message_id),
+            "sent_time": "",
+            "sender_name": "",
+            "sender_role": "",
+            "category": "",
             "title": str(title),
-            "body": str(body),
+            "message": str(body),
         }
         if extra_data:
             for key, value in extra_data.items():
                 if value is None:
                     continue
                 data_payload[str(key)] = str(value)
+        data_payload = {
+            key: str(data_payload.get(key, ""))
+            for key in [
+                "message_id",
+                "sent_time",
+                "sender_name",
+                "sender_role",
+                "category",
+                "title",
+                "message",
+            ]
+        }
         message = messaging.Message(
             data=data_payload,
             topic=topic,

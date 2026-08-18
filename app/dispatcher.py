@@ -1,11 +1,10 @@
 import logging
 from typing import Dict, List, Optional
 
+from app import fcm, lan
 from app.config import AppConfig
 from app.models import AlertPayload
-from app.services.fcm import FcmSender
-from app.services.lan import LanSender
-from app.utils import validate_topics
+from app.utils import isoformat_z, utcnow, validate_topics
 
 logger = logging.getLogger(__name__)
 
@@ -17,8 +16,14 @@ def dispatch_alert(
     send_fcm: bool = True,
     topics: Optional[List[str]] = None,
     lan_ports: Optional[List[int]] = None,
+    alert_metadata: Optional[Dict[str, str]] = None,
 ) -> Dict[str, object]:
     results: Dict[str, object] = {}
+    clean_metadata = {
+        str(key): str(value)
+        for key, value in (alert_metadata or {}).items()
+        if value is not None and str(value).strip()
+    }
 
     clean_topics: List[str] = []
     if topics is not None:
@@ -36,12 +41,23 @@ def dispatch_alert(
             if port not in unique_ports:
                 unique_ports.append(port)
         try:
-            lan_results = LanSender.send_many(
-                alert,
-                unique_ports,
+            sent_time = isoformat_z(utcnow())
+            lan_payload = {
+                "message_id": alert.event_id,
+                "sent_time": sent_time,
+                "sender_name": clean_metadata.get("sender_name", ""),
+                "sender_role": clean_metadata.get("sender_role", ""),
+                "category": clean_metadata.get("category", ""),
+                "title": alert.title,
+                "message": alert.message,
+            }
+            lan_results = lan.send_broadcast_to_ports(
+                lan_payload,
                 config.broadcast_address,
+                unique_ports,
                 retries=config.lan_retries,
                 retry_delay_ms=config.lan_retry_delay_ms,
+                secret_key=config.lan_secret_key,
                 low_resource_mode=config.low_resource_mode,
             )
             if not lan_results:
@@ -61,21 +77,29 @@ def dispatch_alert(
 
     if send_fcm:
         topics_to_send = clean_topics or [config.fcm_topic_students]
-        sender = FcmSender(config.firebase_credentials_path, topics_to_send[0])
-        if not sender.is_available():
+        if not fcm.is_available():
             logger.warning("FCM: Firebase Admin SDK no esta instalado.")
             results["fcm"] = "no disponible"
         else:
             try:
-                fcm_results = []
-                for topic in topics_to_send:
-                    topic_sender = sender if topic == topics_to_send[0] else FcmSender(
-                        config.firebase_credentials_path,
-                        topic,
-                    )
-                    topic_sender.send(alert)
-                    fcm_results.append({"status": "success", "topic": topic})
-                results["fcm"] = {"status": "success", "targets": fcm_results}
+                extra_data = {
+                    "message_id": alert.event_id,
+                    "sent_time": isoformat_z(utcnow()),
+                    "sender_name": clean_metadata.get("sender_name", ""),
+                    "sender_role": clean_metadata.get("sender_role", ""),
+                    "category": clean_metadata.get("category", ""),
+                    "title": alert.title,
+                    "message": alert.message,
+                }
+                results["fcm"] = fcm.send_notification_to_topics(
+                    alert.title,
+                    alert.message,
+                    alert.event_id,
+                    "server",
+                    topics_to_send,
+                    config.firebase_credentials_path,
+                    extra_data=extra_data,
+                )
             except Exception as exc:
                 logger.exception("FCM: Error al enviar la alerta: %s", exc)
                 results["fcm"] = f"error: {exc}"

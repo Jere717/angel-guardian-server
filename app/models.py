@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 import uuid
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func, JSON, Index
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, func, JSON, Index
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -17,6 +17,17 @@ SCHEDULE_STATUS_SENT = "sent"
 SCHEDULE_STATUS_EXPIRED = "expired"
 SCHEDULE_STATUS_FAILED = "failed"
 SCHEDULE_STATUS_CANCELLED = "cancelled"
+
+ALERT_CATEGORY_EMERGENCY = "EMERGENCY"
+ALERT_CATEGORY_OPERATIONAL = "OPERATIONAL"
+
+OPERATIONAL_CREDIT_STATUS_RESERVED = "reserved"
+OPERATIONAL_CREDIT_STATUS_CONSUMED = "consumed"
+OPERATIONAL_CREDIT_STATUS_RELEASED = "released"
+
+OPERATIONAL_CREDIT_SOURCE_TRIGGER = "trigger_alert"
+OPERATIONAL_CREDIT_SOURCE_MANUAL = "manual_send"
+OPERATIONAL_CREDIT_SOURCE_SCHEDULE = "schedule"
 
 
 class User(Base):
@@ -104,6 +115,9 @@ class ScheduledNotification(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     body: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    sender_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    sender_role: Mapped[str | None] = mapped_column(String(80), nullable=True)
     topics: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     lan_ports: Mapped[list[int]] = mapped_column(JSON, nullable=False, default=list)
     send_lan: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -119,6 +133,34 @@ class ScheduledNotification(Base):
     message_id: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class OperationalAlertCredit(Base):
+    __tablename__ = "operational_alert_credits"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    credit_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    sender_key: Mapped[str] = mapped_column(String(240), nullable=False, default="unknown", index=True)
+    sender_label: Mapped[str] = mapped_column(String(240), nullable=False, default="unknown")
+    source_type: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    source_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=OPERATIONAL_CREDIT_STATUS_RESERVED,
+        index=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        index=True,
+    )
+
+    __table_args__ = (
+        Index("idx_operational_credit_sender_date_status", "sender_key", "credit_date", "status"),
+    )
 
 
 @dataclass(frozen=True)

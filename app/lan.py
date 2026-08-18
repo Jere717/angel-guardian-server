@@ -14,7 +14,7 @@ def build_signed_packet_dict(payload: dict, secret_key: str) -> dict:
     payload_to_sign = dict(payload or {})
     payload_to_sign.setdefault("timestamp", isoformat_z(utcnow()))
 
-    data_json = json.dumps(payload_to_sign, separators=(",", ":"), ensure_ascii=True)
+    data_json = json.dumps(payload_to_sign, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     signature = hmac.new(
         secret_key.encode(),
         data_json.encode(),
@@ -29,11 +29,25 @@ def build_signed_packet_dict(payload: dict, secret_key: str) -> dict:
 
 def build_signed_packet(payload: dict, secret_key: str) -> bytes:
     secure_packet = build_signed_packet_dict(payload, secret_key)
-    return json.dumps(secure_packet, ensure_ascii=True).encode("utf-8")
+    return json.dumps(secure_packet, ensure_ascii=False).encode("utf-8")
+
+
+def build_flat_signed_packet(payload: dict, secret_key: str) -> bytes:
+    payload_to_sign = dict(payload or {})
+    payload_to_sign.setdefault("sent_time", isoformat_z(utcnow()))
+    payload_json = json.dumps(payload_to_sign, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    signature = hmac.new(
+        secret_key.encode(),
+        payload_json.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    packet = dict(payload_to_sign)
+    packet["signature"] = signature
+    return json.dumps(packet, ensure_ascii=False).encode("utf-8")
 
 
 def _build_signed_packet(payload: dict, secret_key: str) -> bytes:
-    return build_signed_packet(payload, secret_key)
+    return build_flat_signed_packet(payload, secret_key)
 
 
 def _log_retry(port: int, attempt: int, retry_total: int) -> None:

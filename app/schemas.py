@@ -59,7 +59,10 @@ class FcmStatusUpdate(BaseModel):
 
 class SendNotification(BaseModel):
     title: str = Field(..., min_length=1, max_length=160)
-    body: str = Field(..., min_length=1)
+    body: str = Field(..., min_length=1, max_length=500)
+    category: Optional[str] = Field(default=None, max_length=32)
+    sender_name: Optional[str] = Field(default=None, alias="senderName", max_length=120)
+    sender_role: Optional[str] = Field(default=None, alias="senderRole", max_length=80)
     topics: List[str] = Field(default_factory=list)
     send_lan: bool = Field(default=False, alias="sendLAN")
     send_fcm: Optional[bool] = Field(default=True, alias="sendFCM")
@@ -73,7 +76,10 @@ class SendResult(BaseModel):
 
 class TriggerAlertContent(BaseModel):
     title: str = Field(..., min_length=1, max_length=160)
-    message: str = Field(..., min_length=1)
+    message: str = Field(..., min_length=1, max_length=500)
+    category: Optional[str] = Field(default=None, max_length=32)
+    sender_name: Optional[str] = Field(default=None, alias="senderName", max_length=120)
+    sender_role: Optional[str] = Field(default=None, alias="senderRole", max_length=80)
     event_id: Optional[str] = Field(default=None, alias="eventId")
     message_id: Optional[str] = Field(default=None, alias="messageId", min_length=4, max_length=40)
     model_config = ConfigDict(populate_by_name=True)
@@ -83,7 +89,15 @@ class TriggerAlertRequest(BaseModel):
     auth_token: Optional[str] = Field(default=None, min_length=4, max_length=128)
     targets: List[str] = Field(..., min_length=1)
     modes: List[str] = Field(..., min_length=1)
-    alert: TriggerAlertContent
+    title: Optional[str] = Field(default=None, min_length=1, max_length=160)
+    message: Optional[str] = Field(default=None, min_length=1, max_length=500)
+    category: Optional[str] = Field(default=None, max_length=32)
+    sender_name: Optional[str] = Field(default=None, alias="senderName", max_length=120)
+    sender_role: Optional[str] = Field(default=None, alias="senderRole", max_length=80)
+    event_id: Optional[str] = Field(default=None, alias="eventId")
+    message_id: Optional[str] = Field(default=None, alias="messageId", min_length=4, max_length=40)
+    alert: Optional[TriggerAlertContent] = None
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class ReadRequest(BaseModel):
@@ -99,7 +113,10 @@ class ReadResult(BaseModel):
 
 class ScheduleNotification(BaseModel):
     title: str = Field(..., min_length=1, max_length=160)
-    body: str = Field(..., min_length=1)
+    body: str = Field(..., min_length=1, max_length=500)
+    category: Optional[str] = Field(default=None, max_length=32)
+    sender_name: Optional[str] = Field(default=None, alias="senderName", max_length=120)
+    sender_role: Optional[str] = Field(default=None, alias="senderRole", max_length=80)
     send_at: datetime = Field(..., alias="sendAt")
     topics: List[str] = Field(default_factory=list)
     lan_ports: List[int] = Field(default_factory=list, alias="lanPorts")

@@ -5,8 +5,9 @@ import logging
 import os
 import socket
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 from fastapi import Depends, FastAPI, HTTPException, Request, Header
@@ -14,7 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, func
+from sqlalchemy import create_engine, func, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import crud, fcm, lan, models, schemas
@@ -23,6 +24,12 @@ from app.services.sync_service import SyncService
 from app.utils import api_response, get_ip_local, isoformat_z, load_settings, utcnow, validate_topics
 
 logger = logging.getLogger(__name__)
+
+OPERATIONAL_DAILY_LIMIT = 9
+OPERATIONAL_LIMIT_MESSAGE = "Límite diario de avisos operativos alcanzado"
+LOCAL_TIMEZONE = ZoneInfo("America/Argentina/Buenos_Aires")
+SERVER_SENDER_NAME = "Servidor Central"
+SERVER_SENDER_ROLE = "Administración"
 
 # ==================== ENVIRONMENT DETECTION BLOCK ====================
 def _detect_environment():
@@ -528,6 +535,13 @@ def _ensure_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _credit_date_for(value: datetime | None = None) -> date:
+    current = value or utcnow()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return current.astimezone(LOCAL_TIMEZONE).date()
+
+
 def _clean_lan_ports(ports: list[int]) -> list[int]:
     unique: list[int] = []
     for port in ports:
@@ -638,12 +652,142 @@ def _require_trigger_auth(token: str | None) -> str:
     return token.strip()
 
 
+def _normalize_alert_metadata_values(
+    category_value: str | None,
+    sender_name_value: str | None,
+    sender_role_value: str | None,
+) -> dict[str, str]:
+    raw_category = (category_value or "").strip().upper()
+    category_aliases = {
+        "EMERGENCY": "EMERGENCY",
+        "EMERGENCIA": "EMERGENCY",
+        "OPERATIONAL": "OPERATIONAL",
+        "AVISO_HOY": "OPERATIONAL",
+        "AVISO HOY": "OPERATIONAL",
+    }
+    category = category_aliases.get(raw_category, raw_category)
+    if category and category not in {"EMERGENCY", "OPERATIONAL"}:
+        raise HTTPException(status_code=400, detail=f"Categoria invalida: {category_value}")
+
+    sender_name = (sender_name_value or "").strip()
+    sender_role = (sender_role_value or "").strip()
+    metadata: dict[str, str] = {}
+    if category:
+        metadata["category"] = category
+    if sender_name:
+        metadata["sender_name"] = sender_name
+        metadata["senderName"] = sender_name
+    if sender_role:
+        metadata["sender_role"] = sender_role
+        metadata["senderRole"] = sender_role
+    return metadata
+
+
+def _normalize_trigger_alert_metadata(alert: schemas.TriggerAlertContent | schemas.SendNotification | schemas.ScheduleNotification) -> dict[str, str]:
+    return _normalize_alert_metadata_values(alert.category, alert.sender_name, alert.sender_role)
+
+
+def _trigger_alert_content(payload: schemas.TriggerAlertRequest) -> dict:
+    legacy = payload.alert
+    title = (payload.title or (legacy.title if legacy else "") or "").strip()
+    message = (payload.message or (legacy.message if legacy else "") or "").strip()
+    event_id = (payload.event_id or (legacy.event_id if legacy else "") or "").strip()
+    message_id = payload.message_id or (legacy.message_id if legacy else None)
+    category = payload.category if payload.category is not None else (legacy.category if legacy else None)
+    sender_name = payload.sender_name if payload.sender_name is not None else (legacy.sender_name if legacy else None)
+    sender_role = payload.sender_role if payload.sender_role is not None else (legacy.sender_role if legacy else None)
+    return {
+        "title": title,
+        "message": message,
+        "event_id": event_id,
+        "message_id": message_id,
+        "category": category,
+        "sender_name": sender_name,
+        "sender_role": sender_role,
+    }
+
+
+def _is_operational(metadata: dict[str, str]) -> bool:
+    return (metadata.get("category") or "").strip().upper() == models.ALERT_CATEGORY_OPERATIONAL
+
+
+def _sender_identity(metadata: dict[str, str]) -> tuple[str, str]:
+    sender_name = (metadata.get("sender_name") or metadata.get("senderName") or "").strip()
+    sender_role = (metadata.get("sender_role") or metadata.get("senderRole") or "").strip()
+    if not sender_name:
+        sender_name = "Emisor sin nombre"
+    if not sender_role:
+        sender_role = "Sin cargo"
+    sender_key = f"{sender_name}|{sender_role}".casefold()
+    sender_label = f"{sender_role} {sender_name}".strip()
+    return sender_key, sender_label
+
+
+def _force_server_sender(metadata: dict[str, str]) -> dict[str, str]:
+    fixed = dict(metadata)
+    fixed["sender_name"] = SERVER_SENDER_NAME
+    fixed["senderName"] = SERVER_SENDER_NAME
+    fixed["sender_role"] = SERVER_SENDER_ROLE
+    fixed["senderRole"] = SERVER_SENDER_ROLE
+    return fixed
+
+
+def _reserve_operational_credit_or_429(
+    db: Session,
+    credit_date: date,
+    alert_metadata: dict[str, str],
+    source_type: str,
+    source_id: str | None = None,
+) -> models.OperationalAlertCredit:
+    sender_key, sender_label = _sender_identity(alert_metadata)
+    credit = crud.reserve_operational_credit(
+        db,
+        credit_date,
+        sender_key,
+        sender_label,
+        source_type,
+        OPERATIONAL_DAILY_LIMIT,
+        source_id=source_id,
+    )
+    if credit is None:
+        sender_name = (alert_metadata.get("sender_name") or alert_metadata.get("senderName") or sender_label).strip()
+        raise HTTPException(status_code=429, detail=f"Límite alcanzado para {sender_name}")
+    return credit
+
+
+def _finalize_credit_for_result(
+    db: Session,
+    credit: models.OperationalAlertCredit | None,
+    result: dict,
+) -> None:
+    if credit is None:
+        return
+    message_id = result.get("message_id")
+    if result.get("status") in {"success", "partial"}:
+        crud.update_operational_credit(
+            db,
+            credit,
+            models.OPERATIONAL_CREDIT_STATUS_CONSUMED,
+            source_id=message_id,
+        )
+    else:
+        crud.update_operational_credit(
+            db,
+            credit,
+            models.OPERATIONAL_CREDIT_STATUS_RELEASED,
+            source_id=message_id,
+        )
+
+
 def _schedule_to_dict(schedule: models.ScheduledNotification) -> dict:
     return {
         "schedule_id": schedule.id,
         "status": schedule.status,
         "title": schedule.title,
         "body": schedule.body,
+        "category": schedule.category,
+        "sender_name": schedule.sender_name,
+        "sender_role": schedule.sender_role,
         "topics": schedule.topics or [],
         "lan_ports": schedule.lan_ports or [],
         "send_lan": schedule.send_lan,
@@ -673,6 +817,7 @@ def _send_notification(
     lan_ports: list[int] | None = None,
     event_id: str | None = None,
     message_id: str | None = None,
+    alert_metadata: dict[str, str] | None = None,
 ) -> dict:
     if not send_lan and not send_fcm:
         return {"status": "error", "detail": "No hay canales habilitados para el envio"}
@@ -685,7 +830,22 @@ def _send_notification(
     if send_lan:
         ports = _clean_lan_ports(lan_ports or []) if lan_ports else _lan_ports_for_topics(clean_topics)
 
+    clean_metadata = {
+        str(key): str(value)
+        for key, value in (alert_metadata or {}).items()
+        if value is not None and str(value).strip() and str(key) in {"category", "sender_name", "sender_role"}
+    }
     message = crud.create_message(db, title, body, settings.default_source, message_id)
+    sent_time = isoformat_z(utcnow())
+    alert_wire_payload = {
+        "message_id": message.message_id,
+        "sent_time": sent_time,
+        "sender_name": clean_metadata.get("sender_name", ""),
+        "sender_role": clean_metadata.get("sender_role", ""),
+        "category": clean_metadata.get("category", ""),
+        "title": title,
+        "message": body,
+    }
     audience_targets = _resolve_targets_for_delivery(
         clean_topics if send_fcm else [],
         ports if send_lan else [],
@@ -714,7 +874,8 @@ def _send_notification(
                 fh.write(
                     f"[{datetime.now(timezone.utc).isoformat()}] "
                     f"message_id={message.message_id} title={title} "
-                    f"send_lan={send_lan} send_fcm={send_fcm}\n"
+                    f"send_lan={send_lan} send_fcm={send_fcm} "
+                    f"metadata={clean_metadata}\n"
                 )
         except Exception as exc:  # pragma: no cover - debug-only path
             logger.warning("No se pudo escribir AG_ALERT_DEBUG_FILE: %s", exc)
@@ -723,15 +884,8 @@ def _send_notification(
     if send_lan:
         if settings.enable_lan:
             lan_payload = {
-                "messageId": message.message_id,
-                "title": title,
-                "body": body,
-                "source": settings.default_source,
+                **alert_wire_payload,
             }
-            if event_id:
-                lan_payload["eventId"] = models.build_channel_event_id(event_id, "lan")
-                lan_payload["correlationId"] = event_id
-                lan_payload["channel"] = "LAN"
             try:
                 lan_results = lan.send_broadcast_to_ports(
                     lan_payload,
@@ -764,13 +918,6 @@ def _send_notification(
         fcm_result = {"status": "skipped", "detail": "sendFCM false"}
     elif settings.enable_fcm:
         try:
-            extra_data = None
-            if event_id:
-                extra_data = {
-                    "eventId": models.build_channel_event_id(event_id, "fcm"),
-                    "correlationId": event_id,
-                    "channel": "FCM",
-                }
             fcm_result = fcm.send_notification_to_topics(
                 title,
                 body,
@@ -778,7 +925,7 @@ def _send_notification(
                 settings.default_source,
                 clean_topics,
                 settings.firebase_credentials_path,
-                extra_data=extra_data,
+                extra_data=alert_wire_payload,
             )
         except Exception as exc:  # pragma: no cover - external dependency
             fcm_result = {"status": "error", "detail": str(exc)}
@@ -815,6 +962,7 @@ def _send_notification(
 
     response = {
         "status": status,
+        "message_db_id": message.id,
         "message_id": message.message_id,
         "lan": lan_result,
         "fcm": fcm_result,
@@ -857,6 +1005,23 @@ def _process_scheduled_notification(schedule_id: int) -> None:
         if schedule.status != models.SCHEDULE_STATUS_SENDING:
             return
 
+        alert_metadata = {}
+        if schedule.category:
+            alert_metadata["category"] = schedule.category
+        if schedule.sender_name:
+            alert_metadata["sender_name"] = schedule.sender_name
+            alert_metadata["senderName"] = schedule.sender_name
+        if schedule.sender_role:
+            alert_metadata["sender_role"] = schedule.sender_role
+            alert_metadata["senderRole"] = schedule.sender_role
+        credit = None
+        if _is_operational(alert_metadata):
+            credit = crud.get_operational_credit_by_source(
+                db,
+                models.OPERATIONAL_CREDIT_SOURCE_SCHEDULE,
+                str(schedule.id),
+            )
+
         try:
             result = _send_notification(
                 db,
@@ -866,9 +1031,16 @@ def _process_scheduled_notification(schedule_id: int) -> None:
                 schedule.send_lan,
                 schedule.send_fcm,
                 schedule.lan_ports or [],
+                alert_metadata=alert_metadata,
             )
             status = result.get("status")
             if status == "error":
+                if credit is not None:
+                    crud.update_operational_credit(
+                        db,
+                        credit,
+                        models.OPERATIONAL_CREDIT_STATUS_RELEASED,
+                    )
                 crud.mark_schedule_failed(
                     db,
                     schedule,
@@ -876,6 +1048,12 @@ def _process_scheduled_notification(schedule_id: int) -> None:
                     result,
                 )
             else:
+                if credit is not None:
+                    crud.update_operational_credit(
+                        db,
+                        credit,
+                        models.OPERATIONAL_CREDIT_STATUS_CONSUMED,
+                    )
                 crud.mark_schedule_sent(
                     db,
                     schedule,
@@ -884,6 +1062,12 @@ def _process_scheduled_notification(schedule_id: int) -> None:
                     utcnow(),
                 )
         except Exception as exc:  # pragma: no cover - external dependency
+            if credit is not None:
+                crud.update_operational_credit(
+                    db,
+                    credit,
+                    models.OPERATIONAL_CREDIT_STATUS_RELEASED,
+                )
             crud.mark_schedule_failed(db, schedule, str(exc))
 
 
@@ -1052,9 +1236,26 @@ def _stop_user_status_sync() -> None:
     _user_status_sync_stop_event = None
 
 
+def _ensure_schema_compatibility() -> None:
+    statements = [
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS category VARCHAR(32)",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS sender_name VARCHAR(120)",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS sender_role VARCHAR(80)",
+        "ALTER TABLE operational_alert_credits ADD COLUMN IF NOT EXISTS sender_key VARCHAR(240) NOT NULL DEFAULT 'unknown'",
+        "ALTER TABLE operational_alert_credits ADD COLUMN IF NOT EXISTS sender_label VARCHAR(240) NOT NULL DEFAULT 'unknown'",
+    ]
+    try:
+        with engine.begin() as connection:
+            for statement in statements:
+                connection.execute(text(statement))
+    except Exception as exc:  # pragma: no cover - deployment compatibility
+        logger.warning("No se pudo verificar columnas nuevas de programados: %s", exc)
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     models.Base.metadata.create_all(bind=engine)
+    _ensure_schema_compatibility()
     _start_beacon()
     _start_scheduler()
     _start_sync_service()
@@ -1113,6 +1314,36 @@ def gateway_status() -> dict:
         "success",
         "Servidor en linea",
         {"server_time": isoformat_z(utcnow()), "version": app.version},
+    )
+
+
+@app.get("/api/v1/operational-credits")
+def get_operational_credits(
+    date: str | None = None,
+    sender_name: str | None = None,
+    sender_role: str | None = None,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
+    try:
+        credit_date = datetime.strptime(date, "%Y-%m-%d").date() if date else _credit_date_for()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Fecha invalida. Usar YYYY-MM-DD")
+    metadata = {
+        "sender_name": sender_name or SERVER_SENDER_NAME,
+        "sender_role": sender_role or SERVER_SENDER_ROLE,
+    }
+    sender_key, sender_label = _sender_identity(metadata)
+    return api_response(
+        "success",
+        "Creditos operativos",
+        crud.get_operational_credit_summary(
+            db,
+            credit_date,
+            OPERATIONAL_DAILY_LIMIT,
+            sender_key,
+            sender_label,
+        ),
     )
 
 
@@ -1179,13 +1410,19 @@ def trigger_alert(
         or token
     )
 
-    event_id = (payload.alert.event_id or "").strip()
+    content = _trigger_alert_content(payload)
+    event_id = content["event_id"]
     if not event_id:
         event_id = models.generate_event_id()
 
-    title = payload.alert.title.strip()
-    body = payload.alert.message.strip()
-    message_id = payload.alert.message_id
+    title = content["title"]
+    body = content["message"]
+    message_id = content["message_id"]
+    alert_metadata = _normalize_alert_metadata_values(
+        content["category"],
+        content["sender_name"],
+        content["sender_role"],
+    )
     if not title:
         raise HTTPException(status_code=400, detail="Titulo invalido")
     if not body:
@@ -1195,24 +1432,74 @@ def trigger_alert(
     modes = _normalize_modes(payload.modes)
     topics, lan_ports, send_lan, send_fcm = _resolve_gateway_channels(targets, modes)
 
-    result = _send_notification(
-        db,
-        title,
-        body,
-        topics,
-        send_lan,
-        send_fcm,
-        lan_ports,
-        event_id=event_id,
-        message_id=message_id,
-    )
+    credit = None
+    if _is_operational(alert_metadata):
+        credit = _reserve_operational_credit_or_429(
+            db,
+            _credit_date_for(),
+            alert_metadata,
+            models.OPERATIONAL_CREDIT_SOURCE_TRIGGER,
+        )
+
+    try:
+        result = _send_notification(
+            db,
+            title,
+            body,
+            topics,
+            send_lan,
+            send_fcm,
+            lan_ports,
+            event_id=event_id,
+            message_id=message_id,
+            alert_metadata=alert_metadata,
+        )
+    except Exception:
+        if credit is not None:
+            crud.update_operational_credit(
+                db,
+                credit,
+                models.OPERATIONAL_CREDIT_STATUS_RELEASED,
+            )
+        raise
+    _finalize_credit_for_result(db, credit, result)
 
     timestamp = isoformat_z(utcnow())
     lan_status = result.get("lan", {}).get("status")
     fcm_status = result.get("fcm", {}).get("status")
+    sender_name = alert_metadata.get("sender_name", "")
+    sender_role = alert_metadata.get("sender_role", "")
+    sender_display = " ".join(part for part in [sender_role, sender_name] if part).strip()
+    audit_actor = sender_display or trigger_user
+    try:
+        crud.create_audit_log(
+            db,
+            table_name="messages",
+            record_id=int(result.get("message_db_id") or 0),
+            action="INSERT",
+            new_values={
+                "message_id": result.get("message_id"),
+                "event_id": event_id,
+                "title": title,
+                "body": body,
+                "targets": targets,
+                "modes": sorted([mode.upper() for mode in modes]),
+                "send_lan": send_lan,
+                "send_fcm": send_fcm,
+                "lan_ports": lan_ports if send_lan else [],
+                "topics": topics if send_fcm else [],
+                **alert_metadata,
+            },
+            changed_by=audit_actor,
+        )
+    except Exception as exc:  # pragma: no cover - audit-only path
+        logger.warning("No se pudo registrar auditoria de alerta %s: %s", result.get("message_id"), exc)
+
     logger.info(
-        "Gatillador=%s Evento=%s Hora=%s Targets=%s Modos=%s LAN=%s FCM=%s",
-        trigger_user,
+        "Gatillador=%s Cargo=%s Categoria=%s Evento=%s Hora=%s Targets=%s Modos=%s LAN=%s FCM=%s",
+        sender_name or trigger_user,
+        sender_role or "-",
+        alert_metadata.get("category", "-"),
         event_id,
         timestamp,
         targets,
@@ -1231,6 +1518,9 @@ def trigger_alert(
             "modes": sorted([mode.upper() for mode in modes]),
             "lan_ports": lan_ports if send_lan else [],
             "topics": topics if send_fcm else [],
+            "category": alert_metadata.get("category"),
+            "sender_name": sender_name or None,
+            "sender_role": sender_role or None,
             "lan": result.get("lan"),
             "fcm": result.get("fcm"),
         },
@@ -1628,22 +1918,69 @@ def send_notification(
     send_fcm = True if payload.send_fcm is None else bool(payload.send_fcm)
     if not payload.send_lan and not send_fcm:
         raise HTTPException(status_code=400, detail="Debe habilitar LAN, FCM o ambos")
+    alert_metadata = _force_server_sender(_normalize_trigger_alert_metadata(payload))
 
-    result = _send_notification(
-        db,
-        payload.title,
-        payload.body,
-        payload.topics,
-        payload.send_lan,
-        send_fcm,
-        payload.lan_ports,
-    )
+    credit = None
+    if _is_operational(alert_metadata):
+        credit = _reserve_operational_credit_or_429(
+            db,
+            _credit_date_for(),
+            alert_metadata,
+            models.OPERATIONAL_CREDIT_SOURCE_MANUAL,
+        )
+
+    try:
+        result = _send_notification(
+            db,
+            payload.title,
+            payload.body,
+            payload.topics,
+            payload.send_lan,
+            send_fcm,
+            payload.lan_ports,
+            alert_metadata=alert_metadata,
+        )
+    except Exception:
+        if credit is not None:
+            crud.update_operational_credit(
+                db,
+                credit,
+                models.OPERATIONAL_CREDIT_STATUS_RELEASED,
+            )
+        raise
+    _finalize_credit_for_result(db, credit, result)
+    sender_name = alert_metadata.get("sender_name", "")
+    sender_role = alert_metadata.get("sender_role", "")
+    audit_actor = " ".join(part for part in [sender_role, sender_name] if part).strip() or "Servidor Central"
+    try:
+        crud.create_audit_log(
+            db,
+            table_name="messages",
+            record_id=int(result.get("message_db_id") or 0),
+            action="INSERT",
+            new_values={
+                "message_id": result.get("message_id"),
+                "title": payload.title,
+                "body": payload.body,
+                "send_lan": payload.send_lan,
+                "send_fcm": send_fcm,
+                "lan_ports": payload.lan_ports if payload.send_lan else [],
+                "topics": payload.topics if send_fcm else [],
+                **alert_metadata,
+            },
+            changed_by=audit_actor,
+        )
+    except Exception as exc:  # pragma: no cover - audit-only path
+        logger.warning("No se pudo registrar auditoria de envio manual %s: %s", result.get("message_id"), exc)
 
     return api_response(
         result["status"],
         "Notificacion procesada",
         {
             "message_id": result["message_id"],
+            "category": alert_metadata.get("category"),
+            "sender_name": alert_metadata.get("sender_name"),
+            "sender_role": alert_metadata.get("sender_role"),
             "lan": result["lan"],
             "fcm": result["fcm"],
         },
@@ -1659,6 +1996,7 @@ def create_schedule(
     send_fcm = True if payload.send_fcm is None else bool(payload.send_fcm)
     if not payload.send_lan and not send_fcm:
         raise HTTPException(status_code=400, detail="Debe habilitar LAN, FCM o ambos")
+    alert_metadata = _force_server_sender(_normalize_trigger_alert_metadata(payload))
 
     scheduled_for = _ensure_utc(payload.send_at)
     grace_seconds = max(
@@ -1691,17 +2029,45 @@ def create_schedule(
         if payload.send_lan and not lan_ports:
             lan_ports = _lan_ports_for_topics(topics)
 
-    schedule = crud.create_scheduled_notification(
-        db,
-        payload.title.strip(),
-        payload.body.strip(),
-        scheduled_for,
-        expires_at,
-        topics,
-        lan_ports,
-        payload.send_lan,
-        send_fcm,
-    )
+    credit = None
+    if _is_operational(alert_metadata):
+        credit = _reserve_operational_credit_or_429(
+            db,
+            _credit_date_for(scheduled_for),
+            alert_metadata,
+            models.OPERATIONAL_CREDIT_SOURCE_SCHEDULE,
+        )
+
+    try:
+        schedule = crud.create_scheduled_notification(
+            db,
+            payload.title.strip(),
+            payload.body.strip(),
+            scheduled_for,
+            expires_at,
+            topics,
+            lan_ports,
+            payload.send_lan,
+            send_fcm,
+            category=alert_metadata.get("category"),
+            sender_name=alert_metadata.get("sender_name"),
+            sender_role=alert_metadata.get("sender_role"),
+        )
+        if credit is not None:
+            crud.update_operational_credit(
+                db,
+                credit,
+                models.OPERATIONAL_CREDIT_STATUS_RESERVED,
+                source_id=str(schedule.id),
+            )
+    except Exception:
+        if credit is not None:
+            crud.update_operational_credit(
+                db,
+                credit,
+                models.OPERATIONAL_CREDIT_STATUS_RELEASED,
+            )
+        raise
     return api_response(
         "success",
         "Envio programado",

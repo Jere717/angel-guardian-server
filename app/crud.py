@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -295,6 +295,29 @@ def create_message(db: Session, title: str, body: str, source: str, message_id: 
     return message
 
 
+def create_audit_log(
+    db: Session,
+    table_name: str,
+    record_id: int,
+    action: str,
+    old_values: dict | None = None,
+    new_values: dict | None = None,
+    changed_by: str | None = None,
+) -> models.AuditLog:
+    entry = models.AuditLog(
+        table_name=table_name,
+        record_id=record_id,
+        action=action,
+        old_values=old_values,
+        new_values=new_values,
+        changed_by=changed_by,
+    )
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    return entry
+
+
 def upsert_message_audience(
     db: Session,
     message_id: str,
@@ -471,10 +494,16 @@ def create_scheduled_notification(
     lan_ports: list[int],
     send_lan: bool,
     send_fcm: bool,
+    category: str | None = None,
+    sender_name: str | None = None,
+    sender_role: str | None = None,
 ) -> models.ScheduledNotification:
     schedule = models.ScheduledNotification(
         title=title,
         body=body,
+        category=category,
+        sender_name=sender_name,
+        sender_role=sender_role,
         scheduled_for=scheduled_for,
         expires_at=expires_at,
         topics=topics,
@@ -487,6 +516,104 @@ def create_scheduled_notification(
     db.commit()
     db.refresh(schedule)
     return schedule
+
+
+def count_active_operational_credits(db: Session, credit_date: date, sender_key: str) -> int:
+    return (
+        db.query(models.OperationalAlertCredit)
+        .filter(
+            models.OperationalAlertCredit.credit_date == credit_date,
+            models.OperationalAlertCredit.sender_key == sender_key,
+            models.OperationalAlertCredit.status.in_(
+                [
+                    models.OPERATIONAL_CREDIT_STATUS_RESERVED,
+                    models.OPERATIONAL_CREDIT_STATUS_CONSUMED,
+                ]
+            ),
+        )
+        .count()
+    )
+
+
+def get_operational_credit_summary(
+    db: Session,
+    credit_date: date,
+    limit: int,
+    sender_key: str,
+    sender_label: str,
+) -> dict:
+    used = count_active_operational_credits(db, credit_date, sender_key)
+    return {
+        "date": credit_date.isoformat(),
+        "limit": int(limit),
+        "used": int(used),
+        "remaining": max(0, int(limit) - int(used)),
+        "sender_key": sender_key,
+        "sender_label": sender_label,
+    }
+
+
+def reserve_operational_credit(
+    db: Session,
+    credit_date: date,
+    sender_key: str,
+    sender_label: str,
+    source_type: str,
+    limit: int,
+    source_id: str | None = None,
+) -> models.OperationalAlertCredit | None:
+    used = count_active_operational_credits(db, credit_date, sender_key)
+    if used >= int(limit):
+        return None
+    credit = models.OperationalAlertCredit(
+        credit_date=credit_date,
+        sender_key=sender_key,
+        sender_label=sender_label,
+        source_type=source_type,
+        source_id=source_id,
+        status=models.OPERATIONAL_CREDIT_STATUS_RESERVED,
+    )
+    db.add(credit)
+    db.commit()
+    db.refresh(credit)
+    return credit
+
+
+def update_operational_credit(
+    db: Session,
+    credit: models.OperationalAlertCredit,
+    status: str,
+    source_id: str | None = None,
+) -> models.OperationalAlertCredit:
+    if source_id is not None:
+        credit.source_id = str(source_id)
+    credit.status = status
+    db.add(credit)
+    db.commit()
+    db.refresh(credit)
+    return credit
+
+
+def get_operational_credit_by_source(
+    db: Session,
+    source_type: str,
+    source_id: str,
+) -> Optional[models.OperationalAlertCredit]:
+    return (
+        db.query(models.OperationalAlertCredit)
+        .filter(
+            models.OperationalAlertCredit.source_type == source_type,
+            models.OperationalAlertCredit.source_id == str(source_id),
+            models.OperationalAlertCredit.status.in_(
+                [
+                    models.OPERATIONAL_CREDIT_STATUS_RESERVED,
+                    models.OPERATIONAL_CREDIT_STATUS_CONSUMED,
+                ]
+            ),
+        )
+        .order_by(models.OperationalAlertCredit.id.desc())
+        .first()
+    )
 
 
 def get_scheduled_notification(
@@ -532,6 +659,15 @@ def expire_overdue_schedules(
     if not overdue:
         return []
     for schedule in overdue:
+        if (schedule.category or "").strip().upper() == models.ALERT_CATEGORY_OPERATIONAL:
+            credit = get_operational_credit_by_source(
+                db,
+                models.OPERATIONAL_CREDIT_SOURCE_SCHEDULE,
+                str(schedule.id),
+            )
+            if credit is not None:
+                credit.status = models.OPERATIONAL_CREDIT_STATUS_RELEASED
+                db.add(credit)
         schedule.status = models.SCHEDULE_STATUS_EXPIRED
         schedule.expired_at = now
         schedule.last_error = "Expirado: fuera de ventana de envio"
@@ -559,6 +695,15 @@ def recover_stale_schedules(
         return []
     for schedule in stuck:
         if schedule.expires_at and schedule.expires_at < now:
+            if (schedule.category or "").strip().upper() == models.ALERT_CATEGORY_OPERATIONAL:
+                credit = get_operational_credit_by_source(
+                    db,
+                    models.OPERATIONAL_CREDIT_SOURCE_SCHEDULE,
+                    str(schedule.id),
+                )
+                if credit is not None:
+                    credit.status = models.OPERATIONAL_CREDIT_STATUS_RELEASED
+                    db.add(credit)
             schedule.status = models.SCHEDULE_STATUS_EXPIRED
             schedule.expired_at = now
             schedule.last_error = "Expirado: envio interrumpido"
@@ -642,6 +787,15 @@ def cancel_schedule(
     schedule: models.ScheduledNotification,
     cancelled_at: datetime,
 ) -> models.ScheduledNotification:
+    if (schedule.category or "").strip().upper() == models.ALERT_CATEGORY_OPERATIONAL:
+        credit = get_operational_credit_by_source(
+            db,
+            models.OPERATIONAL_CREDIT_SOURCE_SCHEDULE,
+            str(schedule.id),
+        )
+        if credit is not None:
+            credit.status = models.OPERATIONAL_CREDIT_STATUS_RELEASED
+            db.add(credit)
     schedule.status = models.SCHEDULE_STATUS_CANCELLED
     schedule.sending_started_at = None
     schedule.cancelled_at = cancelled_at
@@ -664,6 +818,15 @@ def cancel_schedules_by_status(
     if not schedules:
         return 0
     for schedule in schedules:
+        if (schedule.category or "").strip().upper() == models.ALERT_CATEGORY_OPERATIONAL:
+            credit = get_operational_credit_by_source(
+                db,
+                models.OPERATIONAL_CREDIT_SOURCE_SCHEDULE,
+                str(schedule.id),
+            )
+            if credit is not None:
+                credit.status = models.OPERATIONAL_CREDIT_STATUS_RELEASED
+                db.add(credit)
         schedule.status = models.SCHEDULE_STATUS_CANCELLED
         schedule.cancelled_at = cancelled_at
         schedule.sending_started_at = None

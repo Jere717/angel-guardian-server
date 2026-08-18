@@ -13,7 +13,7 @@ import logging
 import requests
 import time
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Optional
 from sqlalchemy.orm import Session
 
@@ -47,6 +47,36 @@ class SyncService:
         self.endpoint_pending = f"{self.api_base_url}/api/angel_guardian/confirmations/pending"
         self.endpoint_acknowledge = f"{self.api_base_url}/api/angel_guardian/confirmations/acknowledge"
         self.endpoint_create = f"{self.api_base_url}/api/angel_guardian/confirmations"
+
+    def _has_messages_today(self, db: Session) -> bool:
+        db.expire_all()
+        local_now = datetime.now().astimezone()
+        local_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        local_end = local_start + timedelta(days=1)
+        utc_start = local_start.astimezone(timezone.utc)
+        utc_end = local_end.astimezone(timezone.utc)
+        return (
+            db.query(models.Message.id)
+            .filter(models.Message.created_at >= utc_start)
+            .filter(models.Message.created_at < utc_end)
+            .first()
+            is not None
+        )
+
+    def _sleep_without_hosting_poll(
+        self,
+        db: Session,
+        total_seconds: int,
+        check_interval_seconds: int = 10,
+    ) -> None:
+        remaining = max(1, int(total_seconds))
+        step = max(1, int(check_interval_seconds))
+        while self.running and remaining > 0:
+            nap = min(step, remaining)
+            time.sleep(nap)
+            remaining -= nap
+            if self._has_messages_today(db):
+                return
     
     def get_pending_confirmations(self) -> List[Dict]:
         """
@@ -285,6 +315,7 @@ class SyncService:
             max_iterations: Si se proporciona, se detiene después de N iteraciones
         """
         iteration = 0
+        idle_poll_interval_seconds = 3600
         while self.running:
             if max_iterations is not None and iteration >= max_iterations:
                 logger.info(f"Sync loop completó {iteration} iteraciones")
@@ -294,6 +325,14 @@ class SyncService:
             logger.debug(f"Sync loop iteración: {iteration}")
             
             try:
+                if not self._has_messages_today(db):
+                    logger.debug(
+                        "Sin alertas de hoy; se pausa el polling externo de confirmaciones por %ss",
+                        idle_poll_interval_seconds,
+                    )
+                    self._sleep_without_hosting_poll(db, idle_poll_interval_seconds)
+                    continue
+
                 # Obtener confirmaciones pendientes
                 confirmations = self.get_pending_confirmations()
                 
