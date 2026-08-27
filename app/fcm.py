@@ -104,3 +104,58 @@ def send_notification_to_topics(
         responses.append({"topic": topic, "message_id": response_id})
 
     return {"status": "success", "results": responses}
+
+
+def send_notification_to_token(
+    token: str,
+    title: str,
+    body: str,
+    message_id: str,
+    source: str,
+    credentials_path: str,
+    extra_data: dict | None = None,
+) -> dict:
+    if not token:
+        return {"status": "skipped", "detail": "No token provided"}
+
+    app = get_firebase_app(credentials_path)
+    messaging = get_messaging_module()
+
+    data_payload = {
+        "message_id": str(message_id),
+        "sent_time": "",
+        "sender_name": "",
+        "sender_role": "",
+        "category": "",
+        "title": str(title),
+        "message": str(body),
+    }
+    if extra_data:
+        for key, value in extra_data.items():
+            if value is None:
+                continue
+            data_payload[str(key)] = str(value)
+
+    # Asegurar que las llaves básicas siempre estén presentes como strings
+    for key in [
+        "message_id",
+        "sent_time",
+        "sender_name",
+        "sender_role",
+        "category",
+        "title",
+        "message",
+    ]:
+        if key not in data_payload:
+            data_payload[key] = ""
+        else:
+            data_payload[key] = str(data_payload[key])
+
+    message = messaging.Message(
+        data=data_payload,
+        token=token,
+        android=messaging.AndroidConfig(priority="high"),
+    )
+    response_id = messaging.send(message, app=app)
+
+    return {"status": "success", "message_id": response_id}

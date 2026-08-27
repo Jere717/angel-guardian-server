@@ -1,0 +1,86 @@
+import logging
+from datetime import timezone
+from sqlalchemy.orm import Session
+from app import crud, fcm, models, schemas, utils
+
+logger = logging.getLogger(__name__)
+
+class ActivationService:
+    @staticmethod
+    def _topic_for_role(role: str, settings) -> str:
+        normalized = (role or "").strip().lower()
+        if normalized == "estudiante": return settings.fcm_topic_students
+        if normalized == "personal": return settings.fcm_topic_staff
+        if normalized == "familiar": return settings.fcm_topic_families
+        return settings.fcm_topic_students
+
+    @staticmethod
+    def process_activation(db: Session, dni: str, code: str, device_uuid: str, fcm_token: str, role: str) -> dict:
+        """
+        Lógica centralizada para activar un dispositivo.
+        """
+        settings = utils.load_settings()
+        user = crud.get_user_by_dni(db, dni)
+
+        if not user:
+            return {"status": "error", "message": "Usuario no encontrado"}
+        if not user.active:
+            return {"status": "error", "message": "Cuenta inactiva"}
+
+        activation = crud.get_activation(db, user.id, code)
+        if not activation:
+            return {"status": "error", "message": "Código de activación inválido"}
+        if activation.used:
+            return {"status": "error", "message": "Código ya utilizado"}
+
+        expires_at = activation.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(timezone.utc)
+        if expires_at < utils.utcnow():
+            return {"status": "error", "message": "Código expirado"}
+
+        # FCM Logic
+        topics = [ActivationService._topic_for_role(user.role, settings)]
+        cleanup_topics = [settings.fcm_topic_students, settings.fcm_topic_staff, settings.fcm_topic_families]
+
+        try:
+            if settings.enable_fcm and fcm.is_available():
+                fcm.unsubscribe_token_from_topics(fcm_token, cleanup_topics, settings.firebase_credentials_path)
+                fcm.subscribe_token_to_topics(fcm_token, topics, settings.firebase_credentials_path)
+        except Exception as e:
+            logger.warning(f"Error en suscripción FCM durante activación: {e}")
+
+        try:
+            device, _ = crud.upsert_device_with_limit(db, user.id, device_uuid, fcm_token, settings.max_devices_per_user)
+            crud.mark_activation_used(db, activation)
+            crud.update_device_fcm_status(db, device_uuid, True, fcm_token=fcm_token)
+
+            # Sincronizar con hosting (actualiza fcm_state a 'active')
+            from app.services.status_sync import sync_user_status_to_hosting
+            sync_user_status_to_hosting(user, db, settings)
+
+            # Enviar mensaje FCM de confirmación a la app (DEDICADO SOLO AL TOKEN SOLICITANTE)
+            if settings.enable_fcm and fcm.is_available():
+                try:
+                    fcm.send_notification_to_token(
+                        title="¡Solicitud Aprobada!",
+                        body=f"En instantes se activará tu acceso, {user.first_name}.",
+                        message_id="ACT-SUCCESS-" + utils.generate_message_id(),
+                        source="server",
+                        token=fcm_token,
+                        credentials_path=settings.firebase_credentials_path,
+                        extra_data={
+                            "type": "ACTIVATION_SUCCESS",
+                            "category": "SYSTEM",
+                            "user_name": user.name,
+                            "user_role": user.role,
+                            "dni": user.dni
+                        }
+                    )
+                except Exception as e:
+                    logger.warning(f"No se pudo enviar notificación de éxito dedicada: {e}")
+
+            return {"status": "success", "device_id": device.id}
+        except Exception as e:
+            logger.exception("Error persistiendo dispositivo")
+            return {"status": "error", "message": str(e)}

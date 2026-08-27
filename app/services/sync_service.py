@@ -48,6 +48,10 @@ class SyncService:
         self.endpoint_acknowledge = f"{self.api_base_url}/api/angel_guardian/confirmations/acknowledge"
         self.endpoint_create = f"{self.api_base_url}/api/angel_guardian/confirmations"
 
+        # Nuevos endpoints para activaciones
+        self.endpoint_activations_pending = f"{self.api_base_url}/api/angel_guardian/activations/pending"
+        self.endpoint_activations_acknowledge = f"{self.api_base_url}/api/angel_guardian/activations/acknowledge"
+
     def _has_messages_today(self, db: Session) -> bool:
         db.expire_all()
         local_now = datetime.now().astimezone()
@@ -97,7 +101,7 @@ class SyncService:
             response = self.session.get(
                 self.endpoint_pending,
                 headers=self.headers,
-                timeout=5
+                timeout=15
             )
             response.raise_for_status()
             data = response.json()
@@ -118,7 +122,27 @@ class SyncService:
         except Exception as e:
             logger.warning(f"❌ Error GET pending: {str(e)}")
             return []
-    
+
+    def get_pending_activations(self) -> List[Dict]:
+        """Consulta activaciones híbridas pendientes en el hosting."""
+        try:
+            response = self.session.get(self.endpoint_activations_pending, headers=self.headers, timeout=15)
+            response.raise_for_status()
+            return response.json()
+        except Exception as e:
+            logger.warning(f"❌ Error GET activations: {str(e)}")
+            return []
+
+    def acknowledge_activations(self, activation_ids: List[str]) -> bool:
+        """Marca activaciones como procesadas en el hosting."""
+        if not activation_ids: return False
+        try:
+            self.session.post(self.endpoint_activations_acknowledge, json={"activation_ids": activation_ids}, headers=self.headers, timeout=15)
+            return True
+        except Exception as e:
+            logger.warning(f"❌ Error acknowledge activations: {str(e)}")
+            return False
+
     def acknowledge_confirmations(self, confirmation_ids: List[str]) -> bool:
         """
         POST /api/angel_guardian/confirmations/acknowledge
@@ -143,7 +167,7 @@ class SyncService:
             response = self.session.post(
                 self.endpoint_acknowledge,
                 json=payload,
-                timeout=5,
+                timeout=15,
                 headers=self.headers
             )
             response.raise_for_status()
@@ -197,7 +221,7 @@ class SyncService:
             response = self.session.post(
                 self.endpoint_create,
                 json=payload,
-                timeout=5,
+                timeout=15,
                 headers=self.headers
             )
             response.raise_for_status()
@@ -299,76 +323,65 @@ class SyncService:
         """Retorna timestamp actual en ISO 8601"""
         return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
     
-    def sync_loop(self, db: Session, poll_interval_seconds: int = 30, max_iterations: Optional[int] = None) -> None:
+    def sync_loop(self, db_factory: callable, poll_interval_seconds: int = 30, max_iterations: Optional[int] = None) -> None:
         """
         Bucle de sincronización.
-        
-        Cada poll_interval_seconds:
-        1. Consulta API por confirmaciones pendientes
-        2. Procesa cada una (vincula DNI con usuario local)
-        3. Confirma a API que las procesó
-        4. Limpia confirmaciones antiguas
-        
-        Args:
-            db: Sesión de BD
-            poll_interval_seconds: Segundos entre polls
-            max_iterations: Si se proporciona, se detiene después de N iteraciones
+        Cada ciclo abre y cierra su propia sesión de BD para evitar conexiones muertas.
         """
         iteration = 0
         idle_poll_interval_seconds = 3600
         while self.running:
             if max_iterations is not None and iteration >= max_iterations:
-                logger.info(f"Sync loop completó {iteration} iteraciones")
                 break
             
             iteration += 1
-            logger.debug(f"Sync loop iteración: {iteration}")
-            
-            try:
-                if not self._has_messages_today(db):
-                    logger.debug(
-                        "Sin alertas de hoy; se pausa el polling externo de confirmaciones por %ss",
-                        idle_poll_interval_seconds,
-                    )
-                    self._sleep_without_hosting_poll(db, idle_poll_interval_seconds)
-                    continue
 
-                # Obtener confirmaciones pendientes
-                confirmations = self.get_pending_confirmations()
-                
-                if confirmations:
-                    logger.info(f"Recibidas {len(confirmations)} confirmaciones")
-                    
-                    processed_ids = []
-                    
-                    for conf in confirmations:
-                        dni = conf.get("dni")
-                        message_id = conf.get("id_alerta")
-                        timestamp_str = conf.get("timestamp")
-                        method = conf.get("metodo", "HOSTING")
-                        conf_id = conf.get("id")
-                        
-                        if not dni or not message_id or not timestamp_str:
-                            logger.warning(f"Confirmación incompleta: {conf}")
-                            continue
-                        
-                        success, error = self.process_confirmation(
-                            db=db,
-                            dni=dni,
-                            message_id=message_id,
-                            timestamp_str=timestamp_str,
-                            communication_method=method,
+            # Abrimos sesión para esta iteración
+            db: Session = db_factory()
+            try:
+                # --- 1. PROCESAR ACTIVACIONES HÍBRIDAS (Radar Siempre Activo) ---
+                activations = self.get_pending_activations()
+                if activations:
+                    from app.services.activation_service import ActivationService
+                    processed_act_ids = []
+                    for act in activations:
+                        res = ActivationService.process_activation(
+                            db, act['dni'], act['code'], act['device_uuid'], act['fcm_token'], act['role']
                         )
+                        if res['status'] == 'success':
+                            processed_act_ids.append(act['id'])
+                            logger.info(f"✅ Activación híbrida exitosa para DNI: {act['dni']}")
+                        else:
+                            logger.warning(f"❌ Activación híbrida fallida ({act['dni']}): {res['message']}")
+                            processed_act_ids.append(act['id'])
+
+                    if processed_act_ids:
+                        self.acknowledge_activations(processed_act_ids)
+
+                # --- 2. PROCESAR CONFIRMACIONES DE LECTURA (Aquí sí ahorramos energía) ---
+                if self._has_messages_today(db):
+                    # Solo preguntamos por confirmaciones si hay alertas reales hoy
+                    confirmations = self.get_pending_confirmations()
+                    if confirmations:
+                        logger.info(f"Recibidas {len(confirmations)} confirmaciones")
+                        processed_ids = []
+                        for conf in confirmations:
+                            dni = conf.get("dni"); message_id = conf.get("id_alerta")
+                            timestamp_str = conf.get("timestamp"); method = conf.get("metodo", "HOSTING")
+                            conf_id = conf.get("id")
+
+                            if not dni or not message_id or not timestamp_str: continue
+
+                            success, error = self.process_confirmation(
+                                db=db, dni=dni, message_id=message_id,
+                                timestamp_str=timestamp_str, communication_method=method
+                            )
+                            if success and conf_id: processed_ids.append(conf_id)
                         
-                        if success and conf_id:
-                            processed_ids.append(conf_id)
-                    
-                    # Reconocer confirmaciones procesadas
-                    if processed_ids:
-                        self.acknowledge_confirmations(processed_ids)
+                        if processed_ids: self.acknowledge_confirmations(processed_ids)
                 else:
-                    logger.debug("Sin confirmaciones pendientes")
-                
+                    logger.debug("Sin alertas hoy; saltando radar de confirmaciones para ahorrar.")
+
                 # Limpiar confirmaciones antiguas (cada 100 iteraciones)
                 if iteration % 100 == 0:
                     try:
@@ -377,29 +390,25 @@ class SyncService:
                             logger.info(f"Se eliminaron {deleted} confirmaciones antiguas")
                     except Exception as e:
                         logger.warning(f"Error limpiando confirmaciones: {e}")
-                
-                # Esperar
-                time.sleep(poll_interval_seconds)
-                
+
             except KeyboardInterrupt:
                 logger.info("Sync loop interrumpido")
                 break
             except Exception as e:
                 logger.exception(f"Error en sync loop: {e}")
-                time.sleep(poll_interval_seconds)
+            finally:
+                db.close() # Cerramos sesión siempre al final del ciclo
+
+            time.sleep(poll_interval_seconds)
     
-    def start(self, db: Session, interval_seconds: int = 30):
+    def start(self, db_factory: callable, interval_seconds: int = 30):
         """
         Inicia el servicio en un thread daemon.
-        
-        Args:
-            db: Sesión de BD
-            interval_seconds: Intervalo de polling
         """
         self.running = True
         thread = threading.Thread(
             target=self.sync_loop,
-            args=(db, interval_seconds),
+            args=(db_factory, interval_seconds),
             daemon=True
         )
         thread.start()

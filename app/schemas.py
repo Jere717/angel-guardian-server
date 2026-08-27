@@ -63,6 +63,7 @@ class SendNotification(BaseModel):
     category: Optional[str] = Field(default=None, max_length=32)
     sender_name: Optional[str] = Field(default=None, alias="senderName", max_length=120)
     sender_role: Optional[str] = Field(default=None, alias="senderRole", max_length=80)
+    message_id: Optional[str] = Field(default=None, alias="messageId", min_length=4, max_length=40)
     topics: List[str] = Field(default_factory=list)
     send_lan: bool = Field(default=False, alias="sendLAN")
     send_fcm: Optional[bool] = Field(default=True, alias="sendFCM")

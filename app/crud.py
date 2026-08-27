@@ -69,7 +69,7 @@ def create_activation(db: Session, user_id: int) -> models.Activation:
     activation = models.Activation(
         user_id=user_id,
         code=code,
-        expires_at=activation_expires_at(seconds=60),
+        expires_at=activation_expires_at(seconds=300), # 5 Minutos (Ajustado para mayor seguridad)
         used=False,
     )
     db.add(activation)

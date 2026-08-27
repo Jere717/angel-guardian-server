@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import atexit
 import hashlib
 import logging
 import threading
@@ -86,6 +85,3 @@ def close_all_apps() -> None:
             continue
         except Exception as exc:  # pragma: no cover - defensive cleanup
             logger.debug("No se pudo cerrar Firebase App: %s", exc)
-
-
-atexit.register(close_all_apps)

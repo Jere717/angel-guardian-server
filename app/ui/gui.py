@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import socket
 import threading
 import tkinter as tk
 from datetime import datetime, timedelta
@@ -1791,14 +1792,18 @@ class AlertGui:
             headers["Content-Type"] = "application/json"
         request = Request(url, data=data, method=method, headers=headers)
         try:
-            with urlopen(request, timeout=6) as response:
+            with urlopen(request, timeout=20) as response:
                 body = response.read().decode("utf-8")
         except HTTPError as exc:
             raw = exc.read().decode("utf-8") if exc.fp else ""
             message = raw or str(exc)
             raise RuntimeError(message) from exc
         except URLError as exc:
+            if isinstance(exc.reason, socket.timeout):
+                raise RuntimeError("TIMEOUT_ERROR") from exc
             raise RuntimeError(f"No se pudo conectar a la API: {exc.reason}") from exc
+        except socket.timeout:
+            raise RuntimeError("TIMEOUT_ERROR")
 
         try:
             payload_json = json.loads(body) if body else {}
@@ -2143,11 +2148,13 @@ class AlertGui:
         lan_ports: list[int],
         send_lan: bool,
         send_fcm: bool,
+        message_id: str | None = None,
     ) -> dict:
         payload = {
             "title": title,
             "body": message,
             "message": message,
+            "message_id": message_id,
             "sendLAN": bool(send_lan),
             "sendFCM": bool(send_fcm),
         }
@@ -2209,11 +2216,23 @@ class AlertGui:
                 lan_ports=[port],
                 send_lan=send_lan,
                 send_fcm=send_fcm,
+                message_id=alert.event_id,
             )
             try:
                 results = self._send_alert_via_api(payload)
                 logging.getLogger(__name__).info("Resultado de envio (%s) [API]: %s", label, results)
             except Exception as exc:
+                if "TIMEOUT_ERROR" in str(exc):
+                    self._show_async_error(
+                        "Servidor saturado",
+                        "El servidor esta tardando demasiado en responder debido a la red. "
+                        "Es muy probable que la alerta ya haya sido enviada exitosamente.\n\n"
+                        "Por seguridad, no se realizara un reintento automatico para evitar duplicados. "
+                        "Verifique la pestaña de Actividad."
+                    )
+                    logging.getLogger(__name__).warning("Envio (%s): Timeout de API detectado. Se cancela fallback para evitar duplicados.", label)
+                    return
+
                 if OPERATIONAL_LIMIT_MESSAGE in str(exc) or OPERATIONAL_LIMIT_PREFIX in str(exc):
                     self._show_async_error("Límite diario", str(exc))
                     logging.getLogger(__name__).warning("Envio cancelado: %s", exc)
@@ -2276,11 +2295,23 @@ class AlertGui:
                 lan_ports=ports,
                 send_lan=send_lan,
                 send_fcm=send_fcm,
+                message_id=alert.event_id,
             )
             try:
                 results = self._send_alert_via_api(payload)
                 logging.getLogger(__name__).info("Resultado de envio (todos) [API]: %s", results)
             except Exception as exc:
+                if "TIMEOUT_ERROR" in str(exc):
+                    self._show_async_error(
+                        "Servidor saturado",
+                        "El servidor esta tardando demasiado en responder debido a la red. "
+                        "Es muy probable que la alerta ya haya sido enviada exitosamente.\n\n"
+                        "Por seguridad, no se realizara un reintento automatico para evitar duplicados. "
+                        "Verifique la pestaña de Actividad."
+                    )
+                    logging.getLogger(__name__).warning("Envio (todos): Timeout de API detectado. Se cancela fallback para evitar duplicados.")
+                    return
+
                 if OPERATIONAL_LIMIT_MESSAGE in str(exc) or OPERATIONAL_LIMIT_PREFIX in str(exc):
                     self._show_async_error("Límite diario", str(exc))
                     logging.getLogger(__name__).warning("Envio cancelado: %s", exc)
