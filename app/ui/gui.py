@@ -17,7 +17,7 @@ from app.logging_utils import configure_logging
 from app.models import AlertPayload, generate_event_id
 from app.services.fcm import FcmSender
 from app.ui.theme import apply_theme
-from app.utils import resolve_broadcast_address_with_source
+from app.utils import resolve_broadcast_address_with_source, get_ip_local
 
 TITLE_LIMIT = 38
 MESSAGE_BODY_LIMIT = 500
@@ -206,6 +206,9 @@ class AlertGui:
         activity_view = self._create_view("activity", scrollable=False, padding=18)
         self._build_activity_view(activity_view)
 
+        maps_view = self._create_view("maps", scrollable=False, padding=18)
+        self._build_maps_view(maps_view)
+
         self._show_view("home")
         self._bind_mousewheel()
 
@@ -215,6 +218,7 @@ class AlertGui:
             ("send", "Enviar"),
             ("schedule", "Programados"),
             ("readings", "Lecturas"),
+            ("maps", "Mapas"),
             ("config", "Configuracion"),
             ("activity", "Actividad"),
         ]
@@ -302,6 +306,7 @@ class AlertGui:
             ("Enviar alertas", "Crea y envia alertas LAN/FCM.", "send"),
             ("Programados", "Revisa y gestiona envios programados.", "schedule"),
             ("Lecturas", "Monitorea lecturas de alertas del dia.", "readings"),
+            ("Mapas y Geofencing", "Edita el predio y mira el mapa en vivo.", "maps"),
             ("Configuracion", "Ajusta LAN, FCM y API interna.", "config"),
             ("Actividad", "Consulta el log reciente.", "activity"),
         ]
@@ -360,6 +365,71 @@ class AlertGui:
         card = ttk.Frame(frame, padding=18, style="Panel.TFrame")
         card.pack(fill="both", expand=True)
         self._build_readings_dashboard(card)
+
+    def _build_maps_view(self, frame: ttk.Frame) -> None:
+        ttk.Label(frame, text="Escudo Geográfico y Monitoreo", style="PageTitle.TLabel").pack(anchor="w")
+        ttk.Label(
+            frame,
+            text="Herramientas web para la gestión de zonas y visualización táctica.",
+            style="PageMuted.TLabel",
+        ).pack(anchor="w", pady=(0, 20))
+
+        content = ttk.Frame(frame, style="Main.TFrame")
+        content.pack(fill="x")
+        content.columnconfigure(0, weight=1)
+        content.columnconfigure(1, weight=1)
+
+        # Card 1: Editor
+        editor_card = ttk.Frame(content, padding=20, style="Panel.TFrame")
+        editor_card.grid(row=0, column=0, padx=(0, 10), sticky="nsew")
+        ttk.Label(editor_card, text="Editor de Zonas", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(
+            editor_card,
+            text="Dibuja el perímetro de la escuela y define áreas internas (Patio, Comedor, etc.).",
+            style="Muted.TLabel",
+            wraplength=350,
+            justify="left",
+        ).pack(anchor="w", pady=(8, 16))
+        ttk.Button(
+            editor_card,
+            text="Abrir Editor de Mapa",
+            style="Accent.TButton",
+            command=self._open_map_editor,
+        ).pack(fill="x")
+
+        # Card 2: Live Map
+        live_card = ttk.Frame(content, padding=20, style="Panel.TFrame")
+        live_card.grid(row=0, column=1, padx=(10, 0), sticky="nsew")
+        ttk.Label(live_card, text="Monitor Táctico", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(
+            live_card,
+            text="Visualiza a los usuarios en tiempo real sobre el mapa durante una emergencia.",
+            style="Muted.TLabel",
+            wraplength=350,
+            justify="left",
+        ).pack(anchor="w", pady=(8, 16))
+        ttk.Button(
+            live_card,
+            text="Ver Mapa en Vivo",
+            style="Accent.TButton",
+            command=self._open_live_map,
+        ).pack(fill="x")
+
+        ttk.Label(
+            frame,
+            text="Nota: Se requiere conexión a la red local del servidor para acceder a estas herramientas.",
+            style="SubtleMuted.TLabel",
+        ).pack(anchor="w", pady=(20, 0))
+
+    def _open_map_editor(self) -> None:
+        import webbrowser
+        ip = get_ip_local() or "127.0.0.1"
+        webbrowser.open(f"http://{ip}:8000/static/map_editor.html")
+
+    def _open_live_map(self) -> None:
+        import webbrowser
+        ip = get_ip_local() or "127.0.0.1"
+        webbrowser.open(f"http://{ip}:8000/static/live_map.html")
 
     def _build_config_view(self, frame: ttk.Frame) -> None:
         card = ttk.Frame(frame, padding=18, style="Panel.TFrame")
@@ -671,6 +741,7 @@ class AlertGui:
         category_buttons.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(4, 0))
         category_buttons.columnconfigure(0, weight=1)
         category_buttons.columnconfigure(1, weight=1)
+        category_buttons.columnconfigure(2, weight=1)
         self._category_buttons = {
             "OPERATIONAL": ttk.Button(
                 category_buttons,
@@ -682,9 +753,15 @@ class AlertGui:
                 text="Emergencia",
                 command=lambda: self._set_alert_category("EMERGENCY"),
             ),
+            "SIMULACRO": ttk.Button(
+                category_buttons,
+                text="Simulacro",
+                command=lambda: self._set_alert_category("SIMULACRO"),
+            ),
         }
-        self._category_buttons["OPERATIONAL"].grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        self._category_buttons["EMERGENCY"].grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self._category_buttons["OPERATIONAL"].grid(row=0, column=0, sticky="ew", padx=(0, 2))
+        self._category_buttons["EMERGENCY"].grid(row=0, column=1, sticky="ew", padx=(2, 2))
+        self._category_buttons["SIMULACRO"].grid(row=0, column=2, sticky="ew", padx=(2, 0))
         self._operational_credits_label = ttk.Label(
             metadata_frame,
             text="Avisos operativos restantes hoy: -/9",
@@ -1563,7 +1640,7 @@ class AlertGui:
 
     def _set_alert_category(self, category: str) -> None:
         normalized = category.strip().upper()
-        if normalized not in {"OPERATIONAL", "EMERGENCY"}:
+        if normalized not in {"OPERATIONAL", "EMERGENCY", "SIMULACRO"}:
             normalized = "OPERATIONAL"
         self.alert_category_var.set(normalized)
         self._sync_category_buttons()
@@ -1575,15 +1652,18 @@ class AlertGui:
         for key, button in self._category_buttons.items():
             if key == "OPERATIONAL":
                 style = "OperationalActive.TButton" if key == active else "OperationalInactive.TButton"
-            else:
+            elif key == "EMERGENCY":
                 style = "EmergencyActive.TButton" if key == active else "EmergencyInactive.TButton"
+            else:
+                style = "SimulacroActive.TButton" if key == active else "SimulacroInactive.TButton"
             button.configure(style=style)
 
     def _show_category_info(self) -> None:
         messagebox.showinfo(
             "Categorías de alerta",
             "Aviso operativo: comunicaciones del día. Consume 1 de los 9 avisos operativos diarios.\n\n"
-            "Emergencia: situaciones críticas. No tiene límite diario.",
+            "Emergencia: situaciones críticas. No tiene límite diario.\n\n"
+            "Simulacro: entrenamiento preventivo. Posee audio y visuales diferenciados para no causar pánico.",
         )
 
     def _refresh_operational_credits(self) -> None:
@@ -2122,7 +2202,7 @@ class AlertGui:
 
     def _build_alert_metadata(self) -> dict:
         category = (self.alert_category_var.get() or "OPERATIONAL").strip().upper()
-        if category not in {"EMERGENCY", "OPERATIONAL"}:
+        if category not in {"EMERGENCY", "OPERATIONAL", "SIMULACRO"}:
             category = "OPERATIONAL"
             self.alert_category_var.set(category)
         sender_name = "Servidor Central"

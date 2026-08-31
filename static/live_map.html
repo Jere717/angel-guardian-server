@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Monitor Táctico - Ángel Guardián</title>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <style>
+        body { margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; background: #1a1a1a; color: white; overflow: hidden; }
+        #map { height: 100vh; width: 100%; background: #000; z-index: 1; }
+
+        .dashboard {
+            position: absolute; top: 20px; left: 20px; z-index: 100;
+            background: rgba(20, 20, 20, 0.95); padding: 25px; border-radius: 20px;
+            box-shadow: 0 15px 35px rgba(0,0,0,0.8); width: 330px; border: 1px solid #333;
+            backdrop-filter: blur(10px);
+        }
+        .header { border-bottom: 2px solid #2196F3; padding-bottom: 12px; margin-bottom: 20px; display: flex; align-items: center; gap: 12px; }
+        .title { font-weight: 900; font-size: 20px; color: #fff; letter-spacing: -0.5px; }
+
+        .section-label { font-size: 10px; color: #888; text-transform: uppercase; margin-bottom: 8px; font-weight: 800; letter-spacing: 1px; }
+        .select-alert, .search-box { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid #333; background: #111; color: white; margin-bottom: 18px; font-size: 13px; transition: border 0.3s; }
+        .select-alert:focus, .search-box:focus { border-color: #2196F3; outline: none; }
+
+        .stats-row { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 18px; background: rgba(76, 175, 80, 0.1); padding: 10px; border-radius: 12px; border: 1px solid rgba(76, 175, 80, 0.2); }
+        .user-count { font-size: 28px; font-weight: 900; color: #4CAF50; line-height: 1; }
+
+        .legend { font-size: 12px; background: rgba(255,255,255,0.03); padding: 15px; border-radius: 12px; border: 1px solid #222; }
+        .legend-item { display: flex; align-items: center; margin-bottom: 8px; font-weight: 600; }
+        .dot { width: 10px; height: 10px; border-radius: 50%; margin-right: 12px; }
+        .status-1 { background: #4CAF50; box-shadow: 0 0 10px #4CAF50; }
+        .status-2 { background: #FFC107; box-shadow: 0 0 10px #FFC107; }
+        .status-3 { background: #F44336; box-shadow: 0 0 10px #F44336; }
+
+        /* Pantalla de Login */
+        #loginScreen {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: #000; z-index: 10000; display: flex; justify-content: center; align-items: center;
+        }
+        .login-card {
+            background: #111; padding: 45px; border-radius: 24px; border: 1px solid #222;
+            width: 320px; text-align: center; box-shadow: 0 0 50px rgba(33, 150, 243, 0.1);
+        }
+        .btn-blue { background: #2196F3; color: white; border: none; font-weight: 800; padding: 14px; border-radius: 12px; cursor: pointer; width: 100%; margin-top: 15px; }
+        .login-input { width: 100%; padding: 14px; border-radius: 12px; border: 1px solid #333; background: #000; color: white; text-align: center; font-family: monospace; font-size: 18px; letter-spacing: 2px; }
+    </style>
+</head>
+<body>
+
+    <div id="loginScreen">
+        <div class="login-card">
+            <div style="font-size: 40px; margin-bottom: 20px;">🚨</div>
+            <h2 style="margin-bottom:10px;">Monitor Táctico</h2>
+            <p style="font-size:13px; color:#888; margin-bottom:30px;">Acceso Protegido por Token</p>
+            <input type="password" id="tokenInput" class="login-input" placeholder="••••••••" />
+            <button class="btn-blue" onclick="attemptLogin()">AUTENTICAR</button>
+            <div id="loginError" style="color:#F44336; font-size:11px; margin-top:15px; display:none; font-weight:bold;">Credenciales Incorrectas</div>
+        </div>
+    </div>
+
+    <div class="dashboard">
+        <div class="header">
+            <div style="background:#2196F3; color:white; padding:6px 10px; border-radius:8px; font-weight:900; font-size:12px;">EOC</div>
+            <div class="title">Centro de Comando</div>
+        </div>
+
+        <div class="section-label">Evento Activo</div>
+        <select id="alertSelector" class="select-alert" onchange="changeActiveAlert()"></select>
+
+        <div class="section-label">Localizar Personal</div>
+        <input type="text" id="search" class="search-box" placeholder="DNI o Nombre..." oninput="searchUser()" />
+
+        <div class="stats-row">
+            <span style="font-weight:700; color:#888;">CONTEO TÁCTICO:</span>
+            <span class="user-count" id="totalCount">0</span>
+        </div>
+
+        <div class="legend">
+            <div class="legend-item"><div class="dot status-1"></div> <span>NORMAL</span></div>
+            <div class="legend-item"><div class="dot status-2"></div> <span>AUXILIO</span></div>
+            <div class="legend-item"><div class="dot status-3"></div> <span>RIESGO CRÍTICO</span></div>
+        </div>
+
+        <button onclick="logout()" style="background:transparent; border:none; color:#555; font-size:10px; cursor:pointer; margin-top:15px; font-weight:bold;">SALIR DEL MONITOR</button>
+    </div>
+
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        const defaultCenter = [-42.0392062, -71.5653384];
+        const map = L.map('map', { zoomControl: false }).setView(defaultCenter, 18);
+
+        // Cambio a Esri Satellite para evitar errores de API Key de Carto (v5.6.1)
+        const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+            attribution: 'Esri, Maxar'
+        }).addTo(map);
+
+        L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+        let markers = {};
+        let allAlertsToday = [];
+        let selectedAlertId = "latest";
+        let AG_TOKEN = localStorage.getItem('ag_token') || '';
+
+        function attemptLogin() {
+            const val = document.getElementById('tokenInput').value;
+            if (val) { AG_TOKEN = val; init(); }
+        }
+
+        async function init() {
+            try {
+                const resp = await fetch('/api/v1/geo/zones', { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
+                if (resp.ok) {
+                    localStorage.setItem('ag_token', AG_TOKEN);
+                    document.getElementById('loginScreen').style.display = 'none';
+                    await loadZones(resp);
+                    updateLoop();
+                } else {
+                    document.getElementById('loginError').style.display = 'block';
+                }
+            } catch (e) { }
+        }
+
+        async function loadZones(initialResp) {
+            const data = await initialResp.json();
+            data.data.zones.forEach(z => {
+                const color = z.is_master_perimeter ? '#444' : '#2196F3';
+                L.geoJSON(z.coordinates, { style: { color: color, weight: 2, fillOpacity: 0.1, dashArray: z.is_master_perimeter ? '5, 5' : '0' }
+                }).addTo(map).bindTooltip(z.name, { permanent: true, direction: 'center', className: 'zone-label' });
+                if (z.is_master_perimeter) map.fitBounds(L.geoJSON(z.coordinates).getBounds());
+            });
+        }
+
+        async function updateLoop() {
+            try {
+                const resp = await fetch('/api/v1/dashboard/today-readings', { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
+                const data = await resp.json();
+                allAlertsToday = data.data.alerts;
+                updateSelectorUI();
+                let targetAlert = (selectedAlertId === "latest") ? allAlertsToday[0] : allAlertsToday.find(a => a.message_id === selectedAlertId);
+                if (targetAlert) processReadings(targetAlert.users);
+            } catch (e) { }
+            setTimeout(updateLoop, 5000);
+        }
+
+        function updateSelectorUI() {
+            const selector = document.getElementById('alertSelector');
+            if (selector.options.length !== (allAlertsToday.length + 1)) {
+                selector.innerHTML = '<option value="latest">-- ÚLTIMA ALERTA --</option>';
+                allAlertsToday.forEach(a => {
+                    const time = a.sent_at.split('T')[1].substring(0, 5);
+                    const opt = document.createElement('option'); opt.value = a.message_id; opt.text = `[${time}] ${a.title}`;
+                    if (a.message_id === selectedAlertId) opt.selected = true;
+                    selector.add(opt);
+                });
+            }
+        }
+
+        function changeActiveAlert() {
+            selectedAlertId = document.getElementById('alertSelector').value;
+            for (let id in markers) { map.removeLayer(markers[id]); }
+            markers = {};
+            updateLoop();
+        }
+
+        function processReadings(users) {
+            let currentUids = new Set(users.map(u => u.uid));
+            for (let uid in markers) { if (!currentUids.has(uid)) { map.removeLayer(markers[uid]); delete markers[uid]; } }
+            users.forEach(user => {
+                if (!user.location || !user.location.includes(',')) return;
+                const [lat, lon] = user.location.split(',').map(Number);
+                const status = user.status_code || 1;
+                const color = status === 1 ? '#4CAF50' : (status === 2 ? '#FFC107' : '#F44336');
+                if (markers[user.uid]) { markers[user.uid].setLatLng([lat, lon]); }
+                else {
+                    const marker = L.circleMarker([lat, lon], { radius: 10, fillColor: color, color: "#fff", weight: 2, opacity: 1, fillOpacity: 0.9 }).addTo(map);
+                    marker.bindPopup(`<b>${user.name}</b><br/>Ubicación: ${user.location_display}`);
+                    markers[user.uid] = marker;
+                }
+            });
+            document.getElementById('totalCount').innerText = users.filter(u => u.location).length;
+        }
+
+        function searchUser() {
+            const query = document.getElementById('search').value.toLowerCase();
+            if (!query) return;
+            const targetAlert = (selectedAlertId === "latest") ? allAlertsToday[0] : allAlertsToday.find(a => a.message_id === selectedAlertId);
+            const user = targetAlert.users.find(u => u.name.toLowerCase().includes(query) || u.dni.includes(query));
+            if (user && markers[user.uid]) { map.flyTo(markers[user.uid].getLatLng(), 20); markers[user.uid].openPopup(); }
+        }
+
+        function logout() { localStorage.removeItem('ag_token'); location.reload(); }
+
+        init();
+    </script>
+</body>
+</html>

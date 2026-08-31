@@ -23,7 +23,9 @@ from app.firebase_registry import close_all_apps
 from app.services.sync_service import SyncService
 from app.services.status_sync import sync_user_status_to_hosting, resolve_fcm_state, delete_user_from_hosting
 from app.services.activation_service import ActivationService
-from app.utils import api_response, get_ip_local, isoformat_z, load_settings, utcnow, validate_topics
+from app.services.location_analysis import LocationAnalysisService
+from app.utils import api_response, get_ip_local, isoformat_z, load_settings, utcnow, validate_topics, verify_password, hash_password
+from fastapi.staticfiles import StaticFiles
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,14 @@ _detected_ip = _detect_environment()
 settings = load_settings()
 engine = create_engine(settings.database_url, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
 
 app = FastAPI(title="Angel Guardian API", version="1.0.0")
 
@@ -128,7 +138,26 @@ def authenticate_request(authorization: str = Header(None, alias="Authorization"
 
     if not match:
         raise HTTPException(status_code=403, detail="Invalid token")
-    
+
+    return token
+
+
+def authenticate_web_admin(authorization: str = Header(None, alias="Authorization")) -> str:
+    """
+    Valida el token de administración web (Mapas/Dashboard).
+    Espera: "Bearer <token>" o solo <token>.
+    """
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Se requiere Token de Administración")
+
+    raw = authorization.strip()
+    parts = raw.split()
+    token = parts[1].strip() if (len(parts) >= 2 and parts[0].lower() == "bearer") else raw.strip()
+
+    configured = (settings.web_admin_token or "").strip()
+    if token != configured:
+        raise HTTPException(status_code=403, detail="Token de Administración inválido")
+
     return token
 
 
@@ -140,6 +169,37 @@ def authenticate_hosting_or_request(
     if configured_hosting_key and x_api_key and x_api_key.strip() == configured_hosting_key:
         return "hosting"
     return authenticate_request(authorization)
+
+
+def authenticate_gatillador(
+    authorization: str = Header(None, alias="Authorization"),
+    x_device_uuid: str | None = Header(None, alias="X-Device-UUID"),
+    db: Session = Depends(get_db),
+) -> models.User:
+    """
+    Valida que la petición venga de un Gatillador autorizado
+    y desde un dispositivo vinculado.
+    """
+    token = authenticate_request(authorization)
+    if not x_device_uuid:
+        raise HTTPException(status_code=400, detail="X-Device-UUID header requerido")
+
+    device = (
+        db.query(models.Device)
+        .filter(models.Device.device_uuid == x_device_uuid)
+        .one_or_none()
+    )
+    if not device:
+        raise HTTPException(status_code=403, detail="Dispositivo no registrado")
+
+    if not device.is_authorized_gatillador:
+        raise HTTPException(status_code=403, detail="Dispositivo no autorizado para disparar")
+
+    user = device.user
+    if not user or not user.active or not user.is_gatillador:
+        raise HTTPException(status_code=403, detail="Acceso denegado: usuario no es Gatillador")
+
+    return user
 
 _scheduler_thread: threading.Thread | None = None
 _scheduler_stop_event: threading.Event | None = None
@@ -288,13 +348,9 @@ class BeaconEchoResponder:
         sock.settimeout(1.0)
         try:
             sock.bind(("0.0.0.0", self.listen_port))
-        except PermissionError as exc:
-            logger.warning(
-                "No se pudo abrir UDP/%s para eco de descubrimiento: %s. "
-                "En Linux, los puertos menores a 1024 suelen requerir permisos elevados.",
-                self.listen_port,
-                exc,
-            )
+        except PermissionError:
+            # En Linux, los puertos menores a 1024 requieren root.
+            # No lo tratamos como error crítico para el testeo local.
             sock.close()
             return
         except OSError as exc:
@@ -340,7 +396,7 @@ def _topic_for_role(role: str) -> str:
         return settings.fcm_topic_students
     if normalized == "personal":
         return settings.fcm_topic_staff
-    if normalized == "familiar":
+    if normalized == "familia":
         return settings.fcm_topic_families
     return settings.fcm_topic_students
 
@@ -362,8 +418,8 @@ def _normalize_role_value(role: str | None) -> str | None:
         return "estudiante"
     if normalized == "personal":
         return "personal"
-    if normalized == "familiar":
-        return "familiar"
+    if normalized == "familia":
+        return "familia"
     return normalized
 
 
@@ -414,7 +470,7 @@ def _resolve_targets_for_delivery(topics: list[str], lan_ports: list[int]) -> li
     mapping = {
         "estudiante": (settings.fcm_topic_students, settings.lan_port_estudiante),
         "personal": (settings.fcm_topic_staff, settings.lan_port_personal),
-        "familiar": (settings.fcm_topic_families, settings.lan_port_familiar),
+        "familia": (settings.fcm_topic_families, settings.lan_port_familiar),
     }
     for role, (topic, port) in mapping.items():
         if topic in topics or port in lan_ports:
@@ -512,7 +568,7 @@ def _normalize_targets(targets: list[str]) -> list[str]:
         "estudiantes": "estudiantes",
         "estudiante": "estudiantes",
         "personal": "personal",
-        "familiar": "familiar",
+        "familiar": "familia",
     }
     unique: list[str] = []
     for target in targets or []:
@@ -557,7 +613,7 @@ def _resolve_gateway_channels(
     mapping = {
         "estudiantes": (settings.fcm_topic_students, settings.lan_port_estudiante),
         "personal": (settings.fcm_topic_staff, settings.lan_port_personal),
-        "familiar": (settings.fcm_topic_families, settings.lan_port_familiar),
+        "familia": (settings.fcm_topic_families, settings.lan_port_familiar),
     }
     topics: list[str] = []
     ports: list[int] = []
@@ -615,9 +671,10 @@ def _normalize_alert_metadata_values(
         "OPERATIONAL": "OPERATIONAL",
         "AVISO_HOY": "OPERATIONAL",
         "AVISO HOY": "OPERATIONAL",
+        "SIMULACRO": "SIMULACRO",
     }
     category = category_aliases.get(raw_category, raw_category)
-    if category and category not in {"EMERGENCY", "OPERATIONAL"}:
+    if category and category not in {"EMERGENCY", "OPERATIONAL", "SIMULACRO"}:
         raise HTTPException(status_code=400, detail=f"Categoria invalida: {category_value}")
 
     sender_name = (sender_name_value or "").strip()
@@ -1189,11 +1246,23 @@ def _stop_user_status_sync() -> None:
 
 def _ensure_schema_compatibility() -> None:
     statements = [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS uid VARCHAR(64) UNIQUE",
+        "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS uid VARCHAR(64)",
+        "ALTER TABLE reading_confirmations ALTER COLUMN dni DROP NOT NULL",
         "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS category VARCHAR(32)",
         "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS sender_name VARCHAR(120)",
         "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS sender_role VARCHAR(80)",
         "ALTER TABLE operational_alert_credits ADD COLUMN IF NOT EXISTS sender_key VARCHAR(240) NOT NULL DEFAULT 'unknown'",
         "ALTER TABLE operational_alert_credits ADD COLUMN IF NOT EXISTS sender_label VARCHAR(240) NOT NULL DEFAULT 'unknown'",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255)",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_gatillador BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE devices ADD COLUMN IF NOT EXISTS is_authorized_gatillador BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE reads ADD COLUMN IF NOT EXISTS status INTEGER",
+        "ALTER TABLE reads ADD COLUMN IF NOT EXISTS location VARCHAR(60)",
+        "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS status INTEGER",
+        "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS location VARCHAR(60)",
+        "CREATE TABLE IF NOT EXISTS geo_profiles (id SERIAL PRIMARY KEY, name VARCHAR(100) NOT NULL, is_active BOOLEAN DEFAULT FALSE, created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW())",
+        "ALTER TABLE school_zones ADD COLUMN IF NOT EXISTS profile_id INTEGER REFERENCES geo_profiles(id) ON DELETE CASCADE",
     ]
     try:
         with engine.begin() as connection:
@@ -1212,6 +1281,11 @@ def on_startup() -> None:
     _start_sync_service()
     _start_user_status_sync()
 
+# Montar archivos estáticos para el mapa
+static_dir = Path(__file__).resolve().parent.parent / "static"
+if static_dir.exists():
+    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
 
 @app.on_event("shutdown")
 def on_shutdown() -> None:
@@ -1220,14 +1294,6 @@ def on_shutdown() -> None:
     _stop_sync_service()
     _stop_user_status_sync()
     close_all_apps()
-
-
-def get_db() -> Generator[Session, None, None]:
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
 
 
 @app.exception_handler(HTTPException)
@@ -1300,17 +1366,21 @@ def get_operational_credits(
 
 @app.get("/api/v1/users/status")
 def get_user_status_v1(
-    dni: str,
+    uid: str | None = None,
     db: Session = Depends(get_db),
     token: str = Depends(authenticate_request),
 ) -> dict:
-    user = crud.get_user_by_dni(db, dni)
+    if not uid:
+        raise HTTPException(status_code=400, detail="UID requerido")
+
+    user = crud.get_user_by_uid(db, uid)
+
     if not user:
         return api_response(
             "not_found",
             "Usuario no encontrado",
             {
-                "dni": dni,
+                "uid": uid,
                 "active": False,
                 "role": None,
                 "fcm_state": "blocked",
@@ -1332,6 +1402,7 @@ def get_user_status_v1(
         "Estado de usuario",
         {
             "dni": user.dni,
+            "uid": user.uid,
             "active": bool(user.active),
             "role": user.role,
             "activated": activated,
@@ -1346,20 +1417,61 @@ def get_user_status_v1(
     )
 
 
+@app.post("/api/v1/gatillador/login")
+def gatillador_login(
+    payload: schemas.GatilladorLoginRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    user = crud.get_user_by_uid(db, payload.uid)
+    if not user or not user.is_gatillador:
+        logger.warning("Intento de login fallido (UID inexistente o no gatillador): %s", payload.uid)
+        raise HTTPException(status_code=401, detail="Credenciales invalidas")
+
+    if not verify_password(payload.password, user.password_hash):
+        logger.warning("Intento de login fallido (Password incorrecto): %s", user.name)
+        raise HTTPException(status_code=401, detail="Credenciales invalidas")
+
+    device = (
+        db.query(models.Device)
+        .filter(models.Device.user_id == user.id, models.Device.device_uuid == payload.device_uuid)
+        .one_or_none()
+    )
+
+    if not device:
+        logger.info("Login exitoso para %s pero dispositivo no vinculado: %s", user.name, payload.device_uuid)
+        return api_response(
+            "success",
+            "Login exitoso. Dispositivo pendiente de vinculación.",
+            {
+                "token": settings.trigger_auth_token,
+                "is_authorized": False,
+                "name": user.name,
+                "role": user.role,
+            },
+        )
+
+    logger.info("Login exitoso para Gatillador: %s (UUID: %s)", user.name, payload.device_uuid)
+    return api_response(
+        "success",
+        "Login exitoso",
+        {
+            "token": settings.trigger_auth_token,
+            "is_authorized": bool(device.is_authorized_gatillador),
+            "name": user.name,
+            "role": user.role,
+        },
+    )
+
+
 @app.post("/api/v1/trigger_alert")
 def trigger_alert(
     payload: schemas.TriggerAlertRequest,
     request: Request,
     db: Session = Depends(get_db),
-    token: str = Depends(authenticate_request),
+    gatillador: models.User = Depends(authenticate_gatillador),
 ) -> dict:
-    token = _extract_auth_token(request, payload)
-    token = _require_trigger_auth(token)
-    trigger_user = (
-        request.headers.get("x-trigger-user")
-        or request.headers.get("x-gatillador-user")
-        or token
-    )
+    trigger_user = gatillador.name
+    trigger_role = gatillador.role
 
     content = _trigger_alert_content(payload)
     event_id = content["event_id"]
@@ -1369,10 +1481,12 @@ def trigger_alert(
     title = content["title"]
     body = content["message"]
     message_id = content["message_id"]
+
+    # Forzamos que el emisor sea el Gatillador autenticado
     alert_metadata = _normalize_alert_metadata_values(
         content["category"],
-        content["sender_name"],
-        content["sender_role"],
+        trigger_user,
+        trigger_role,
     )
     if not title:
         raise HTTPException(status_code=400, detail="Titulo invalido")
@@ -1381,6 +1495,8 @@ def trigger_alert(
 
     targets = _normalize_targets(payload.targets)
     modes = _normalize_modes(payload.modes)
+
+    # NUEVO v3.1: Resolvemos canales pero respetamos si FCM está deshabilitado en esta ráfaga
     topics, lan_ports, send_lan, send_fcm = _resolve_gateway_channels(targets, modes)
 
     credit = None
@@ -1501,7 +1617,7 @@ def create_user(
     return api_response(
         "success",
         "Usuario creado",
-        {"user_id": user.id},
+        {"user_id": user.id, "uid": user.uid},
     )
 
 
@@ -1529,16 +1645,20 @@ def list_users(
             else None
         )
         fcm_last_error = latest_device["fcm_last_error"] if latest_device else None
+        is_authorized_gatillador = latest_device.get("is_authorized_gatillador") if latest_device else False
         items.append(
             {
                 "user_id": user.id,
                 "dni": user.dni,
+                "uid": user.uid,
                 "first_name": user.first_name,
                 "last_name": user.last_name,
                 "name": user.name,
                 "role": user.role,
                 "initial_grade": user.initial_grade,
                 "active": user.active,
+                "is_gatillador": user.is_gatillador,
+                "is_authorized_gatillador": is_authorized_gatillador,
                 "created_at": isoformat_z(user.created_at),
                 "activated": activated,
                 "device_count": device_count,
@@ -1583,15 +1703,24 @@ def update_user(
         force_grade = True
         initial_grade_param = None
 
+    if payload.is_gatillador is True and not user.is_gatillador:
+        # Contar gatilladores actuales
+        gat_count = db.query(models.User).filter(models.User.is_gatillador == True).count()
+        if gat_count >= 5:
+            raise HTTPException(status_code=400, detail="Límite máximo de 5 gatilladores alcanzado")
+
     updated = crud.update_user(
         db,
         user,
         dni=payload.dni,
+        uid=payload.uid,
         first_name=payload.first_name,
         last_name=payload.last_name,
         role=_normalize_role_value(payload.role.value) if payload.role else None,
         initial_grade=initial_grade_param,
         active=payload.active,
+        is_gatillador=payload.is_gatillador,
+        password=payload.password,
         force_grade=force_grade,
     )
     sync_user_status_to_hosting(updated, db, settings)
@@ -1606,6 +1735,7 @@ def update_user(
         {
             "user_id": updated.id,
             "dni": updated.dni,
+            "uid": updated.uid,
             "first_name": updated.first_name,
             "last_name": updated.last_name,
             "name": updated.name,
@@ -1636,8 +1766,8 @@ def delete_user(
     _sync_fcm_for_user(db, user, previous_active, previous_role)
     sync_user_status_to_hosting(user, db, settings)
 
-    # NUEVO: Borrado físico en la nube
-    delete_user_from_hosting(user.dni, settings)
+    # NUEVO: Borrado físico en la nube usando UID
+    delete_user_from_hosting(user.uid, settings)
 
     crud.delete_user(db, user)
     return api_response("success", "Usuario eliminado", {"user_id": user.id})
@@ -1659,7 +1789,7 @@ def create_activation(
     _ensure_activation_fcm_ready()
 
     activation = crud.create_activation(db, user_id)
-    qr_data = f"angelguardian://activate?dni={user.dni}&code={activation.code}"
+    qr_data = f"angelguardian://activate?dni={user.dni}&uid={user.uid}&code={activation.code}"
     return api_response(
         "success",
         "Codigo de activacion generado",
@@ -1695,12 +1825,15 @@ def get_user_status(
         {
             "user_id": user.id,
             "dni": user.dni,
+            "uid": user.uid,
             "first_name": user.first_name,
             "last_name": user.last_name,
             "name": user.name,
             "role": user.role,
             "initial_grade": user.initial_grade,
             "active": user.active,
+            "is_gatillador": user.is_gatillador,
+            "is_authorized_gatillador": device.is_authorized_gatillador if device else False,
             "created_at": isoformat_z(user.created_at),
             "activated": activated,
             "device_id": device.id if device else None,
@@ -1715,9 +1848,26 @@ def get_user_status(
 
 @app.post("/api/activate")
 def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(get_db), token: str = Depends(authenticate_request)) -> dict:
+    logger.info(f"DEBUG ACTIVACIÓN: Recibido uid='{payload.uid}', code='{payload.code}', device='{payload.device_uuid}'")
+
+    # Intentamos primero buscar por el identificador que nos mandó la App (ahora es el UID)
+    user = crud.get_user_by_uid(db, payload.uid)
+
+    if user:
+        logger.info(f"DEBUG ACTIVACIÓN: Usuario encontrado por UID: {user.name}")
+    else:
+        user = crud.get_user_by_dni(db, payload.uid)
+        if user:
+            logger.info(f"DEBUG ACTIVACIÓN: Usuario encontrado por DNI (fallback): {user.name}")
+        else:
+            logger.warning(f"DEBUG ACTIVACIÓN: Usuario NO ENCONTRADO para el ID '{payload.uid}'")
+            raise HTTPException(status_code=404, detail="Usuario no encontrado con ese Identificador")
+
     result = ActivationService.process_activation(
-        db, payload.dni, payload.code, payload.device_uuid, payload.fcm_token, "estudiante"
+        db, user.dni, payload.code, payload.device_uuid, payload.fcm_token, user.role
     )
+
+    logger.info(f"DEBUG ACTIVACIÓN: Resultado Service: {result['status']} - {result.get('message', 'OK')}")
 
     if result["status"] == "success":
         return api_response(
@@ -1725,7 +1875,8 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
             "Dispositivo activado",
             {
                 "device_id": result["device_id"],
-                "subscribed_topics": [], # Omitido por brevedad en sync
+                "uid": user.uid,
+                "subscribed_topics": [],
             },
         )
     else:
@@ -1760,6 +1911,28 @@ def update_fcm_status(
             "fcm_enabled": bool(device.fcm_enabled),
             "fcm_updated_at": isoformat_z(device.fcm_updated_at) if device.fcm_updated_at else None,
         },
+    )
+
+
+@app.patch("/api/devices/{device_id}/gatillador")
+def authorize_device_gatillador(
+    device_id: int,
+    authorized: bool = True,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
+    device = db.query(models.Device).filter(models.Device.id == device_id).one_or_none()
+    if not device:
+        raise HTTPException(status_code=404, detail="Dispositivo no encontrado")
+
+    device.is_authorized_gatillador = authorized
+    db.add(device)
+    db.commit()
+
+    return api_response(
+        "success",
+        "Autorización de dispositivo actualizada",
+        {"device_id": device_id, "is_authorized": authorized},
     )
 
 
@@ -2093,33 +2266,39 @@ async def receive_confirmation(
             )
         
         dni = body.dni
+        uid = body.uid
         message_id = body.id_alerta
         timestamp_str = body.timestamp
         method = body.metodo
+        status = body.status
+        location = body.location
 
         if debug_enabled:
             logger.info(
-                "CONFIRM DEBUG parsed dni=%s id_alerta=%s timestamp=%s metodo=%s",
+                "CONFIRM DEBUG parsed dni=%s uid=%s id_alerta=%s timestamp=%s metodo=%s status=%s location=%s",
                 dni,
+                uid,
                 message_id,
                 timestamp_str,
                 method,
+                status,
+                location,
             )
             log_path = os.getenv("AG_CONFIRM_DEBUG_FILE", "").strip() or "confirmations_debug.log"
             try:
                 with open(log_path, "a", encoding="utf-8") as fh:
                     fh.write(
                         f"[{datetime.now(timezone.utc).isoformat()}] "
-                        f"parsed dni={dni} id_alerta={message_id} timestamp={timestamp_str} metodo={method}\n"
+                        f"parsed dni={dni} uid={uid} id_alerta={message_id} timestamp={timestamp_str} metodo={method}\n"
                     )
             except Exception as file_exc:  # pragma: no cover - debug-only path
                 logger.warning("CONFIRM DEBUG no se pudo escribir archivo: %s", file_exc)
         
         # Validaciones básicas
-        if not dni or not message_id or not timestamp_str:
+        if not (dni or uid) or not message_id or not timestamp_str:
             raise HTTPException(
                 status_code=400,
-                detail="DNI, id_alerta y timestamp son requeridos",
+                detail="DNI/UID, id_alerta y timestamp son requeridos",
             )
         
         # Parsear timestamp
@@ -2134,8 +2313,13 @@ async def receive_confirmation(
             logger.warning("Timestamp inválido: %s", timestamp_str)
             timestamp = utcnow()
         
-        # Buscar usuario por DNI
-        user = crud.get_user_by_dni(db, dni)
+        # Buscar usuario
+        user = None
+        if uid:
+            user = crud.get_user_by_uid(db, uid)
+        if not user and dni:
+            user = crud.get_user_by_dni(db, dni)
+
         user_id = user.id if user else None
         
         # Crear confirmación
@@ -2143,9 +2327,12 @@ async def receive_confirmation(
             db=db,
             message_id=message_id,
             dni=dni,
+            uid=uid,
             timestamp=timestamp,
             communication_method=method,
             user_id=user_id,
+            status=status,
+            location=location,
         )
         
         # Procesar confirmación
@@ -2226,11 +2413,14 @@ def get_message_readers(
             {
                 "user_id": reader["user_id"],
                 "dni": reader["dni"],
+                "uid": reader["uid"],
                 "first_name": reader["first_name"] or "Desconocido",
                 "last_name": reader["last_name"] or "",
                 "full_name": f"{reader['first_name'] or ''} {reader['last_name'] or ''}".strip(),
                 "read_at": isoformat_z(reader["read_at"]),
                 "communication_method": reader["communication_method"],
+                "status": reader.get("status"),
+                "location": reader.get("location"),
             }
             for reader in readers
         ]
@@ -2276,10 +2466,13 @@ def get_pending_confirmations(
                 "id": conf.id,
                 "message_id": conf.message_id,
                 "dni": conf.dni,
+                "uid": conf.uid,
                 "user_id": conf.user_id,
                 "timestamp": isoformat_z(conf.timestamp),
                 "communication_method": conf.communication_method,
                 "received_at": isoformat_z(conf.received_at),
+                "status": conf.status,
+                "location": conf.location,
             }
             for conf in confirmations
         ]
@@ -2299,13 +2492,115 @@ def get_pending_confirmations(
 
 
 # ============================================================================
+# GEO-FENCING ENDPOINTS (v5.4 Multi-Perfil)
+# ============================================================================
+
+@app.get("/api/v1/geo/profiles")
+def get_geo_profiles(db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
+    profiles = db.query(models.GeoProfile).all()
+    return api_response("success", "Perfiles obtenidos", {"profiles": profiles})
+
+@app.post("/api/v1/geo/profiles")
+def create_geo_profile(payload: dict, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
+    name = payload.get("name", "Nuevo Mapa")
+    # Desactivar otros si este será activo
+    is_first = db.query(models.GeoProfile).count() == 0
+    profile = models.GeoProfile(name=name, is_active=is_first)
+    db.add(profile)
+    db.commit()
+    return api_response("success", "Perfil creado", {"id": profile.id})
+
+@app.post("/api/v1/geo/profiles/{profile_id}/activate")
+def activate_geo_profile(profile_id: int, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
+    db.query(models.GeoProfile).update({models.GeoProfile.is_active: False})
+    db.query(models.GeoProfile).filter(models.GeoProfile.id == profile_id).update({models.GeoProfile.is_active: True})
+    db.commit()
+    return api_response("success", "Perfil activado")
+
+@app.get("/api/v1/geo/zones")
+def get_school_zones(profile_id: int | None = None, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
+    if profile_id:
+        zones = db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == profile_id).all()
+    else:
+        # Por defecto devolver zonas del perfil activo
+        active = db.query(models.GeoProfile).filter(models.GeoProfile.is_active == True).first()
+        if not active: return api_response("success", "No hay perfil activo", {"zones": [], "profile_id": None})
+        zones = db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == active.id).all()
+        profile_id = active.id
+
+    return api_response("success", "Zonas obtenidas", {"zones": zones, "profile_id": profile_id})
+
+@app.post("/api/v1/geo/zones")
+def save_school_zone(payload: dict, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
+    name = payload.get("name")
+    is_master = payload.get("is_master", False)
+    coords = payload.get("coordinates")
+    profile_id = payload.get("profile_id")
+
+    if not profile_id:
+        active = db.query(models.GeoProfile).filter(models.GeoProfile.is_active == True).first()
+        if not active: raise HTTPException(status_code=400, detail="Cree un perfil primero")
+        profile_id = active.id
+
+    zone = models.SchoolZone(name=name, is_master_perimeter=is_master, coordinates=coords, profile_id=profile_id)
+    db.add(zone)
+    db.commit()
+    return api_response("success", "Zona guardada", {"id": zone.id})
+
+@app.delete("/api/v1/geo/zones/{zone_id}")
+def delete_school_zone(zone_id: int, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
+    zone = db.query(models.SchoolZone).filter(models.SchoolZone.id == zone_id).one_or_none()
+    if not zone: raise HTTPException(status_code=404, detail="Zona no encontrada")
+    db.delete(zone)
+    db.commit()
+    return api_response("success", "Zona eliminada")
+
+@app.get("/api/v1/geo/export")
+def export_geo_config(db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
+    zones = db.query(models.SchoolZone).all()
+    data = []
+    for z in zones:
+        data.append({
+            "name": z.name,
+            "is_master": z.is_master_perimeter,
+            "coordinates": z.coordinates
+        })
+    return api_response("success", "Configuración exportada", {"zones": data})
+
+@app.post("/api/v1/geo/import")
+def import_geo_config(payload: dict, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
+    # Payload: { "zones": [...] }
+    try:
+        zones_data = payload.get("zones", [])
+        # Limpiar actual
+        db.query(models.SchoolZone).delete()
+        for z_data in zones_data:
+            zone = models.SchoolZone(
+                name=z_data["name"],
+                is_master_perimeter=z_data["is_master"],
+                coordinates=z_data["coordinates"]
+            )
+            db.add(zone)
+        db.commit()
+        return api_response("success", "Mapa importado correctamente")
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Error al importar: {str(e)}")
+
+@app.delete("/api/v1/geo/clear")
+def clear_geo_config(db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
+    db.query(models.SchoolZone).delete()
+    db.commit()
+    return api_response("success", "Mapa borrado")
+
+# ============================================================================
 # DASHBOARD - ANÁLISIS DE LECTURAS DEL DÍA
 # ============================================================================
 
 @app.get("/api/v1/dashboard/today-readings")
 def get_today_readings(
     db: Session = Depends(get_db),
-    token: str = Depends(authenticate_request),
+    token: str = Depends(authenticate_web_admin),
 ) -> dict:
     """
     Endpoint para dashboard: Retorna alertas de hoy con estado de lecturas.
@@ -2317,7 +2612,7 @@ def get_today_readings(
         role_totals = {
             "estudiante": 0,
             "personal": 0,
-            "familiar": 0,
+            "familia": 0,
         }
         role_counts = (
             db.query(models.User.role, func.count(func.distinct(models.User.id)))
@@ -2378,7 +2673,7 @@ def get_today_readings(
             read_counts_by_role = {
                 "estudiante": 0,
                 "personal": 0,
-                "familiar": 0,
+                "familia": 0,
             }
             seen_users = set()
             for conf in confirmations:
@@ -2397,15 +2692,30 @@ def get_today_readings(
                 if normalized_role in read_counts_by_role:
                     read_counts_by_role[normalized_role] += 1
 
+                read_at_val = isoformat_z(conf.timestamp)
+
+                # Análisis de ubicación (v4.4)
+                location_display = "N/A"
+                if conf.location and "," in conf.location:
+                    try:
+                        lat, lon = map(float, conf.location.split(','))
+                        analysis = LocationAnalysisService.analyze_position(db, lat, lon)
+                        location_display = analysis["display"]
+                    except: pass
+
                 read_users.append({
                     "dni": user.dni or "N/A",
+                    "uid": user.uid or "N/A",
                     "name": user.name,
                     "first_name": user.first_name,
                     "last_name": user.last_name,
                     "role": user.role,
                     "grade": user.initial_grade,
-                    "read_at": isoformat_z(conf.timestamp),
+                    "read_at": read_at_val,
                     "method": conf.communication_method,
+                    "status_code": conf.status,
+                    "location": conf.location,
+                    "location_display": location_display,
                     "status": "✅ Leído"
                 })
             

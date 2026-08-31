@@ -43,14 +43,22 @@ class SyncService:
         if self.api_key:
             self.headers["X-API-Key"] = self.api_key
         
-        # Endpoints
-        self.endpoint_pending = f"{self.api_base_url}/api/angel_guardian/confirmations/pending"
-        self.endpoint_acknowledge = f"{self.api_base_url}/api/angel_guardian/confirmations/acknowledge"
-        self.endpoint_create = f"{self.api_base_url}/api/angel_guardian/confirmations"
+        # Lógica de Endpoints inteligente:
+        # Si la URL base ya apunta a una versión específica (ej: /api/angel_guardian_v2),
+        # usamos esa base directamente. Si no, usamos el path por defecto.
+        if "/api/" in self.api_base_url:
+            base = self.api_base_url
+        else:
+            base = f"{self.api_base_url}/api/angel_guardian_v2"
 
-        # Nuevos endpoints para activaciones
-        self.endpoint_activations_pending = f"{self.api_base_url}/api/angel_guardian/activations/pending"
-        self.endpoint_activations_acknowledge = f"{self.api_base_url}/api/angel_guardian/activations/acknowledge"
+        # Endpoints normalizados
+        self.endpoint_pending = f"{base}/confirmations/pending"
+        self.endpoint_acknowledge = f"{base}/confirmations/acknowledge"
+        self.endpoint_create = f"{base}/confirmations"
+        self.endpoint_activations_pending = f"{base}/activations/pending"
+        self.endpoint_activations_acknowledge = f"{base}/activations/acknowledge"
+        self.endpoint_alerts_pending = f"{base}/alerts/pending"
+        self.endpoint_alerts_acknowledge = f"{base}/alerts/acknowledge"
 
     def _has_messages_today(self, db: Session) -> bool:
         db.expire_all()
@@ -84,7 +92,7 @@ class SyncService:
     
     def get_pending_confirmations(self) -> List[Dict]:
         """
-        GET /api/angel_guardian/confirmations/pending
+        GET /api/angel_guardian_v2/confirmations/pending
         
         Obtiene confirmaciones sin procesar.
         
@@ -133,6 +141,16 @@ class SyncService:
             logger.warning(f"❌ Error GET activations: {str(e)}")
             return []
 
+    def get_pending_alerts(self) -> List[Dict]:
+        """Consulta alertas disparadas remotamente en el hosting."""
+        try:
+            response = self.session.get(self.endpoint_alerts_pending, headers=self.headers, timeout=15)
+            response.raise_for_status()
+            return response.json()
+        except Exception as e:
+            logger.warning(f"❌ Error GET alerts: {str(e)}")
+            return []
+
     def acknowledge_activations(self, activation_ids: List[str]) -> bool:
         """Marca activaciones como procesadas en el hosting."""
         if not activation_ids: return False
@@ -143,9 +161,19 @@ class SyncService:
             logger.warning(f"❌ Error acknowledge activations: {str(e)}")
             return False
 
+    def acknowledge_alerts(self, message_ids: List[str]) -> bool:
+        """Marca alertas como sincronizadas en el hosting."""
+        if not message_ids: return False
+        try:
+            self.session.post(self.endpoint_alerts_acknowledge, json={"message_ids": message_ids}, headers=self.headers, timeout=15)
+            return True
+        except Exception as e:
+            logger.warning(f"❌ Error acknowledge alerts: {str(e)}")
+            return False
+
     def acknowledge_confirmations(self, confirmation_ids: List[str]) -> bool:
         """
-        POST /api/angel_guardian/confirmations/acknowledge
+        POST /api/angel_guardian_v2/confirmations/acknowledge
         
         Marca confirmaciones como procesadas.
         
@@ -190,7 +218,7 @@ class SyncService:
         metodo: str = "FCM"
     ) -> Optional[str]:
         """
-        POST /api/angel_guardian/confirmations
+        POST /api/angel_guardian_v2/confirmations
         
         Crea nueva confirmación (si la app móvil la envía directamente).
         
@@ -239,15 +267,18 @@ class SyncService:
     def process_confirmation(
         self,
         db: Session,
-        dni: str,
+        dni: Optional[str],
         message_id: str,
         timestamp_str: str,
         communication_method: str,
+        status: Optional[int] = None,
+        location: Optional[str] = None,
+        uid: Optional[str] = None,
     ) -> tuple:
         """
         Procesa una confirmación de lectura del buzón.
         
-        1. Busca el usuario por DNI en la BD local
+        1. Busca el usuario por UID o DNI en la BD local
         2. Si existe, vincula la confirmación con el usuario
         3. Registra la confirmación en la tabla ReadingConfirmation
         4. Actualiza estadísticas
@@ -258,7 +289,10 @@ class SyncService:
             message_id: ID del mensaje/alerta
             timestamp_str: Timestamp ISO 8601 del momento de lectura
             communication_method: "LAN", "FCM" o "HOSTING"
-            
+            status: Código de estado (1, 2, 3)
+            location: Coordenadas "lat,long"
+            uid: UID del usuario (Nuevo estándar)
+
         Returns:
             Tupla (success, error_msg)
         """
@@ -275,8 +309,13 @@ class SyncService:
                 logger.warning(f"Timestamp inválido '{timestamp_str}': {e}")
                 timestamp = datetime.now(timezone.utc)
             
-            # Buscar usuario por DNI
-            user = crud.get_user_by_dni(db, dni)
+            # Buscar usuario (UID primero, luego DNI)
+            user = None
+            if uid:
+                user = crud.get_user_by_uid(db, uid)
+            if not user and dni:
+                user = crud.get_user_by_dni(db, dni)
+
             user_id = user.id if user else None
             
             # Crear confirmación
@@ -287,15 +326,18 @@ class SyncService:
                 timestamp=timestamp,
                 communication_method=communication_method,
                 user_id=user_id,
+                status=status,
+                location=location,
+                uid=uid
             )
             
             if user is None:
                 logger.warning(
-                    f"DNI {dni} no encontrado en BD local (mensaje: {message_id})"
+                    f"Usuario {uid or dni} no encontrado en BD local (mensaje: {message_id})"
                 )
             else:
                 logger.info(
-                    f"Confirmación procesada: {user.first_name} {user.last_name} ({dni}) leyó {message_id}"
+                    f"Confirmación procesada: {user.name} ({uid or dni}) leyó {message_id}"
                 )
             
             # Marcar como procesada
@@ -345,18 +387,53 @@ class SyncService:
                     from app.services.activation_service import ActivationService
                     processed_act_ids = []
                     for act in activations:
+                        # Usamos UID si existe, sino DNI
+                        identifier = act.get('uid') or act.get('dni')
+                        if not identifier:
+                            logger.warning("❌ Activación ignorada: falta UID y DNI en la solicitud.")
+                            processed_act_ids.append(act['id'])
+                            continue
+
                         res = ActivationService.process_activation(
-                            db, act['dni'], act['code'], act['device_uuid'], act['fcm_token'], act['role']
+                            db, identifier, act['code'], act['device_uuid'], act['fcm_token'], act['role']
                         )
                         if res['status'] == 'success':
                             processed_act_ids.append(act['id'])
-                            logger.info(f"✅ Activación híbrida exitosa para DNI: {act['dni']}")
+                            logger.info(f"✅ Activación híbrida exitosa para ID: {identifier}")
                         else:
-                            logger.warning(f"❌ Activación híbrida fallida ({act['dni']}): {res['message']}")
+                            logger.warning(f"❌ Activación híbrida fallida ({identifier}): {res['message']}")
                             processed_act_ids.append(act['id'])
 
                     if processed_act_ids:
                         self.acknowledge_activations(processed_act_ids)
+
+                # --- 1.5 PROCESAR ALERTAS REMOTAS (Sincronización Bidireccional) ---
+                remote_alerts = self.get_pending_alerts()
+                if remote_alerts:
+                    synced_alert_ids = []
+                    for ra in remote_alerts:
+                        msg_id = ra.get('message_id')
+                        if not msg_id: continue
+
+                        # Verificar si ya existe en local
+                        existing = db.query(models.Message).filter(models.Message.message_id == msg_id).first()
+                        if not existing:
+                            # Crear el mensaje localmente
+                            new_msg = models.Message(
+                                message_id=msg_id,
+                                title=ra.get('title', 'Alerta Remota'),
+                                body=ra.get('body', ''),
+                                source='CLOUD_RELAY',
+                                created_at=datetime.fromisoformat(ra.get('created_at').replace('Z', '+00:00')) if ra.get('created_at') else datetime.now(timezone.utc)
+                            )
+                            db.add(new_msg)
+                            logger.info(f"📥 Sincronizada alerta remota: {msg_id}")
+
+                        synced_alert_ids.append(msg_id)
+
+                    if synced_alert_ids:
+                        db.commit()
+                        self.acknowledge_alerts(synced_alert_ids)
 
                 # --- 2. PROCESAR CONFIRMACIONES DE LECTURA (Aquí sí ahorramos energía) ---
                 if self._has_messages_today(db):
@@ -366,15 +443,17 @@ class SyncService:
                         logger.info(f"Recibidas {len(confirmations)} confirmaciones")
                         processed_ids = []
                         for conf in confirmations:
-                            dni = conf.get("dni"); message_id = conf.get("id_alerta")
+                            dni = conf.get("dni"); uid = conf.get("uid"); message_id = conf.get("id_alerta")
                             timestamp_str = conf.get("timestamp"); method = conf.get("metodo", "HOSTING")
+                            status = conf.get("status"); location = conf.get("location")
                             conf_id = conf.get("id")
 
-                            if not dni or not message_id or not timestamp_str: continue
+                            if not (dni or uid) or not message_id or not timestamp_str: continue
 
                             success, error = self.process_confirmation(
                                 db=db, dni=dni, message_id=message_id,
-                                timestamp_str=timestamp_str, communication_method=method
+                                timestamp_str=timestamp_str, communication_method=method,
+                                status=status, location=location, uid=uid
                             )
                             if success and conf_id: processed_ids.append(conf_id)
                         

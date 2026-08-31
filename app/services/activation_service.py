@@ -11,16 +11,23 @@ class ActivationService:
         normalized = (role or "").strip().lower()
         if normalized == "estudiante": return settings.fcm_topic_students
         if normalized == "personal": return settings.fcm_topic_staff
-        if normalized == "familiar": return settings.fcm_topic_families
+        if normalized == "familia": return settings.fcm_topic_families
         return settings.fcm_topic_students
 
     @staticmethod
-    def process_activation(db: Session, dni: str, code: str, device_uuid: str, fcm_token: str, role: str) -> dict:
+    def process_activation(db: Session, identifier: str, code: str, device_uuid: str, fcm_token: str, role: str) -> dict:
         """
         Lógica centralizada para activar un dispositivo.
+        Soporta DNI o UID como identifier.
         """
         settings = utils.load_settings()
-        user = crud.get_user_by_dni(db, dni)
+
+        # Primero intentamos por UID (Nuevo estándar)
+        user = crud.get_user_by_uid(db, identifier)
+
+        # Fallback a DNI
+        if not user:
+            user = crud.get_user_by_dni(db, identifier)
 
         if not user:
             return {"status": "error", "message": "Usuario no encontrado"}
@@ -71,10 +78,11 @@ class ActivationService:
                         credentials_path=settings.firebase_credentials_path,
                         extra_data={
                             "type": "ACTIVATION_SUCCESS",
-                            "category": "SYSTEM",
+                            "category": "SISTEMA",
                             "user_name": user.name,
                             "user_role": user.role,
-                            "dni": user.dni
+                            "dni": user.dni,
+                            "uid": user.uid
                         }
                     )
                 except Exception as e:

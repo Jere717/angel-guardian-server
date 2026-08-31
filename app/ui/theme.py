@@ -98,6 +98,9 @@ def apply_theme(style: ttk.Style, root: tk.Tk) -> tuple[dict, dict]:
         "emergency": "#DC2626",
         "emergency_dark": "#B91C1C",
         "emergency_soft": "#FEE2E2",
+        "simulacro": "#9C27B0",
+        "simulacro_dark": "#7B1FA2",
+        "simulacro_soft": "#F3E5F5",
         "log_bg": "#0F172A",
         "log_fg": "#E5EDF7",
         "tooltip_bg": "#FFFFFF",
@@ -425,6 +428,33 @@ def apply_theme(style: ttk.Style, root: tk.Tk) -> tuple[dict, dict]:
         "EmergencyInactive.TButton",
         background=[("active", "#FECACA"), ("!active", colors["emergency_soft"])],
         foreground=[("active", colors["emergency_dark"]), ("!active", colors["emergency_dark"])],
+    )
+
+    style.configure(
+        "SimulacroActive.TButton",
+        background=colors["simulacro"],
+        foreground="#FFFFFF",
+        font=fonts["body_bold"],
+        padding=(12, 10),
+        borderwidth=0,
+    )
+    style.map(
+        "SimulacroActive.TButton",
+        background=[("active", colors["simulacro_dark"]), ("!active", colors["simulacro"])],
+        foreground=[("active", "#FFFFFF"), ("!active", "#FFFFFF")],
+    )
+    style.configure(
+        "SimulacroInactive.TButton",
+        background=colors["simulacro_soft"],
+        foreground=colors["simulacro_dark"],
+        font=fonts["body_bold"],
+        padding=(12, 10),
+        borderwidth=0,
+    )
+    style.map(
+        "SimulacroInactive.TButton",
+        background=[("active", "#E1BEE7"), ("!active", colors["simulacro_soft"])],
+        foreground=[("active", colors["simulacro_dark"]), ("!active", colors["simulacro_dark"])],
     )
 
     style.configure("Inset.TFrame", background=colors["card_alt"], relief="flat", borderwidth=0)

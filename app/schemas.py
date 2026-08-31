@@ -9,11 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field
 class UserRole(str, Enum):
     estudiante = "estudiante"
     personal = "personal"
-    familiar = "familiar"
+    familiar = "familia"
 
 
 class UserCreate(BaseModel):
     dni: str = Field(..., min_length=6, max_length=32)
+    uid: Optional[str] = Field(default=None, max_length=64)
     first_name: str = Field(..., min_length=1, max_length=80)
     last_name: str = Field(..., min_length=1, max_length=80)
     role: UserRole
@@ -22,15 +23,19 @@ class UserCreate(BaseModel):
 
 class UserUpdate(BaseModel):
     dni: Optional[str] = Field(default=None, min_length=6, max_length=32)
+    uid: Optional[str] = Field(default=None, max_length=64)
     first_name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     last_name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     role: Optional[UserRole] = None
     initial_grade: Optional[int] = Field(default=None, ge=1, le=7)
     active: Optional[bool] = None
+    is_gatillador: Optional[bool] = None
+    password: Optional[str] = Field(default=None, min_length=4)
 
 
 class UserCreated(BaseModel):
     user_id: int
+    uid: str
 
 
 class ActivationCreated(BaseModel):
@@ -39,7 +44,7 @@ class ActivationCreated(BaseModel):
 
 
 class ActivationRequest(BaseModel):
-    dni: str = Field(..., min_length=6, max_length=32)
+    uid: str = Field(..., min_length=4, max_length=120)  # Solo UID
     code: str = Field(..., min_length=4, max_length=32)
     device_uuid: str = Field(..., min_length=4, max_length=120)
     fcm_token: str = Field(..., min_length=6, max_length=512)
@@ -47,6 +52,7 @@ class ActivationRequest(BaseModel):
 
 class ActivationResult(BaseModel):
     device_id: int
+    uid: str
     subscribed_topics: List[str]
 
 
@@ -135,10 +141,13 @@ class ConfirmationPayloadHeader(BaseModel):
 
 class ConfirmationPayloadBody(BaseModel):
     """Payload del protocolo de confirmación de lectura"""
-    dni: str = Field(..., min_length=6, max_length=32)
+    dni: Optional[str] = Field(default=None, min_length=6, max_length=32)
+    uid: Optional[str] = Field(default=None, max_length=64)
     id_alerta: str = Field(..., min_length=1, max_length=40, alias="idAlerta")
     timestamp: str = Field(...)
     metodo: str = Field(default="FCM")  # FCM, LAN, HOSTING
+    status: Optional[int] = Field(default=None)
+    location: Optional[str] = Field(default=None, max_length=60)
     model_config = ConfigDict(populate_by_name=True)
 
 
@@ -148,12 +157,29 @@ class ReadingConfirmationRequest(BaseModel):
     payload: ConfirmationPayloadBody
 
 
+class GatilladorLoginRequest(BaseModel):
+    uid: str = Field(..., min_length=4, max_length=64)
+    password: str = Field(..., min_length=4)
+    device_uuid: str = Field(..., min_length=4, max_length=120)
+
+
+class GatilladorLoginResponse(BaseModel):
+    status: str
+    token: str
+    is_authorized: bool
+    name: str
+    role: str
+
+
 class ReadingConfirmationDTO(BaseModel):
     """DTO para una confirmación de lectura procesada"""
     id: int
     message_id: str
-    dni: str
+    dni: Optional[str]
+    uid: Optional[str]
     user_id: Optional[int]
+    status: Optional[int]
+    location: Optional[str]
     timestamp: datetime
     communication_method: str
     received_at: datetime
@@ -165,10 +191,13 @@ class UserReadInfo(BaseModel):
     """Información de un usuario que leyó una alerta"""
     user_id: int
     dni: str
+    uid: Optional[str]
     first_name: str
     last_name: str
     read_at: datetime
     communication_method: str
+    status: Optional[int] = None
+    location: Optional[str] = None
 
 
 class MessageReadersResponse(BaseModel):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
+import uuid
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -17,10 +18,14 @@ def create_user(
     last_name: str,
     role: str,
     initial_grade: Optional[int],
+    uid: Optional[str] = None,
 ) -> models.User:
     full_name = f"{first_name} {last_name}".strip()
+    if not uid:
+        uid = str(uuid.uuid4())
     user = models.User(
         dni=dni,
+        uid=uid,
         first_name=first_name,
         last_name=last_name,
         name=full_name,
@@ -40,6 +45,10 @@ def get_user(db: Session, user_id: int) -> Optional[models.User]:
 
 def get_user_by_dni(db: Session, dni: str) -> Optional[models.User]:
     return db.query(models.User).filter(models.User.dni == dni).one_or_none()
+
+
+def get_user_by_uid(db: Session, uid: str) -> Optional[models.User]:
+    return db.query(models.User).filter(models.User.uid == uid).one_or_none()
 
 
 def get_user_by_device_uuid(db: Session, device_uuid: str) -> Optional[models.User]:
@@ -146,6 +155,7 @@ def get_user_device_snapshot(db: Session, user_ids: list[int]) -> dict[int, dict
             models.Device.id.label("device_id"),
             models.Device.activated_at.label("activated_at"),
             models.Device.fcm_enabled.label("fcm_enabled"),
+            models.Device.is_authorized_gatillador.label("is_authorized_gatillador"),
             models.Device.fcm_updated_at.label("fcm_updated_at"),
             models.Device.fcm_last_error.label("fcm_last_error"),
             func.row_number()
@@ -182,6 +192,7 @@ def get_user_device_snapshot(db: Session, user_ids: list[int]) -> dict[int, dict
             "id": row.device_id,
             "activated_at": row.activated_at,
             "fcm_enabled": row.fcm_enabled,
+            "is_authorized_gatillador": row.is_authorized_gatillador,
             "fcm_updated_at": row.fcm_updated_at,
             "fcm_last_error": row.fcm_last_error,
         }
@@ -413,8 +424,8 @@ def get_users_by_ids_or_dnis(
     )
 
 
-def record_read(db: Session, user_id: int, message_id: str) -> models.Read:
-    record = models.Read(user_id=user_id, message_id=message_id)
+def record_read(db: Session, user_id: int, message_id: str, status: int | None = None, location: str | None = None) -> models.Read:
+    record = models.Read(user_id=user_id, message_id=message_id, status=status, location=location)
     db.add(record)
     db.commit()
     db.refresh(record)
@@ -432,15 +443,20 @@ def update_user(
     db: Session,
     user: models.User,
     dni: Optional[str] = None,
+    uid: Optional[str] = None,
     first_name: Optional[str] = None,
     last_name: Optional[str] = None,
     role: Optional[str] = None,
     initial_grade: Optional[int] = None,
     active: Optional[bool] = None,
+    is_gatillador: Optional[bool] = None,
+    password: Optional[str] = None,
     force_grade: bool = False,
 ) -> models.User:
     if dni is not None:
         user.dni = dni
+    if uid is not None:
+        user.uid = uid
     if first_name is not None:
         user.first_name = first_name
     if last_name is not None:
@@ -451,6 +467,11 @@ def update_user(
         user.initial_grade = initial_grade
     if active is not None:
         user.active = active
+    if is_gatillador is not None:
+        user.is_gatillador = is_gatillador
+    if password is not None:
+        from app.utils import hash_password
+        user.password_hash = hash_password(password)
 
     if first_name is not None or last_name is not None:
         fname = first_name if first_name is not None else user.first_name or ""
@@ -843,22 +864,28 @@ def cancel_schedules_by_status(
 def create_reading_confirmation(
     db: Session,
     message_id: str,
-    dni: str,
+    dni: Optional[str],
     timestamp: datetime,
     communication_method: str,
     user_id: Optional[int] = None,
+    uid: Optional[str] = None,
+    status: Optional[int] = None,
+    location: Optional[str] = None,
 ) -> models.ReadingConfirmation:
     """
     Crea una nueva confirmación de lectura desde el "buzón".
     
-    La confirmación vinculará el DNI recibido con el user_id si existe en BD.
+    La confirmación vinculará el DNI o UID recibido con el user_id si existe en BD.
     """
     confirmation = models.ReadingConfirmation(
         message_id=message_id,
         dni=dni,
+        uid=uid,
         user_id=user_id,
         timestamp=timestamp,
         communication_method=communication_method,
+        status=status,
+        location=location,
         processed=False,
     )
     db.add(confirmation)
@@ -874,7 +901,10 @@ def create_reading_confirmation(
             db.query(models.ReadingConfirmation)
             .filter(
                 models.ReadingConfirmation.message_id == message_id,
-                models.ReadingConfirmation.dni == dni,
+                or_(
+                    models.ReadingConfirmation.dni == dni if dni else False,
+                    models.ReadingConfirmation.uid == uid if uid else False
+                )
             )
             .one_or_none()
         )
@@ -996,10 +1026,13 @@ def get_message_readers_with_details(
             reader_info = {
                 "user_id": conf.user_id,
                 "dni": conf.dni,
+                "uid": conf.uid,
                 "first_name": None,
                 "last_name": None,
                 "read_at": conf.timestamp,
                 "communication_method": conf.communication_method,
+                "status": conf.status,
+                "location": conf.location,
             }
             if conf.user:
                 reader_info["first_name"] = conf.user.first_name

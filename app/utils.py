@@ -8,8 +8,10 @@ import logging
 import os
 import random
 import re
+import secrets
 import string
 import sys
+import hashlib
 from typing import Optional, Tuple
 import socket
 import struct
@@ -59,6 +61,7 @@ class Settings:
     low_resource_mode: bool
     default_source: str
     trigger_auth_token: str
+    web_admin_token: str
     schedule_poll_seconds: int
     schedule_grace_seconds: int
     schedule_max_batch: int
@@ -169,6 +172,11 @@ def load_settings() -> Settings:
         or os.getenv("GATILLADOR_AUTH_TOKEN")
         or data.get("trigger_auth_token", "")
     )
+    web_admin_token = (
+        os.getenv("WEB_ADMIN_TOKEN")
+        or data.get("web_admin_token")
+        or trigger_auth_token
+    )
 
     schedule_poll_seconds = int(
         os.getenv(
@@ -242,6 +250,7 @@ def load_settings() -> Settings:
         low_resource_mode=low_resource_mode,
         default_source=str(default_source),
         trigger_auth_token=str(trigger_auth_token),
+        web_admin_token=str(web_admin_token),
         schedule_poll_seconds=max(1, int(schedule_poll_seconds)),
         schedule_grace_seconds=max(0, int(schedule_grace_seconds)),
         schedule_max_batch=max(1, int(schedule_max_batch)),
@@ -301,6 +310,25 @@ def api_response(status: str, message: str, data: Optional[dict] = None) -> dict
     if data is not None:
         payload["data"] = data
     return payload
+
+
+def hash_password(password: str) -> str:
+    """Genera un hash seguro para contraseñas."""
+    salt = secrets.token_hex(16)
+    phash = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 100000)
+    return f"{salt}${phash.hex()}"
+
+
+def verify_password(password: str, hashed_password: str | None) -> bool:
+    """Verifica una contraseña contra su hash."""
+    if not hashed_password or '$' not in hashed_password:
+        return False
+    try:
+        salt, phash = hashed_password.split('$')
+        new_phash = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 100000)
+        return new_phash.hex() == phash
+    except Exception:
+        return False
 
 
 def _ioctl_get_ipv4(sock: socket.socket, ifname: str, request: int) -> Optional[str]:

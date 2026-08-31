@@ -7,3 +7,6 @@ firebase-admin
 auto-py-to-exe
 psutil
 requests
+shapely
+aiofiles
+pillow

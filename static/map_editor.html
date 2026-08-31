@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Configuración de Escudo - Ángel Guardián</title>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css" />
+    <style>
+        body { margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; display: flex; height: 100vh; background: #f0f2f5; }
+        #map { flex-grow: 1; height: 100%; z-index: 1; }
+        .sidebar {
+            width: 380px; background: white; padding: 25px; box-shadow: 4px 0 15px rgba(0,0,0,0.05);
+            z-index: 100; overflow-y: auto; display: flex; flex-direction: column;
+        }
+        h2 { margin-top: 0; font-size: 22px; color: #1a73e8; font-weight: 800; letter-spacing: -0.5px; }
+        .section-title { font-weight: 700; margin-top: 25px; font-size: 11px; color: #5f6368; text-transform: uppercase; letter-spacing: 1px; border-bottom: 1px solid #f1f3f4; padding-bottom: 8px; margin-bottom: 10px; }
+
+        input, select, button { width: 100%; margin-top: 8px; margin-bottom: 8px; padding: 12px; border-radius: 8px; border: 1px solid #dee2e6; box-sizing: border-box; font-size: 14px; }
+        .btn-blue { background: #1a73e8; color: white; border: none; font-weight: 700; cursor: pointer; transition: all 0.2s; }
+        .btn-blue:hover { background: #1765cc; transform: translateY(-1px); box-shadow: 0 4px 12px rgba(26,115,232,0.3); }
+        .btn-green { background: #34a853; color: white; border: none; font-weight: 700; cursor: pointer; }
+        .btn-outline { background: white; color: #1a73e8; border: 2px solid #e8f0fe; font-weight: 700; cursor: pointer; }
+        .btn-outline:hover { background: #f8fbff; border-color: #1a73e8; }
+
+        .zone-item { background: #f8f9fa; border-radius: 8px; padding: 12px; margin-bottom: 8px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; border: 1px solid #f1f3f4; cursor: pointer; }
+        .zone-item:hover { border-color: #1a73e8; background: #f1f3f4; }
+        .delete-btn { width: auto; background: #fee2e2; color: #dc2626; border: none; padding: 6px 10px; cursor: pointer; border-radius: 6px; font-size: 11px; font-weight: 700; margin-left: 5px; }
+        .delete-btn:hover { background: #fecaca; }
+
+        /* Pantalla de Login */
+        #loginScreen {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: linear-gradient(135deg, #1a73e8 0%, #0d47a1 100%);
+            z-index: 10000; display: flex; justify-content: center; align-items: center;
+        }
+        .login-card {
+            background: white; padding: 40px; border-radius: 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.3);
+            width: 320px; text-align: center;
+        }
+
+        #vertexEditor { background: #f8f9fa; padding: 10px; border-radius: 8px; border: 1px dashed #dadce0; margin-top: 10px; }
+        .vertex-row { display: flex; gap: 5px; margin-bottom: 5px; }
+        .vertex-row input { margin: 0; font-size: 10px; padding: 4px; }
+    </style>
+</head>
+<body>
+
+    <div id="loginScreen" style="display:none;">
+        <div class="login-card">
+            <div style="font-size: 40px; margin-bottom: 15px;">🛡️</div>
+            <h3>Ángel Guardián</h3>
+            <p>Ingrese el Token de Seguridad para gestionar el Escudo Geográfico.</p>
+            <input type="password" id="tokenInput" placeholder="••••••••" onkeyup="if(event.key==='Enter') attemptLogin()"/>
+            <button class="btn-blue" onclick="attemptLogin()">INICIAR SESIÓN</button>
+            <div id="loginError" style="color:#dc2626; font-size:11px; margin-top:10px; display:none;">Token inválido.</div>
+        </div>
+    </div>
+
+    <div class="sidebar">
+        <div style="display:flex; align-items:center; gap:10px; margin-bottom:20px;">
+            <div style="background:#1a73e8; color:white; padding:8px; border-radius:10px; font-weight:900;">AG</div>
+            <h2>Configurador</h2>
+        </div>
+
+        <div class="section-title">Mapa Activo</div>
+        <select id="profileSelector" onchange="switchProfile(this.value)"></select>
+        <button class="btn-outline" onclick="createNewProfile()">+ CREAR NUEVO MAPA</button>
+
+        <div id="editorPanel" style="display:none;">
+            <div class="section-title" id="editorTitle">Nueva Capa</div>
+            <input type="hidden" id="editingId" value="" />
+            <input type="text" id="zoneName" placeholder="Nombre (ej: Patio, Aula 1)" />
+            <select id="zoneType">
+                <option value="true">🛡️ PREDIO MAESTRO</option>
+                <option value="false">📍 ZONA INTERNA</option>
+            </select>
+
+            <div id="vertexEditor" style="display:none;">
+                <div style="font-size:10px; font-weight:bold; color:#555;">AJUSTE DE PUNTOS</div>
+                <div id="vertexList"></div>
+                <button class="btn-outline" style="font-size:10px; padding:5px;" onclick="applyManualCoords()">Refrescar Dibujo</button>
+            </div>
+
+            <button id="btnSaveZone" class="btn-blue" onclick="saveCurrentShape()">💾 GUARDAR EN MAPA</button>
+            <button id="btnCancelEdit" class="btn-outline" style="display:none;" onclick="cancelEditing()">CANCELAR EDICIÓN</button>
+
+            <div class="section-title">Estructura de Capas</div>
+            <div id="zoneList"></div>
+        </div>
+
+        <div class="section-title">Herramientas</div>
+        <button class="btn-outline" onclick="exportMap()" style="font-size:12px;">📥 EXPORTAR .JSON</button>
+        <button class="btn-outline" onclick="logout()" style="font-size:12px; color:#6b7280; border-color:#f3f4f6; margin-top:10px;">CERRAR SESIÓN</button>
+    </div>
+
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
+    <script>
+        const defaultCenter = [-42.0392062, -71.5653384]; // Agro-717
+        const map = L.map('map', { zoomControl: false }).setView(defaultCenter, 18);
+
+        L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}').addTo(map);
+        L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+        const drawnItems = new L.FeatureGroup();
+        map.addLayer(drawnItems);
+
+        const drawControl = new L.Control.Draw({
+            draw: { polygon: true, rectangle: true, circle: false, marker: false, circlemarker: false, polyline: false },
+            edit: { featureGroup: drawnItems }
+        });
+        map.addControl(drawControl);
+
+        let currentLayer = null;
+        let selectedProfileId = null;
+        let AG_TOKEN = localStorage.getItem('ag_token') || '';
+        let zonesData = [];
+
+        async function init() {
+            if (!AG_TOKEN) {
+                document.getElementById('loginScreen').style.display = 'flex';
+                return;
+            }
+            await loadProfiles();
+        }
+
+        function attemptLogin() {
+            const val = document.getElementById('tokenInput').value;
+            if (val) { AG_TOKEN = val; loadProfiles(); }
+        }
+
+        async function loadProfiles() {
+            try {
+                const resp = await fetch('/api/v1/geo/profiles', { headers: {'Authorization': 'Bearer ' + AG_TOKEN} });
+                if (resp.ok) {
+                    localStorage.setItem('ag_token', AG_TOKEN);
+                    document.getElementById('loginScreen').style.display = 'none';
+                    const data = await resp.json();
+                    const selector = document.getElementById('profileSelector');
+                    selector.innerHTML = '';
+                    data.data.profiles.forEach(p => {
+                        const opt = document.createElement('option');
+                        opt.value = p.id;
+                        opt.text = p.name + (p.is_active ? ' (ACTIVO)' : '');
+                        if (p.is_active) { opt.selected = true; selectedProfileId = p.id; }
+                        selector.add(opt);
+                    });
+                    if (selectedProfileId) loadZones(selectedProfileId);
+                } else {
+                    document.getElementById('loginScreen').style.display = 'flex';
+                    document.getElementById('loginError').style.display = 'block';
+                }
+            } catch (e) { alert("Error de conexión"); }
+        }
+
+        async function createNewProfile() {
+            const name = prompt("Nombre del nuevo mapa:");
+            if (!name) return;
+            await fetch('/api/v1/geo/profiles', {
+                method: 'POST', headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + AG_TOKEN},
+                body: JSON.stringify({name: name})
+            });
+            location.reload();
+        }
+
+        async function switchProfile(id) {
+            selectedProfileId = id;
+            if (confirm("¿Activar este mapa como oficial?")) {
+                await fetch(`/api/v1/geo/profiles/${id}/activate`, {
+                    method: 'POST', headers: {'Authorization': 'Bearer ' + AG_TOKEN}
+                });
+            }
+            cancelEditing();
+            loadZones(id);
+        }
+
+        async function loadZones(profileId) {
+            document.getElementById('editorPanel').style.display = 'block';
+            drawnItems.clearLayers();
+            const resp = await fetch(`/api/v1/geo/zones?profile_id=${profileId}`, { headers: {'Authorization': 'Bearer ' + AG_TOKEN} });
+            const data = await resp.json();
+            zonesData = data.data.zones;
+            const list = document.getElementById('zoneList');
+            list.innerHTML = '';
+
+            zonesData.forEach(z => {
+                const color = z.is_master_perimeter ? '#ea4335' : '#1a73e8';
+                const layer = L.geoJSON(z.coordinates, { style: { color: color, fillOpacity: 0.15 } });
+                layer.addTo(map).bindPopup(`<b>${z.name}</b>`);
+
+                const item = document.createElement('div');
+                item.className = 'zone-item';
+                item.innerHTML = `<span>${z.name} ${z.is_master_perimeter ? '(M)' : ''}</span>
+                                  <div>
+                                    <button class="delete-btn" style="background:#e8f0fe; color:#1a73e8" onclick="editExistingZone(${z.id}); event.stopPropagation();">EDITAR</button>
+                                    <button class="delete-btn" onclick="deleteZone(${z.id}); event.stopPropagation();">BORRAR</button>
+                                  </div>`;
+                item.onclick = () => { map.fitBounds(layer.getBounds()); };
+                list.appendChild(item);
+            });
+
+            const master = zonesData.find(z => z.is_master_perimeter);
+            if (master) map.fitBounds(L.geoJSON(master.coordinates).getBounds());
+        }
+
+        function editExistingZone(id) {
+            const zone = zonesData.find(z => z.id === id);
+            if (!zone) return;
+
+            cancelEditing();
+
+            document.getElementById('editorTitle').innerText = "Editando: " + zone.name;
+            document.getElementById('editingId').value = zone.id;
+            document.getElementById('zoneName').value = zone.name;
+            document.getElementById('zoneType').value = zone.is_master_perimeter.toString();
+            document.getElementById('btnSaveZone').innerText = "💾 ACTUALIZAR CAPA";
+            document.getElementById('btnCancelEdit').style.display = "block";
+
+            // Convertir GeoJSON a Layer de Leaflet para poder editarlo
+            const tempLayer = L.geoJSON(zone.coordinates).getLayers()[0];
+            currentLayer = tempLayer;
+            drawnItems.addLayer(currentLayer);
+            updateVertexEditor();
+            map.fitBounds(currentLayer.getBounds());
+        }
+
+        function cancelEditing() {
+            document.getElementById('editorTitle').innerText = "Nueva Capa";
+            document.getElementById('editingId').value = "";
+            document.getElementById('zoneName').value = "";
+            document.getElementById('btnSaveZone').innerText = "💾 GUARDAR EN MAPA";
+            document.getElementById('btnCancelEdit').style.display = "none";
+            drawnItems.clearLayers();
+            currentLayer = null;
+            document.getElementById('vertexEditor').style.display = 'none';
+        }
+
+        map.on(L.Draw.Event.CREATED, (e) => {
+            if (currentLayer) drawnItems.removeLayer(currentLayer);
+            currentLayer = e.layer;
+            drawnItems.addLayer(currentLayer);
+            updateVertexEditor();
+        });
+
+        function updateVertexEditor() {
+            const list = document.getElementById('vertexList');
+            const container = document.getElementById('vertexEditor');
+            list.innerHTML = '';
+            if (!currentLayer) { container.style.display = 'none'; return; }
+            container.style.display = 'block';
+
+            const latlngs = currentLayer.getLatLngs()[0];
+            latlngs.forEach((ll, i) => {
+                const row = document.createElement('div');
+                row.className = 'vertex-row';
+                row.innerHTML = `<input type="text" value="${ll.lat.toFixed(7)}"> <input type="text" value="${ll.lng.toFixed(7)}">`;
+                list.appendChild(row);
+            });
+        }
+
+        function applyManualCoords() {
+            if (!currentLayer) return;
+            const rows = document.getElementById('vertexList').querySelectorAll('.vertex-row');
+            const newLatLngs = [];
+            rows.forEach(row => {
+                const inputs = row.querySelectorAll('input');
+                newLatLngs.push([parseFloat(inputs[0].value), parseFloat(inputs[1].value)]);
+            });
+            currentLayer.setLatLngs(newLatLngs);
+            map.fitBounds(currentLayer.getBounds());
+        }
+
+        async function saveCurrentShape() {
+            if (!currentLayer) return alert("Dibuja o selecciona un área primero");
+            const name = document.getElementById('zoneName').value;
+            if (!name) return alert("Ingresa un nombre");
+
+            const editingId = document.getElementById('editingId').value;
+
+            const payload = {
+                id: editingId || null,
+                name: name,
+                is_master: document.getElementById('zoneType').value === 'true',
+                coordinates: currentLayer.toGeoJSON().geometry,
+                profile_id: selectedProfileId
+            };
+
+            // Si estamos editando, borramos la vieja para reemplazarla (v5.6 logic simplificada)
+            if (editingId) {
+                await fetch(`/api/v1/geo/zones/${editingId}`, { method: 'DELETE', headers: {'Authorization': 'Bearer ' + AG_TOKEN} });
+            }
+
+            const resp = await fetch('/api/v1/geo/zones', {
+                method: 'POST', headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + AG_TOKEN},
+                body: JSON.stringify(payload)
+            });
+
+            if (resp.ok) {
+                alert(editingId ? "Capa actualizada" : "Capa guardada");
+                cancelEditing();
+                loadZones(selectedProfileId);
+            }
+        }
+
+        async function deleteZone(id) {
+            if (!confirm("¿Borrar esta capa definitivamente?")) return;
+            await fetch(`/api/v1/geo/zones/${id}`, { method: 'DELETE', headers: {'Authorization': 'Bearer ' + AG_TOKEN} });
+            loadZones(selectedProfileId);
+        }
+
+        async function exportMap() {
+            const resp = await fetch('/api/v1/geo/export', { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
+            const data = await resp.json();
+            const blob = new Blob([JSON.stringify(data.data)], { type: 'application/json' });
+            const url = window.URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url; a.download = 'mapa_717.json'; a.click();
+        }
+
+        function logout() { localStorage.removeItem('ag_token'); location.reload(); }
+
+        init();
+    </script>
+</body>
+</html>

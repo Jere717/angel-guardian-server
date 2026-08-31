@@ -29,7 +29,12 @@ def sync_user_status_to_hosting(
     device = crud.get_latest_device(db, user.id)
     fcm_state = resolve_fcm_state(user, device, settings)
     base_url = settings.hosting_base_url.rstrip("/")
-    endpoint = f"{base_url}/api/angel_guardian/users/status"
+    # Lógica de Endpoint inteligente
+    if "/api/" in base_url:
+        endpoint = f"{base_url}/users/status"
+    else:
+        endpoint = f"{base_url}/api/angel_guardian_v2/users/status"
+
     headers = {"Content-Type": "application/json"}
     if settings.hosting_api_key:
         headers["X-API-Key"] = settings.hosting_api_key
@@ -37,13 +42,15 @@ def sync_user_status_to_hosting(
     fcm_state = resolve_fcm_state(user, device, settings)
 
     payload = {
-        "dni": user.dni,
+        "uid": user.uid,
         "role": user.role,
         "first_name": user.first_name,
         "last_name": user.last_name,
         "device_id": device.id if device else None,
         "active": bool(user.active),
         "fcm_state": fcm_state,
+        "is_gatillador": bool(user.is_gatillador),
+        "password_hash": user.password_hash if user.is_gatillador else None,
     }
     try:
         client = session or requests
@@ -62,12 +69,16 @@ def sync_user_status_to_hosting(
             logger.warning("Hosting user status sync error: %s", exc)
         return False
 
-def delete_user_from_hosting(dni: str, settings) -> bool:
-    """Borra un usuario de la nube."""
+def delete_user_from_hosting(uid: str, settings) -> bool:
+    """Borra un usuario de la nube usando su UID."""
     if not settings.hosting_sync_enabled or not settings.hosting_base_url: return True
     try:
         base_url = settings.hosting_base_url.rstrip("/")
-        endpoint = f"{base_url}/api/angel_guardian/users/status?dni={dni}"
+        if "/api/" in base_url:
+            endpoint = f"{base_url}/users/status?uid={uid}"
+        else:
+            endpoint = f"{base_url}/api/angel_guardian_v2/users/status?uid={uid}"
+
         headers = {"X-API-Key": settings.hosting_api_key} if settings.hosting_api_key else {}
         response = requests.delete(endpoint, headers=headers, timeout=15)
         return response.status_code < 400

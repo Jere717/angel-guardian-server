@@ -21,6 +21,7 @@
   "low_resource_mode": false,
   "default_source": "server",
   "trigger_auth_token": "b39c097ad66041d7b3bbccb7b90dde5795ee1c1ffd77cd6a6c100b7569511a1f",
+  "web_admin_token": "adminEscuela717",
   "hosting_base_url": "https://agrotecnica717.edu.ar",
   "hosting_api_key": "angel_guardian_api_717",
   "hosting_sync_interval_seconds": 30,
