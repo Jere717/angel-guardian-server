@@ -18,7 +18,7 @@ class UserCreate(BaseModel):
     first_name: str = Field(..., min_length=1, max_length=80)
     last_name: str = Field(..., min_length=1, max_length=80)
     role: UserRole
-    initial_grade: Optional[int] = Field(default=None, ge=1, le=7)
+    initial_grade: Optional[str] = Field(default=None, max_length=3)
 
 
 class UserUpdate(BaseModel):
@@ -27,7 +27,7 @@ class UserUpdate(BaseModel):
     first_name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     last_name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     role: Optional[UserRole] = None
-    initial_grade: Optional[int] = Field(default=None, ge=1, le=7)
+    initial_grade: Optional[str] = Field(default=None, max_length=3)
     active: Optional[bool] = None
     is_gatillador: Optional[bool] = None
     password: Optional[str] = Field(default=None, min_length=4)
@@ -47,6 +47,7 @@ class ActivationRequest(BaseModel):
     uid: str = Field(..., min_length=4, max_length=120)  # Solo UID
     code: str = Field(..., min_length=4, max_length=32)
     device_uuid: str = Field(..., min_length=4, max_length=120)
+    device_name: Optional[str] = Field(default=None, max_length=100)
     fcm_token: str = Field(..., min_length=6, max_length=512)
 
 
@@ -110,6 +111,10 @@ class TriggerAlertRequest(BaseModel):
 class ReadRequest(BaseModel):
     device_uuid: str = Field(..., min_length=4, max_length=120)
     message_id: str = Field(..., min_length=4, max_length=40)
+    status: Optional[int] = Field(default=None)
+    location: Optional[str] = Field(default=None, max_length=60)
+    sector: Optional[str] = Field(default=None, max_length=30)
+    estudiantes_cargo: Optional[int] = Field(default=None)
 
 
 class ReadResult(BaseModel):
@@ -148,6 +153,8 @@ class ConfirmationPayloadBody(BaseModel):
     metodo: str = Field(default="FCM")  # FCM, LAN, HOSTING
     status: Optional[int] = Field(default=None)
     location: Optional[str] = Field(default=None, max_length=60)
+    sector: Optional[str] = Field(default=None, max_length=30)
+    estudiantes_cargo: Optional[int] = Field(default=None)
     model_config = ConfigDict(populate_by_name=True)
 
 
@@ -161,6 +168,7 @@ class GatilladorLoginRequest(BaseModel):
     uid: str = Field(..., min_length=4, max_length=64)
     password: str = Field(..., min_length=4)
     device_uuid: str = Field(..., min_length=4, max_length=120)
+    device_name: Optional[str] = Field(default=None, max_length=100)
 
 
 class GatilladorLoginResponse(BaseModel):
@@ -169,6 +177,15 @@ class GatilladorLoginResponse(BaseModel):
     is_authorized: bool
     name: str
     role: str
+
+class DeviceDTO(BaseModel):
+    id: int
+    device_uuid: str
+    device_name: Optional[str]
+    activated_at: datetime
+    is_authorized_gatillador: bool
+    fcm_enabled: Optional[bool]
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ReadingConfirmationDTO(BaseModel):
@@ -180,6 +197,8 @@ class ReadingConfirmationDTO(BaseModel):
     user_id: Optional[int]
     status: Optional[int]
     location: Optional[str]
+    sector: Optional[str]
+    estudiantes_cargo: Optional[int]
     timestamp: datetime
     communication_method: str
     received_at: datetime
@@ -198,6 +217,8 @@ class UserReadInfo(BaseModel):
     communication_method: str
     status: Optional[int] = None
     location: Optional[str] = None
+    sector: Optional[str] = None
+    estudiantes_cargo: Optional[int] = None
 
 
 class MessageReadersResponse(BaseModel):

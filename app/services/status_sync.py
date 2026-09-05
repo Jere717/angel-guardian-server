@@ -46,6 +46,7 @@ def sync_user_status_to_hosting(
         "role": user.role,
         "first_name": user.first_name,
         "last_name": user.last_name,
+        "initial_grade": user.initial_grade,
         "device_id": device.id if device else None,
         "active": bool(user.active),
         "fcm_state": fcm_state,
@@ -63,11 +64,50 @@ def sync_user_status_to_hosting(
                     response.text.strip() or "sin detalle",
                 )
             return False
+
+        # NUEVO: Sincronizar todos los dispositivos de este usuario
+        sync_user_devices_to_hosting(user, db, settings, session=session)
+
         return True
     except Exception as exc:
         if log_errors:
             logger.warning("Hosting user status sync error: %s", exc)
         return False
+
+def sync_user_devices_to_hosting(user: models.User, db: Session, settings, session=None) -> None:
+    """Sincroniza la lista de dispositivos del usuario con la nube."""
+    if not settings.hosting_sync_enabled or not settings.hosting_base_url: return
+
+    devices = db.query(models.Device).filter(models.Device.user_id == user.id).all()
+    base_url = settings.hosting_base_url.rstrip("/")
+    endpoint = f"{base_url}/devices/status" if "/api/" in base_url else f"{base_url}/api/angel_guardian_v2/devices/status"
+
+    headers = {"Content-Type": "application/json"}
+    if settings.hosting_api_key: headers["X-API-Key"] = settings.hosting_api_key
+
+    client = session or requests
+    for d in devices:
+        payload = {
+            "uid": user.uid,
+            "device_uuid": d.device_uuid,
+            "device_name": d.device_name,
+            "active": True, # Si está en local, está activo
+            "is_authorized": d.is_authorized_gatillador
+        }
+        try:
+            client.post(endpoint, json=payload, headers=headers, timeout=5)
+        except Exception: pass
+
+def delete_device_from_hosting(device_uuid: str, settings) -> bool:
+    """Borra un dispositivo específico de la nube."""
+    if not settings.hosting_sync_enabled or not settings.hosting_base_url: return True
+    try:
+        base_url = settings.hosting_base_url.rstrip("/")
+        endpoint = f"{base_url}/devices/status?device_uuid={device_uuid}" if "/api/" in base_url else f"{base_url}/api/angel_guardian_v2/devices/status?device_uuid={device_uuid}"
+        headers = {"X-API-Key": settings.hosting_api_key} if settings.hosting_api_key else {}
+        response = requests.delete(endpoint, headers=headers, timeout=10)
+        return response.status_code < 400
+    except Exception: return False
 
 def delete_user_from_hosting(uid: str, settings) -> bool:
     """Borra un usuario de la nube usando su UID."""

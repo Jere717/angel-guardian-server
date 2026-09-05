@@ -20,6 +20,7 @@ SCHEDULE_STATUS_CANCELLED = "cancelled"
 
 ALERT_CATEGORY_EMERGENCY = "EMERGENCY"
 ALERT_CATEGORY_OPERATIONAL = "OPERATIONAL"
+ALERT_CATEGORY_SIMULACRO = "SIMULACRO"
 
 OPERATIONAL_CREDIT_STATUS_RESERVED = "reserved"
 OPERATIONAL_CREDIT_STATUS_CONSUMED = "consumed"
@@ -39,7 +40,7 @@ class User(Base):
     dni: Mapped[str] = mapped_column(String(32), unique=True, nullable=True, index=True)
     first_name: Mapped[str] = mapped_column(String(80), nullable=True)
     last_name: Mapped[str] = mapped_column(String(80), nullable=True)
-    initial_grade: Mapped[int] = mapped_column(Integer, nullable=True)
+    initial_grade: Mapped[str | None] = mapped_column(String(3), nullable=True)
     role: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -56,6 +57,7 @@ class Device(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
     device_uuid: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
+    device_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     fcm_token: Mapped[str] = mapped_column(String(512), nullable=False)
     activated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     fcm_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True, index=True)
@@ -108,10 +110,12 @@ class Read(Base):
     message_id: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
     status: Mapped[int | None] = mapped_column(Integer, nullable=True) # 1: OK, 2: HELP, 3: INJURED
     location: Mapped[str | None] = mapped_column(String(60), nullable=True) # "lat,long"
+    sector: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    estudiantes_cargo: Mapped[int | None] = mapped_column(Integer, nullable=True)
     read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
     __table_args__ = (
-        Index('idx_reads_user_message', 'user_id', 'message_id', unique=True),
+        Index('idx_reads_user_message', 'user_id', 'message_id', unique=False),
     )
 
 
@@ -235,6 +239,8 @@ class ReadingConfirmation(Base):
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
     status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     location: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    sector: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    estudiantes_cargo: Mapped[int | None] = mapped_column(Integer, nullable=True)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     communication_method: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)

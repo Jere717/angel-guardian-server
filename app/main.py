@@ -146,6 +146,7 @@ def authenticate_web_admin(authorization: str = Header(None, alias="Authorizatio
     """
     Valida el token de administración web (Mapas/Dashboard).
     Espera: "Bearer <token>" o solo <token>.
+    Soporta tanto el web_admin_token como el trigger_auth_token para acceso desde GUI local.
     """
     if not authorization:
         raise HTTPException(status_code=401, detail="Se requiere Token de Administración")
@@ -154,8 +155,10 @@ def authenticate_web_admin(authorization: str = Header(None, alias="Authorizatio
     parts = raw.split()
     token = parts[1].strip() if (len(parts) >= 2 and parts[0].lower() == "bearer") else raw.strip()
 
-    configured = (settings.web_admin_token or "").strip()
-    if token != configured:
+    admin_configured = (settings.web_admin_token or "").strip()
+    trigger_configured = (settings.trigger_auth_token or "").strip()
+
+    if token != admin_configured and token != trigger_configured:
         raise HTTPException(status_code=403, detail="Token de Administración inválido")
 
     return token
@@ -401,12 +404,12 @@ def _topic_for_role(role: str) -> str:
     return settings.fcm_topic_students
 
 
-def _validate_role_initial_grade(role: str, initial_grade: int | None) -> int | None:
+def _validate_role_initial_grade(role: str, initial_grade: str | None) -> str | None:
     normalized = (role or "").strip().lower()
     if normalized == "estudiante":
-        if initial_grade is None:
+        if initial_grade is None or not str(initial_grade).strip():
             raise HTTPException(status_code=400, detail="El grado inicial es obligatorio para estudiantes")
-        return initial_grade
+        return str(initial_grade).strip()
     return None
 
 
@@ -1261,6 +1264,14 @@ def _ensure_schema_compatibility() -> None:
         "ALTER TABLE reads ADD COLUMN IF NOT EXISTS location VARCHAR(60)",
         "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS status INTEGER",
         "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS location VARCHAR(60)",
+        "ALTER TABLE reads ADD COLUMN IF NOT EXISTS sector VARCHAR(30)",
+        "ALTER TABLE reads ADD COLUMN IF NOT EXISTS estudiantes_cargo INTEGER",
+        "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS sector VARCHAR(30)",
+        "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS estudiantes_cargo INTEGER",
+        "ALTER TABLE users ALTER COLUMN initial_grade TYPE VARCHAR(3)",
+        "ALTER TABLE reads DROP CONSTRAINT IF EXISTS idx_reads_user_message",
+        "ALTER TABLE reads DROP CONSTRAINT IF EXISTS reads_user_id_message_id_key",
+        "CREATE INDEX IF NOT EXISTS idx_reads_user_message_v7 ON reads (user_id, message_id)",
         "CREATE TABLE IF NOT EXISTS geo_profiles (id SERIAL PRIMARY KEY, name VARCHAR(100) NOT NULL, is_active BOOLEAN DEFAULT FALSE, created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW())",
         "ALTER TABLE school_zones ADD COLUMN IF NOT EXISTS profile_id INTEGER REFERENCES geo_profiles(id) ON DELETE CASCADE",
     ]
@@ -1274,6 +1285,11 @@ def _ensure_schema_compatibility() -> None:
 
 @app.on_event("startup")
 def on_startup() -> None:
+    print("\n" + "!"*70)
+    print("  INICIANDO SERVICIOS DE RADAR NUBE - ÁNGEL GUARDIÁN v5.9.1")
+    print("  Esperando conexiones de internet...")
+    print("!"*70 + "\n")
+
     models.Base.metadata.create_all(bind=engine)
     _ensure_schema_compatibility()
     _start_beacon()
@@ -1367,6 +1383,7 @@ def get_operational_credits(
 @app.get("/api/v1/users/status")
 def get_user_status_v1(
     uid: str | None = None,
+    device_uuid: str | None = Header(None, alias="X-Device-UUID"),
     db: Session = Depends(get_db),
     token: str = Depends(authenticate_request),
 ) -> dict:
@@ -1385,11 +1402,25 @@ def get_user_status_v1(
                 "role": None,
                 "fcm_state": "blocked",
                 "lock_fcm": True,
+                "activated": False,
             },
         )
 
-    device = crud.get_latest_device(db, user.id)
-    activated = device is not None
+    # Si se provee device_uuid, verificamos ese dispositivo específico
+    current_device = None
+    if device_uuid:
+        current_device = db.query(models.Device).filter(
+            models.Device.user_id == user.id,
+            models.Device.device_uuid == device_uuid
+        ).one_or_none()
+
+    device = current_device or crud.get_latest_device(db, user.id)
+
+    # --- TOLERANCIA DE SINCRONIZACIÓN v1.1.1 ---
+    # Si el usuario es válido y está activo, permitimos el acceso aunque el dispositivo
+    # específico aún no se haya sincronizado desde la nube. Esto evita el bucle de logout.
+    activated = True if user.active else (device is not None)
+
     activated_at = isoformat_z(device.activated_at) if device else None
     fcm_enabled = device.fcm_enabled if device else None
     fcm_updated_at = isoformat_z(device.fcm_updated_at) if device and device.fcm_updated_at else None
@@ -1413,6 +1444,7 @@ def get_user_status_v1(
             "fcm_last_error": fcm_last_error,
             "fcm_state": fcm_state,
             "lock_fcm": lock_fcm,
+            "is_authorized": activated and (device.is_authorized_gatillador if device else False),
         },
     )
 
@@ -1430,6 +1462,9 @@ def gatillador_login(
     if not verify_password(payload.password, user.password_hash):
         logger.warning("Intento de login fallido (Password incorrecto): %s", user.name)
         raise HTTPException(status_code=401, detail="Credenciales invalidas")
+
+    # Actualizar o crear dispositivo con el nombre recibido
+    crud.upsert_device(db, user.id, payload.device_uuid, device_name=payload.device_name)
 
     device = (
         db.query(models.Device)
@@ -1821,7 +1856,7 @@ def get_user_status(
 
     return api_response(
         "success",
-        "Usuario encontrado",
+        "Estado de usuario",
         {
             "user_id": user.id,
             "dni": user.dni,
@@ -1845,6 +1880,54 @@ def get_user_status(
         },
     )
 
+@app.get("/api/v1/users/{user_id}/devices")
+def list_user_devices(
+    user_id: int,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
+    devices = db.query(models.Device).filter(models.Device.user_id == user_id).all()
+    return api_response("success", "Dispositivos", {"items": [schemas.DeviceDTO.model_validate(d) for d in devices]})
+
+@app.delete("/api/v1/devices/{device_id}")
+def delete_device(
+    device_id: int,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_request),
+) -> dict:
+    device = db.query(models.Device).filter(models.Device.id == device_id).one_or_none()
+    if not device:
+        raise HTTPException(status_code=404, detail="Dispositivo no encontrado")
+
+    device_uuid = device.device_uuid
+    fcm_token = device.fcm_token
+
+    # Enviar Kill-Switch FCM antes de borrar de la base de datos (v5.8.8)
+    if settings.enable_fcm and fcm.is_available() and fcm_token:
+        try:
+            fcm.send_notification_to_token(
+                token=fcm_token,
+                title="Sesión Finalizada",
+                body="Tu dispositivo ha sido desvinculado por el administrador.",
+                message_id="KILL-SWITCH-" + utils.generate_message_id(),
+                source="server",
+                credentials_path=settings.firebase_credentials_path,
+                extra_data={
+                    "type": "REMOTE_LOGOUT"
+                }
+            )
+        except Exception as e:
+            logger.warning(f"No se pudo enviar Kill-Switch FCM: {e}")
+
+    db.delete(device)
+    db.commit()
+
+    # Sincronizar borrado con la nube
+    from app.services.status_sync import delete_device_from_hosting
+    delete_device_from_hosting(device_uuid, settings)
+
+    return api_response("success", "Dispositivo eliminado")
+
 
 @app.post("/api/activate")
 def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(get_db), token: str = Depends(authenticate_request)) -> dict:
@@ -1864,7 +1947,7 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
             raise HTTPException(status_code=404, detail="Usuario no encontrado con ese Identificador")
 
     result = ActivationService.process_activation(
-        db, user.dni, payload.code, payload.device_uuid, payload.fcm_token, user.role
+        db, user.dni, payload.code, payload.device_uuid, payload.fcm_token, user.role, device_name=payload.device_name
     )
 
     logger.info(f"DEBUG ACTIVACIÓN: Resultado Service: {result['status']} - {result.get('message', 'OK')}")
@@ -1928,6 +2011,10 @@ def authorize_device_gatillador(
     device.is_authorized_gatillador = authorized
     db.add(device)
     db.commit()
+
+    # Sincronizar con la nube para que la app sepa que está autorizada (v5.9.1)
+    if device.user:
+        sync_user_status_to_hosting(device.user, db, settings)
 
     return api_response(
         "success",
@@ -2184,7 +2271,7 @@ def register_read(
     if not user:
         raise HTTPException(status_code=404, detail="Dispositivo no encontrado")
 
-    record = crud.record_read(db, user.id, payload.message_id)
+    record = crud.record_read(db, user.id, payload.message_id, status=payload.status, location=payload.location, sector=payload.sector, estudiantes_cargo=payload.estudiantes_cargo)
     return api_response(
         "success",
         "Lectura registrada",
@@ -2272,10 +2359,12 @@ async def receive_confirmation(
         method = body.metodo
         status = body.status
         location = body.location
+        sector = body.sector
+        estudiantes_cargo = body.estudiantes_cargo
 
         if debug_enabled:
             logger.info(
-                "CONFIRM DEBUG parsed dni=%s uid=%s id_alerta=%s timestamp=%s metodo=%s status=%s location=%s",
+                "CONFIRM DEBUG parsed dni=%s uid=%s id_alerta=%s timestamp=%s metodo=%s status=%s location=%s sector=%s cargo=%s",
                 dni,
                 uid,
                 message_id,
@@ -2283,6 +2372,8 @@ async def receive_confirmation(
                 method,
                 status,
                 location,
+                sector,
+                estudiantes_cargo,
             )
             log_path = os.getenv("AG_CONFIRM_DEBUG_FILE", "").strip() or "confirmations_debug.log"
             try:
@@ -2322,6 +2413,18 @@ async def receive_confirmation(
 
         user_id = user.id if user else None
         
+        # Protocolo v7.0: Blindaje de responsabilidad (Conteo de alumnos fijo)
+        estudiantes_cargo = body.estudiantes_cargo
+        if user_id:
+            # Buscamos si este usuario ya reportó alumnos hoy
+            last_report = db.query(models.Read).filter(
+                models.Read.user_id == user_id,
+                models.Read.estudiantes_cargo != None
+            ).first()
+            if last_report:
+                # Si ya reportó, forzamos el valor original para evitar adulteración
+                estudiantes_cargo = last_report.estudiantes_cargo
+
         # Crear confirmación
         confirmation = crud.create_reading_confirmation(
             db=db,
@@ -2333,6 +2436,8 @@ async def receive_confirmation(
             user_id=user_id,
             status=status,
             location=location,
+            sector=sector,
+            estudiantes_cargo=estudiantes_cargo,
         )
         
         # Procesar confirmación
@@ -2599,16 +2704,23 @@ def clear_geo_config(db: Session = Depends(get_db), token: str = Depends(authent
 
 @app.get("/api/v1/dashboard/today-readings")
 def get_today_readings(
+    date: str | None = None,
     db: Session = Depends(get_db),
     token: str = Depends(authenticate_web_admin),
 ) -> dict:
     """
-    Endpoint para dashboard: Retorna alertas de hoy con estado de lecturas.
-    
-    Agrupa por mensaje, mostrando solo:
-    - Quién leyó (con DNI, nombre, rol, curso, hora)
+    Endpoint para dashboard: Retorna alertas de una fecha (por defecto hoy) con estado de lecturas.
     """
     try:
+        # Resolver fecha solicitada
+        if date:
+            try:
+                target_date = datetime.strptime(date, "%Y-%m-%d")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Formato de fecha inválido. Usar YYYY-MM-DD")
+        else:
+            target_date = datetime.now()
+
         role_totals = {
             "estudiante": 0,
             "personal": 0,
@@ -2626,13 +2738,13 @@ def get_today_readings(
                 role_totals[normalized] = count
 
         # Usar limites del dia en zona horaria local, pero filtrar en UTC
-        now_local = datetime.now().astimezone()
+        now_local = target_date.astimezone()
         local_today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
         local_today_end = local_today_start + timedelta(days=1)
         today_start = local_today_start.astimezone(timezone.utc)
         today_end = local_today_end.astimezone(timezone.utc)
         
-        # Obtener mensajes de hoy
+        # Obtener mensajes de la fecha
         messages = (
             db.query(models.Message)
             .filter(models.Message.created_at >= today_start)
@@ -2716,6 +2828,8 @@ def get_today_readings(
                     "status_code": conf.status,
                     "location": conf.location,
                     "location_display": location_display,
+                    "sector": conf.sector,
+                    "estudiantes_cargo": conf.estudiantes_cargo,
                     "status": "✅ Leído"
                 })
             
@@ -2725,6 +2839,7 @@ def get_today_readings(
                 "message_id": msg.message_id,
                 "title": msg.title,
                 "body": msg.body,
+                "category": msg.category if hasattr(msg, 'category') else "EMERGENCY",
                 "sent_at": isoformat_z(msg.created_at),
                 "targets": targets,
                 "statistics": {

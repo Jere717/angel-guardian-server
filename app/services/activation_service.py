@@ -15,7 +15,7 @@ class ActivationService:
         return settings.fcm_topic_students
 
     @staticmethod
-    def process_activation(db: Session, identifier: str, code: str, device_uuid: str, fcm_token: str, role: str) -> dict:
+    def process_activation(db: Session, identifier: str, code: str, device_uuid: str, fcm_token: str, role: str, device_name: str | None = None) -> dict:
         """
         Lógica centralizada para activar un dispositivo.
         Soporta DNI o UID como identifier.
@@ -58,37 +58,46 @@ class ActivationService:
             logger.warning(f"Error en suscripción FCM durante activación: {e}")
 
         try:
-            device, _ = crud.upsert_device_with_limit(db, user.id, device_uuid, fcm_token, settings.max_devices_per_user)
+            device, removed_uuids = crud.upsert_device_with_limit(db, user.id, device_uuid, fcm_token, settings.max_devices_per_user, device_name=device_name)
+
+            # Marcamos el código como usado e insertamos el dispositivo
             crud.mark_activation_used(db, activation)
             crud.update_device_fcm_status(db, device_uuid, True, fcm_token=fcm_token)
 
+            db.commit() # <<< FORZAMOS COMMIT AQUÍ para asegurar que los datos se guarden
+            logger.info(f"💾 Base de Datos: Dispositivo {device_uuid} guardado para {user.name}")
+
             # Sincronizar con hosting (actualiza fcm_state a 'active')
-            from app.services.status_sync import sync_user_status_to_hosting
+            from app.services.status_sync import sync_user_status_to_hosting, delete_device_from_hosting
             sync_user_status_to_hosting(user, db, settings)
 
-            # Enviar mensaje FCM de confirmación a la app (DEDICADO SOLO AL TOKEN SOLICITANTE)
+            # Borrar dispositivos excedentes de la nube (Kill-Switch Multisesión)
+            for old_uuid in removed_uuids:
+                delete_device_from_hosting(old_uuid, settings)
+
+            # Enviar mensaje FCM de confirmación (Si falla, no importa, los datos ya están en local)
             if settings.enable_fcm and fcm.is_available():
                 try:
                     fcm.send_notification_to_token(
-                        title="¡Solicitud Aprobada!",
-                        body=f"En instantes se activará tu acceso, {user.first_name}.",
-                        message_id="ACT-SUCCESS-" + utils.generate_message_id(),
+                        title="¡Sincronización Exitosa!",
+                        body=f"Bienvenido al sistema local, {user.first_name}.",
+                        message_id="ACT-SUCCESS-LOCAL-" + utils.generate_message_id(),
                         source="server",
                         token=fcm_token,
                         credentials_path=settings.firebase_credentials_path,
                         extra_data={
-                            "type": "ACTIVATION_SUCCESS",
-                            "category": "SISTEMA",
+                            "type": "ACTIVATION_SUCCESS", # UNIFICADO
+                            "category": "SISTEMA",        # CATEGORÍA CORRECTA
                             "user_name": user.name,
                             "user_role": user.role,
-                            "dni": user.dni,
                             "uid": user.uid
                         }
                     )
-                except Exception as e:
-                    logger.warning(f"No se pudo enviar notificación de éxito dedicada: {e}")
+                except Exception:
+                    logger.warning("No se pudo enviar notificación de éxito desde servidor local (ignorando)")
 
             return {"status": "success", "device_id": device.id}
         except Exception as e:
-            logger.exception("Error persistiendo dispositivo")
+            db.rollback()
+            logger.exception("Error persistiendo dispositivo en local")
             return {"status": "error", "message": str(e)}

@@ -17,7 +17,7 @@ def create_user(
     first_name: str,
     last_name: str,
     role: str,
-    initial_grade: Optional[int],
+    initial_grade: Optional[str],
     uid: Optional[str] = None,
 ) -> models.User:
     full_name = f"{first_name} {last_name}".strip()
@@ -113,7 +113,7 @@ def mark_activation_used(db: Session, activation: models.Activation) -> models.A
 
 
 def upsert_device(
-    db: Session, user_id: int, device_uuid: str, fcm_token: str
+    db: Session, user_id: int, device_uuid: str, fcm_token: str | None = None, device_name: str | None = None
 ) -> models.Device:
     device = (
         db.query(models.Device)
@@ -122,14 +122,22 @@ def upsert_device(
     )
     if device:
         device.user_id = user_id
-        device.fcm_token = fcm_token
+        if fcm_token is not None:
+            device.fcm_token = fcm_token
+        if device_name:
+            device.device_name = device_name
         device.activated_at = datetime.now(timezone.utc)
         db.add(device)
         db.commit()
         db.refresh(device)
         return device
 
-    device = models.Device(user_id=user_id, device_uuid=device_uuid, fcm_token=fcm_token)
+    device = models.Device(
+        user_id=user_id,
+        device_uuid=device_uuid,
+        fcm_token=fcm_token or "",
+        device_name=device_name
+    )
     db.add(device)
     db.commit()
     db.refresh(device)
@@ -205,7 +213,12 @@ def upsert_device_with_limit(
     device_uuid: str,
     fcm_token: str,
     max_devices: int,
+    device_name: str | None = None,
 ) -> tuple[models.Device, list[str]]:
+    """
+    Registra un dispositivo y asegura que el usuario no supere el limite.
+    Retorna (dispositivo_creado, lista_de_device_uuids_eliminados).
+    """
     device = (
         db.query(models.Device)
         .filter(models.Device.device_uuid == device_uuid)
@@ -214,6 +227,8 @@ def upsert_device_with_limit(
     if device:
         device.user_id = user_id
         device.fcm_token = fcm_token
+        if device_name:
+            device.device_name = device_name
         device.activated_at = datetime.now(timezone.utc)
         db.add(device)
     else:
@@ -221,12 +236,13 @@ def upsert_device_with_limit(
             user_id=user_id,
             device_uuid=device_uuid,
             fcm_token=fcm_token,
+            device_name=device_name,
         )
         db.add(device)
 
     db.flush()
 
-    removed_tokens: list[str] = []
+    removed_uuids: list[str] = []
     if max_devices and max_devices > 0:
         devices = (
             db.query(models.Device)
@@ -244,13 +260,13 @@ def upsert_device_with_limit(
 
         to_remove = [item for item in devices if item.id not in keep_ids]
         if to_remove:
-            removed_tokens = [item.fcm_token for item in to_remove if item.fcm_token]
+            removed_uuids = [item.device_uuid for item in to_remove]
             for item in to_remove:
                 db.delete(item)
 
     db.commit()
     db.refresh(device)
-    return device, removed_tokens
+    return device, removed_uuids
 
 
 def update_device_fcm_status(
@@ -424,8 +440,8 @@ def get_users_by_ids_or_dnis(
     )
 
 
-def record_read(db: Session, user_id: int, message_id: str, status: int | None = None, location: str | None = None) -> models.Read:
-    record = models.Read(user_id=user_id, message_id=message_id, status=status, location=location)
+def record_read(db: Session, user_id: int, message_id: str, status: int | None = None, location: str | None = None, sector: str | None = None, estudiantes_cargo: int | None = None) -> models.Read:
+    record = models.Read(user_id=user_id, message_id=message_id, status=status, location=location, sector=sector, estudiantes_cargo=estudiantes_cargo)
     db.add(record)
     db.commit()
     db.refresh(record)
@@ -447,7 +463,7 @@ def update_user(
     first_name: Optional[str] = None,
     last_name: Optional[str] = None,
     role: Optional[str] = None,
-    initial_grade: Optional[int] = None,
+    initial_grade: Optional[str] = None,
     active: Optional[bool] = None,
     is_gatillador: Optional[bool] = None,
     password: Optional[str] = None,
@@ -871,6 +887,8 @@ def create_reading_confirmation(
     uid: Optional[str] = None,
     status: Optional[int] = None,
     location: Optional[str] = None,
+    sector: Optional[str] = None,
+    estudiantes_cargo: Optional[int] = None,
 ) -> models.ReadingConfirmation:
     """
     Crea una nueva confirmación de lectura desde el "buzón".
@@ -886,6 +904,8 @@ def create_reading_confirmation(
         communication_method=communication_method,
         status=status,
         location=location,
+        sector=sector,
+        estudiantes_cargo=estudiantes_cargo,
         processed=False,
     )
     db.add(confirmation)
@@ -1033,6 +1053,8 @@ def get_message_readers_with_details(
                 "communication_method": conf.communication_method,
                 "status": conf.status,
                 "location": conf.location,
+                "sector": conf.sector,
+                "estudiantes_cargo": conf.estudiantes_cargo,
             }
             if conf.user:
                 reader_info["first_name"] = conf.user.first_name

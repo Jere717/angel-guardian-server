@@ -5,82 +5,215 @@
     <meta charset="utf-8" />
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <style>
-        body { margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; background: #1a1a1a; color: white; overflow: hidden; }
-        #map { height: 100vh; width: 100%; background: #000; z-index: 1; }
+        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700;800&family=Segoe+UI:wght@400;700;900&display=swap');
 
-        .dashboard {
-            position: absolute; top: 20px; left: 20px; z-index: 100;
-            background: rgba(20, 20, 20, 0.95); padding: 25px; border-radius: 20px;
-            box-shadow: 0 15px 35px rgba(0,0,0,0.8); width: 330px; border: 1px solid #333;
-            backdrop-filter: blur(10px);
+        :root {
+            --bg-dark: #0F172A;
+            --panel-bg: rgba(15, 23, 42, 0.95);
+            --accent-blue: #2563EB;
+            --tactical-green: #10B981;
+            --tactical-yellow: #F59E0B;
+            --tactical-red: #EF4444;
+            --text-main: #E5EDF7;
+            --text-muted: #94A3B8;
+            --border-color: #1E293B;
         }
-        .header { border-bottom: 2px solid #2196F3; padding-bottom: 12px; margin-bottom: 20px; display: flex; align-items: center; gap: 12px; }
-        .title { font-weight: 900; font-size: 20px; color: #fff; letter-spacing: -0.5px; }
 
-        .section-label { font-size: 10px; color: #888; text-transform: uppercase; margin-bottom: 8px; font-weight: 800; letter-spacing: 1px; }
-        .select-alert, .search-box { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid #333; background: #111; color: white; margin-bottom: 18px; font-size: 13px; transition: border 0.3s; }
-        .select-alert:focus, .search-box:focus { border-color: #2196F3; outline: none; }
+        body { margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; background: var(--bg-dark); color: var(--text-main); overflow: hidden; }
+        #map { height: 100vh; width: 100%; background: #000; z-index: 1; filter: saturate(0.8) contrast(1.1) brightness(0.9); }
 
-        .stats-row { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 18px; background: rgba(76, 175, 80, 0.1); padding: 10px; border-radius: 12px; border: 1px solid rgba(76, 175, 80, 0.2); }
-        .user-count { font-size: 28px; font-weight: 900; color: #4CAF50; line-height: 1; }
+        /* Efecto Scanlines Militar */
+        body::after {
+            content: ""; position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: linear-gradient(rgba(18, 16, 16, 0) 50%, rgba(0, 0, 0, 0.05) 50%);
+            z-index: 9999; background-size: 100% 4px; pointer-events: none; opacity: 0.2;
+        }
 
-        .legend { font-size: 12px; background: rgba(255,255,255,0.03); padding: 15px; border-radius: 12px; border: 1px solid #222; }
-        .legend-item { display: flex; align-items: center; margin-bottom: 8px; font-weight: 600; }
-        .dot { width: 10px; height: 10px; border-radius: 50%; margin-right: 12px; }
-        .status-1 { background: #4CAF50; box-shadow: 0 0 10px #4CAF50; }
-        .status-2 { background: #FFC107; box-shadow: 0 0 10px #FFC107; }
-        .status-3 { background: #F44336; box-shadow: 0 0 10px #F44336; }
+        /* Panel Izquierdo: Controles */
+        .dashboard-left {
+            position: absolute; top: 20px; left: 20px; z-index: 100;
+            background: var(--panel-bg); padding: 20px; border-radius: 8px;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.6); width: 300px; border: 1px solid var(--border-color);
+            backdrop-filter: blur(12px); border-top: 4px solid var(--accent-blue);
+        }
 
-        /* Pantalla de Login */
+        /* Panel Derecho: Unidades y Confirmaciones */
+        .dashboard-right {
+            position: absolute; top: 20px; right: 20px; bottom: 20px; z-index: 100;
+            background: var(--panel-bg); padding: 0; border-radius: 8px;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.6); width: 340px; border: 1px solid var(--border-color);
+            backdrop-filter: blur(12px); display: flex; flex-direction: column;
+            border-top: 4px solid var(--accent-blue);
+        }
+
+        .header { padding: 15px; border-bottom: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; }
+        .title { font-weight: 800; font-size: 14px; color: #fff; letter-spacing: 1px; text-transform: uppercase; font-family: 'JetBrains Mono', monospace; }
+
+        .section-label { font-family: 'JetBrains Mono', monospace; font-size: 9px; color: var(--accent-blue); text-transform: uppercase; margin-bottom: 8px; font-weight: 800; letter-spacing: 2px; }
+
+        .search-box, .select-alert, .date-picker {
+            width: 100%; padding: 10px; border-radius: 4px; border: 1px solid var(--border-color);
+            background: rgba(0,0,0,0.3); color: var(--text-main); margin-bottom: 12px;
+            font-size: 12px; font-family: 'JetBrains Mono', monospace; box-sizing: border-box;
+        }
+
+        /* Tactical Feed List */
+        .unit-item {
+            background: rgba(255,255,255,0.02); border: 1px solid var(--border-color);
+            border-radius: 4px; padding: 10px; margin-bottom: 8px; font-size: 11px;
+            transition: all 0.2s; position: relative; cursor: pointer;
+        }
+        .unit-item:hover { background: rgba(37, 99, 235, 0.05); border-color: var(--accent-blue); }
+        .unit-item.selected { border-color: var(--tactical-yellow); background: rgba(245, 158, 11, 0.1); }
+        .unit-item.risk { background: rgba(239, 68, 68, 0.1); border-color: var(--tactical-red); }
+        .unit-item.risk::before { content: "⚠️"; position: absolute; left: -15px; top: 10px; }
+        .unit-name { font-weight: 800; color: #fff; display: block; margin-bottom: 2px; }
+        .unit-info { color: var(--text-muted); font-family: 'JetBrains Mono', monospace; font-size: 9px; }
+        .unit-status-badge {
+            position: absolute; top: 10px; right: 10px;
+            padding: 2px 6px; border-radius: 2px; font-size: 8px; font-weight: 900;
+        }
+
+        .badge-1 { background: var(--tactical-green); color: #000; }
+        .badge-2 { background: var(--tactical-yellow); color: #000; }
+        .badge-3 { background: var(--tactical-red); color: #fff; }
+        .badge-read { background: #334155; color: #fff; }
+
+        .btn-focus {
+            margin-top: 8px; background: rgba(37, 99, 235, 0.2); border: 1px solid var(--accent-blue);
+            color: var(--accent-blue); font-size: 8px; padding: 4px 8px; border-radius: 2px;
+            cursor: pointer; font-weight: 800; text-transform: uppercase;
+        }
+        .btn-focus:hover { background: var(--accent-blue); color: #fff; }
+
+        .stats-row {
+            display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;
+            background: rgba(37, 99, 235, 0.1); padding: 8px; border-left: 3px solid var(--accent-blue);
+        }
+        .stat-box { text-align: center; flex: 1; }
+        .stat-val { font-size: 16px; font-weight: 800; display: block; font-family: 'JetBrains Mono'; }
+        .stat-label { font-size: 8px; color: var(--text-muted); text-transform: uppercase; }
+
+        .filter-group {
+            display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 15px;
+        }
+        .filter-btn {
+            background: rgba(255,255,255,0.05); border: 1px solid var(--border-color);
+            color: var(--text-muted); font-size: 9px; padding: 6px; border-radius: 4px;
+            cursor: pointer; font-weight: 800; text-transform: uppercase; transition: all 0.2s;
+        }
+        .filter-btn.active { background: var(--accent-blue); color: #fff; border-color: var(--accent-blue); }
+        .filter-btn.active.staff { background: #2563EB; }
+        .filter-btn.active.gat { background: #F59E0B; color: #000; }
+
+        /* Efecto de Pulso para Gatilladores */
+        @keyframes pulse-gat {
+            0% { stroke-width: 3; stroke-opacity: 1; }
+            50% { stroke-width: 6; stroke-opacity: 0.5; }
+            100% { stroke-width: 3; stroke-opacity: 1; }
+        }
+        .marker-gat { animation: pulse-gat 2s infinite; }
+
         #loginScreen {
             position: fixed; top: 0; left: 0; width: 100%; height: 100%;
-            background: #000; z-index: 10000; display: flex; justify-content: center; align-items: center;
+            background: var(--bg-dark); z-index: 10000; display: flex; justify-content: center; align-items: center;
         }
+
+        /* Etiquetas de Zona Legibles (v6.0) */
+        .zone-label {
+            background: rgba(15, 23, 42, 0.85) !important;
+            border: 1px solid var(--accent-blue) !important;
+            color: #fff !important;
+            font-weight: 800 !important;
+            font-family: 'JetBrains Mono', monospace !important;
+            font-size: 10px !important;
+            padding: 4px 8px !important;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.5) !important;
+            border-radius: 4px !important;
+            text-transform: uppercase;
+            pointer-events: none;
+        }
+        .zone-label-master { border-color: var(--tactical-red) !important; color: var(--tactical-red) !important; }
         .login-card {
-            background: #111; padding: 45px; border-radius: 24px; border: 1px solid #222;
-            width: 320px; text-align: center; box-shadow: 0 0 50px rgba(33, 150, 243, 0.1);
+            background: rgba(15, 23, 42, 0.8); padding: 50px; border-radius: 4px; border: 2px solid var(--accent-blue);
+            width: 340px; text-align: center; box-shadow: 0 0 60px rgba(37, 99, 235, 0.2);
         }
-        .btn-blue { background: #2196F3; color: white; border: none; font-weight: 800; padding: 14px; border-radius: 12px; cursor: pointer; width: 100%; margin-top: 15px; }
-        .login-input { width: 100%; padding: 14px; border-radius: 12px; border: 1px solid #333; background: #000; color: white; text-align: center; font-family: monospace; font-size: 18px; letter-spacing: 2px; }
+        .btn-auth { background: var(--accent-blue); color: white; border: none; font-weight: 800; padding: 16px; border-radius: 4px; cursor: pointer; width: 100%; margin-top: 20px; text-transform: uppercase; letter-spacing: 2px; font-family: 'JetBrains Mono', monospace; }
+
+        .empty-state { padding: 40px; text-align: center; color: var(--text-muted); font-size: 11px; font-family: 'JetBrains Mono', monospace; }
+
+        .zone-label { background: transparent; border: none; box-shadow: none; color: rgba(37, 99, 235, 0.5); font-weight: 800; font-family: 'JetBrains Mono', monospace; font-size: 10px; text-transform: uppercase; }
+
+        ::-webkit-scrollbar { width: 4px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: var(--border-color); }
+        ::-webkit-scrollbar-thumb:hover { background: var(--accent-blue); }
     </style>
 </head>
 <body>
 
-    <div id="loginScreen">
+    <div id="loginScreen" style="display:none;">
         <div class="login-card">
-            <div style="font-size: 40px; margin-bottom: 20px;">🚨</div>
-            <h2 style="margin-bottom:10px;">Monitor Táctico</h2>
-            <p style="font-size:13px; color:#888; margin-bottom:30px;">Acceso Protegido por Token</p>
-            <input type="password" id="tokenInput" class="login-input" placeholder="••••••••" />
-            <button class="btn-blue" onclick="attemptLogin()">AUTENTICAR</button>
-            <div id="loginError" style="color:#F44336; font-size:11px; margin-top:15px; display:none; font-weight:bold;">Credenciales Incorrectas</div>
+            <div style="font-size: 40px; margin-bottom: 20px;">🛡️</div>
+            <h2 style="font-family: 'JetBrains Mono', monospace; margin-bottom:5px;">SISTEMA ÁNGEL</h2>
+            <p style="font-size:9px; color:var(--accent-blue); margin-bottom:30px; font-weight:800; letter-spacing:2px;">OPERATIONAL COMMAND v5.7</p>
+            <input type="password" id="tokenInput" class="search-box" style="text-align:center; font-size:20px;" placeholder="TOKEN" onkeyup="if(event.key==='Enter') attemptLogin()"/>
+            <button class="btn-auth" onclick="attemptLogin()">ENLAZAR</button>
+            <div id="loginError" style="color:var(--tactical-red); font-size:10px; margin-top:20px; display:none; font-weight:800; font-family: 'JetBrains Mono', monospace;">ERROR: ACCESO DENEGADO</div>
         </div>
     </div>
 
-    <div class="dashboard">
-        <div class="header">
-            <div style="background:#2196F3; color:white; padding:6px 10px; border-radius:8px; font-weight:900; font-size:12px;">EOC</div>
-            <div class="title">Centro de Comando</div>
+    <div class="dashboard-left">
+        <div class="section-label">Parámetros Operativos</div>
+        <input type="date" id="dateSelector" class="date-picker" onchange="changeDate()" />
+
+        <div class="section-label">Estado de la Fuerza</div>
+        <div class="stats-row">
+            <div class="stat-box">
+                <span class="stat-val" id="countTotal">0</span>
+                <span class="stat-label">Total</span>
+            </div>
+            <div class="stat-box">
+                <span class="stat-val" style="color:var(--tactical-green)" id="countOk">0</span>
+                <span class="stat-label">OK</span>
+            </div>
+            <div class="stat-box">
+                <span class="stat-val" style="color:var(--tactical-yellow)" id="countHelp">0</span>
+                <span class="stat-label">Auxilio</span>
+            </div>
+            <div class="stat-box">
+                <span class="stat-val" style="color:var(--tactical-red)" id="countRisk">0</span>
+                <span class="stat-label">Riesgo</span>
+            </div>
         </div>
 
-        <div class="section-label">Evento Activo</div>
+        <div class="section-label">Filtros de Despliegue</div>
+        <div class="filter-group">
+            <button id="filterStaff" class="filter-btn active staff" onclick="toggleFilter('personal')">Staff</button>
+            <button id="filterGat" class="filter-btn active gat" onclick="toggleFilter('gatillador')">Gatilladores</button>
+            <button id="filterStudents" class="filter-btn active" onclick="toggleFilter('estudiante')">Estudiantes</button>
+            <button id="filterFamily" class="filter-btn active" onclick="toggleFilter('familia')">Familias</button>
+        </div>
+
+        <div class="section-label">Bitácora de Eventos</div>
         <select id="alertSelector" class="select-alert" onchange="changeActiveAlert()"></select>
 
-        <div class="section-label">Localizar Personal</div>
-        <input type="text" id="search" class="search-box" placeholder="DNI o Nombre..." oninput="searchUser()" />
+        <div class="section-label">Filtro de Unidades</div>
+        <input type="text" id="search" class="search-box" placeholder="ID / NOMBRE..." oninput="searchUser()" />
 
-        <div class="stats-row">
-            <span style="font-weight:700; color:#888;">CONTEO TÁCTICO:</span>
-            <span class="user-count" id="totalCount">0</span>
+        <button onclick="logout()" style="background:transparent; border:none; color:var(--text-muted); font-size:9px; cursor:pointer; font-weight:800; text-transform:uppercase;">Cerrar Terminal</button>
+    </div>
+
+    <!-- Panel de Feed (Derecho) -->
+    <div class="dashboard-right">
+        <div class="header">
+            <div class="title">Feed de Unidades</div>
+            <div style="background:var(--tactical-red); width:8px; height:8px; border-radius:50%; animation: blink 1s infinite;"></div>
         </div>
-
-        <div class="legend">
-            <div class="legend-item"><div class="dot status-1"></div> <span>NORMAL</span></div>
-            <div class="legend-item"><div class="dot status-2"></div> <span>AUXILIO</span></div>
-            <div class="legend-item"><div class="dot status-3"></div> <span>RIESGO CRÍTICO</span></div>
+        <div id="unitList" class="unit-list">
+            <!-- Cargando dinámicamente -->
+            <div class="empty-state">SIN DATOS DE RECEPCIÓN</div>
         </div>
-
-        <button onclick="logout()" style="background:transparent; border:none; color:#555; font-size:10px; cursor:pointer; margin-top:15px; font-weight:bold;">SALIR DEL MONITOR</button>
     </div>
 
     <div id="map"></div>
@@ -88,26 +221,62 @@
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script>
         const defaultCenter = [-42.0392062, -71.5653384];
-        const map = L.map('map', { zoomControl: false }).setView(defaultCenter, 18);
+        const map = L.map('map', {
+            zoomControl: false,
+            attributionControl: false,
+            maxZoom: 18,
+            minZoom: 5
+        }).setView(defaultCenter, 18);
 
-        // Cambio a Esri Satellite para evitar errores de API Key de Carto (v5.6.1)
-        const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+        // Mapa Base Satelital de Alta Calidad
+        L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+            maxZoom: 18,
             attribution: 'Esri, Maxar'
         }).addTo(map);
 
-        L.control.zoom({ position: 'bottomright' }).addTo(map);
+        // Capa de Etiquetas/Calles sutil sobre el satélite
+        L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', {
+            pane: 'shadowPane',
+            opacity: 0.6,
+            maxZoom: 18
+        }).addTo(map);
+
+        L.control.zoom({ position: 'bottomleft' }).addTo(map);
 
         let markers = {};
-        let allAlertsToday = [];
+        let allAlerts = [];
         let selectedAlertId = "latest";
+        let currentUsersData = [];
         let AG_TOKEN = localStorage.getItem('ag_token') || '';
+        let currentTargetDate = new Date().toISOString().split('T')[0];
+        let activeFilters = { personal: true, gatillador: true, estudiante: true, familia: true };
+
+        document.getElementById('dateSelector').value = currentTargetDate;
+
+        function toggleFilter(role) {
+            activeFilters[role] = !activeFilters[role];
+            const btn = {
+                personal: 'filterStaff', gatillador: 'filterGat',
+                estudiante: 'filterStudents', familia: 'filterFamily'
+            }[role];
+            document.getElementById(btn).classList.toggle('active');
+            processReadings(currentUsersData);
+        }
+
+        function updateStats(users) {
+            document.getElementById('countTotal').innerText = users.length;
+            document.getElementById('countOk').innerText = users.filter(u => u.status_code === 1).length;
+            document.getElementById('countHelp').innerText = users.filter(u => u.status_code === 2).length;
+            document.getElementById('countRisk').innerText = users.filter(u => u.status_code === 3).length;
+        }
 
         function attemptLogin() {
             const val = document.getElementById('tokenInput').value;
-            if (val) { AG_TOKEN = val; init(); }
+            if (val) { AG_TOKEN = val; init(true); }
         }
 
-        async function init() {
+        async function init(showError = false) {
+            if (!AG_TOKEN && !showError) { document.getElementById('loginScreen').style.display = 'flex'; return; }
             try {
                 const resp = await fetch('/api/v1/geo/zones', { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
                 if (resp.ok) {
@@ -116,81 +285,231 @@
                     await loadZones(resp);
                     updateLoop();
                 } else {
-                    document.getElementById('loginError').style.display = 'block';
+                    document.getElementById('loginScreen').style.display = 'flex';
+                    if (showError) document.getElementById('loginError').style.display = 'block';
                 }
-            } catch (e) { }
+            } catch (e) { if (showError) alert("FALLO DE COMUNICACIÓN CON SERVIDOR"); }
         }
 
         async function loadZones(initialResp) {
             const data = await initialResp.json();
             data.data.zones.forEach(z => {
-                const color = z.is_master_perimeter ? '#444' : '#2196F3';
-                L.geoJSON(z.coordinates, { style: { color: color, weight: 2, fillOpacity: 0.1, dashArray: z.is_master_perimeter ? '5, 5' : '0' }
-                }).addTo(map).bindTooltip(z.name, { permanent: true, direction: 'center', className: 'zone-label' });
-                if (z.is_master_perimeter) map.fitBounds(L.geoJSON(z.coordinates).getBounds());
+                const isMaster = z.is_master_perimeter;
+                const color = isMaster ? '#EF4444' : '#F59E0B'; // Naranja para zonas internas
+                const style = {
+                    color: color,
+                    weight: isMaster ? 3 : 2,
+                    fillOpacity: isMaster ? 0 : 0.08,
+                    dashArray: isMaster ? '10, 10' : '0'
+                };
+                const layer = L.geoJSON(z.coordinates, { style: style }).addTo(map);
+
+                // Aplicar etiquetas legibles
+                layer.bindTooltip(z.name, {
+                    permanent: true,
+                    direction: 'center',
+                    className: 'zone-label' + (isMaster ? ' zone-label-master' : '')
+                });
+
+                if (isMaster) map.fitBounds(layer.getBounds());
             });
         }
 
         async function updateLoop() {
             try {
-                const resp = await fetch('/api/v1/dashboard/today-readings', { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
+                const url = `/api/v1/dashboard/today-readings?date=${currentTargetDate}`;
+                const resp = await fetch(url, { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
                 const data = await resp.json();
-                allAlertsToday = data.data.alerts;
+                allAlerts = data.data.alerts;
                 updateSelectorUI();
-                let targetAlert = (selectedAlertId === "latest") ? allAlertsToday[0] : allAlertsToday.find(a => a.message_id === selectedAlertId);
-                if (targetAlert) processReadings(targetAlert.users);
+
+                let targetAlert = (selectedAlertId === "latest") ? allAlerts[0] : allAlerts.find(a => a.message_id === selectedAlertId);
+                if (targetAlert) {
+                    currentUsersData = targetAlert.users;
+                    processReadings(currentUsersData);
+                    renderUnitList(currentUsersData);
+                } else {
+                    clearMarkers();
+                    document.getElementById('unitList').innerHTML = '<div class="empty-state">SIN EVENTOS REGISTRADOS</div>';
+                }
+
             } catch (e) { }
             setTimeout(updateLoop, 5000);
         }
 
+        function renderUnitList(users) {
+            const list = document.getElementById('unitList');
+            if (users.length === 0) { list.innerHTML = '<div class="empty-state">SIN CAPTURAS</div>'; return; }
+
+            // Ordenar: Riesgo arriba, luego Auxilio, luego OK
+            const sorted = [...users].sort((a, b) => (b.status_code || 0) - (a.status_code || 0));
+
+            list.innerHTML = '';
+            sorted.forEach(u => {
+                const item = document.createElement('div');
+                const status = u.status_code || 0;
+                item.className = 'unit-item' + (status === 3 ? ' risk' : '');
+                item.id = `unit-${u.uid}`;
+                item.onclick = () => focusUser(u.uid);
+
+                let badgeClass = 'badge-read', badgeText = 'LEÍDO';
+                if (status === 1) { badgeClass = 'badge-1'; badgeText = 'OPERATIVO'; }
+                else if (status === 2) { badgeClass = 'badge-2'; badgeText = 'AUXILIO'; }
+                else if (status === 3) { badgeClass = 'badge-3'; badgeText = 'RIESGO'; }
+
+                // --- HORA LOCAL ---
+                const localTime = new Date(u.read_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+                const roleText = u.is_gatillador ? 'GATILLADOR' : u.role.toUpperCase();
+                const gradeLabel = u.role.toLowerCase() === 'estudiante' ? ` | CURSO: ${u.grade || '-'}` : '';
+
+                item.innerHTML = `
+                    <span class="unit-status-badge ${badgeClass}">${badgeText}</span>
+                    <span class="unit-name">${u.name}</span>
+                    <div class="unit-info">
+                        ${roleText}${gradeLabel} | ${localTime}<br/>
+                        ${u.location_display}
+                    </div>
+                `;
+                list.appendChild(item);
+            });
+        }
+
+        function focusUser(uid) {
+            // Quitar clase selected de otros
+            document.querySelectorAll('.unit-item').forEach(el => el.classList.remove('selected'));
+
+            const item = document.getElementById(`unit-${uid}`);
+            if (item) {
+                item.classList.add('selected');
+                item.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+
+            if (markers[uid]) {
+                map.flyTo(markers[uid].getLatLng(), 18);
+                markers[uid].openPopup();
+            }
+        }
+
+        function clearMarkers() {
+            for (let id in markers) { map.removeLayer(markers[id]); }
+            markers = {};
+            document.getElementById('totalCount').innerText = "0";
+        }
+
         function updateSelectorUI() {
             const selector = document.getElementById('alertSelector');
-            if (selector.options.length !== (allAlertsToday.length + 1)) {
-                selector.innerHTML = '<option value="latest">-- ÚLTIMA ALERTA --</option>';
-                allAlertsToday.forEach(a => {
+            if (selector.options.length !== (allAlerts.length + 1)) {
+                selector.innerHTML = '<option value="latest">-- ÚLTIMA CAPTURA --</option>';
+                allAlerts.forEach(a => {
                     const time = a.sent_at.split('T')[1].substring(0, 5);
-                    const opt = document.createElement('option'); opt.value = a.message_id; opt.text = `[${time}] ${a.title}`;
+                    const category = a.category || "EMERGENCY";
+                    let icon = (category === "SIMULACRO") ? "🟣" : (category === "OPERATIONAL" ? "🟠" : "🚨");
+                    const opt = document.createElement('option');
+                    opt.value = a.message_id; opt.text = `${icon} [${time}] ${a.title.substring(0, 18)}...`;
                     if (a.message_id === selectedAlertId) opt.selected = true;
                     selector.add(opt);
                 });
             }
         }
 
-        function changeActiveAlert() {
-            selectedAlertId = document.getElementById('alertSelector').value;
-            for (let id in markers) { map.removeLayer(markers[id]); }
-            markers = {};
-            updateLoop();
-        }
+        function changeDate() { currentTargetDate = document.getElementById('dateSelector').value; selectedAlertId = "latest"; clearMarkers(); updateLoop(); }
+        function changeActiveAlert() { selectedAlertId = document.getElementById('alertSelector').value; clearMarkers(); updateLoop(); }
 
         function processReadings(users) {
-            let currentUids = new Set(users.map(u => u.uid));
+            updateStats(users);
+
+            // Limpiar marcadores que ya no deben estar (por filtro o por datos)
+            let currentUids = new Set(users.filter(u => {
+                if (!u.location) return false;
+                const role = (u.role || '').toLowerCase();
+                const isGatillador = u.is_gatillador || false;
+                if (isGatillador && !activeFilters.gatillador) return false;
+                if (!isGatillador && !activeFilters[role]) return false;
+                return true;
+            }).map(u => u.uid));
+
             for (let uid in markers) { if (!currentUids.has(uid)) { map.removeLayer(markers[uid]); delete markers[uid]; } }
+
             users.forEach(user => {
                 if (!user.location || !user.location.includes(',')) return;
+
+                // Aplicar Filtros
+                const role = (user.role || '').toLowerCase();
+                const isGatillador = user.is_gatillador || false;
+                if (isGatillador && !activeFilters.gatillador) return;
+                if (!isGatillador && !activeFilters[role]) return;
+
                 const [lat, lon] = user.location.split(',').map(Number);
-                const status = user.status_code || 1;
-                const color = status === 1 ? '#4CAF50' : (status === 2 ? '#FFC107' : '#F44336');
-                if (markers[user.uid]) { markers[user.uid].setLatLng([lat, lon]); }
+                const color = user.status_code === 1 ? '#10B981' : (user.status_code === 2 ? '#F59E0B' : '#EF4444');
+
+                // --- CONVERSIÓN A HORA LOCAL (v6.5.6) ---
+                const localDate = new Date(user.read_at);
+                const timeStr = localDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+
+                // Configuración Visual Táctica (v6.0)
+                let borderColor = '#FFFFFF';
+                let weight = 1;
+                let className = '';
+
+                if (isGatillador) {
+                    borderColor = '#F59E0B'; // Dorado Táctico
+                    weight = 4;
+                    className = 'marker-gat';
+                } else if (role === 'personal') {
+                    borderColor = '#2563EB'; // Azul Comando
+                    weight = 2;
+                } else if (role === 'familia') {
+                    borderColor = '#64748B';
+                    weight = 1;
+                }
+
+                const markerOptions = {
+                    radius: 8,
+                    fillColor: color,
+                    color: borderColor,
+                    weight: weight,
+                    fillOpacity: 0.8,
+                    className: className
+                };
+
+                if (markers[user.uid]) {
+                    markers[user.uid].setLatLng([lat, lon]);
+                    markers[user.uid].setStyle(markerOptions);
+                }
                 else {
-                    const marker = L.circleMarker([lat, lon], { radius: 10, fillColor: color, color: "#fff", weight: 2, opacity: 1, fillOpacity: 0.9 }).addTo(map);
-                    marker.bindPopup(`<b>${user.name}</b><br/>Ubicación: ${user.location_display}`);
+                    const marker = L.circleMarker([lat, lon], markerOptions).addTo(map);
+
+                    let tacticalInfo = '';
+                    if (user.sector || user.estudiantes_cargo) {
+                        tacticalInfo = `<br/><span style="color:#F59E0B"><b>SECTOR:</b> ${user.sector || 'N/A'}</span><br/><b>ESTUDIANTES:</b> ${user.estudiantes_cargo || '0'}`;
+                    }
+
+                    const gradeInfo = user.role.toLowerCase() === 'estudiante' ? ` [${user.grade || '?'}]` : '';
+                    marker.bindPopup(`<div style="font-family:'JetBrains Mono'; font-size:10px;"><b>${user.name}${gradeInfo}</b><br/>${timeStr}<br/>${user.location_display}${tacticalInfo}</div>`);
+
+                    // Sincronizar click en mapa con lista lateral
+                    marker.on('click', () => {
+                        document.querySelectorAll('.unit-item').forEach(el => el.classList.remove('selected'));
+                        const item = document.getElementById(`unit-${user.uid}`);
+                        if (item) {
+                            item.classList.add('selected');
+                            item.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }
+                    });
+
                     markers[user.uid] = marker;
                 }
             });
-            document.getElementById('totalCount').innerText = users.filter(u => u.location).length;
         }
 
         function searchUser() {
             const query = document.getElementById('search').value.toLowerCase();
             if (!query) return;
-            const targetAlert = (selectedAlertId === "latest") ? allAlertsToday[0] : allAlertsToday.find(a => a.message_id === selectedAlertId);
-            const user = targetAlert.users.find(u => u.name.toLowerCase().includes(query) || u.dni.includes(query));
-            if (user && markers[user.uid]) { map.flyTo(markers[user.uid].getLatLng(), 20); markers[user.uid].openPopup(); }
+            const user = currentUsersData.find(u => u.name.toLowerCase().includes(query) || u.uid.includes(query));
+            if (user && user.location && markers[user.uid]) focusUser(user.uid);
         }
 
         function logout() { localStorage.removeItem('ag_token'); location.reload(); }
-
         init();
     </script>
 </body>

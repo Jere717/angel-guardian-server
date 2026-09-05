@@ -6,7 +6,7 @@ import queue
 import socket
 import threading
 import tkinter as tk
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -1031,8 +1031,12 @@ class AlertGui:
         """Obtiene datos del endpoint y actualiza la tabla"""
         next_refresh_seconds = READINGS_REFRESH_IDLE_SECONDS
         try:
-            data = self._api_request("GET", "/api/v1/dashboard/today-readings")
+            # v6.5.6: Forzar fecha actual para evitar desajustes de zona horaria
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            data = self._api_request("GET", f"/api/v1/dashboard/today-readings?date={today_str}")
+
             if data.get("status") != "success":
+                logging.error(f"Error Lecturas: {data.get('message', 'Desconocido')}")
                 return
 
             alerts = data.get("data", {}).get("alerts", [])
@@ -1126,9 +1130,9 @@ class AlertGui:
 
                 self._update_role_readings(role_key)
 
-        except (URLError, Exception):
-            # Si hay error (servidor no disponible), simplemente ignorar
-            pass
+        except Exception as e:
+            # v6.5.6: Reportar error en lugar de ignorar silenciosamente
+            logging.error(f"Error Lecturas: {str(e)}")
         finally:
             if self._current_view == "readings":
                 if self._readings_refresh_job:
@@ -1146,16 +1150,36 @@ class AlertGui:
                 pass
             self._readings_refresh_job = None
 
+    def _format_timestamp_local(self, value: str | None, only_time: bool = False) -> str:
+        """Convierte un timestamp ISO8601 UTC a hora local legible."""
+        if not value or value == "-" or "Pendiente" in value:
+            return value or "-"
+        try:
+            # Manejar formato Z o +00:00
+            raw = value.strip()
+            if raw.endswith("Z"):
+                raw = raw[:-1] + "+00:00"
+            dt_utc = datetime.fromisoformat(raw)
+            if dt_utc.tzinfo is None:
+                dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+            # Convertir explícitamente a local
+            dt_local = dt_utc.astimezone()
+            if only_time:
+                return dt_local.strftime("%H:%M:%S")
+            return dt_local.strftime("%d/%m/%y %H:%M:%S")
+        except Exception:
+            return value
+
     def _format_alert_label(self, alert: dict) -> str:
         title = (alert.get("title") or "Sin título").strip()
         message_id = (alert.get("message_id") or "").strip()
         sent_at = (alert.get("sent_at") or "").strip()
-        time_label = "-"
-        if "T" in sent_at:
-            try:
-                time_label = sent_at.split("T")[1][:5]
-            except Exception:
-                time_label = "-"
+
+        # v6.5.6: Usar conversión a local
+        time_label = self._format_timestamp_local(sent_at, only_time=True)
+        if time_label and len(time_label) > 5:
+            time_label = time_label[:5] # HH:MM
+
         trimmed_title = title if len(title) <= 28 else f"{title[:28]}…"
         if message_id:
             return f"{time_label} · {trimmed_title} [{message_id}]"
@@ -1248,9 +1272,12 @@ class AlertGui:
             name = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip() or user.get("name", "N/A")
             grade_value = user.get("grade")
             grade = "-" if grade_value in (None, "") else str(grade_value)
-            hora = user.get("read_at", "-")
-            if hora and "T" in hora:
-                hora = hora.split("T")[1][:5]
+
+            # v6.5.6: Conversión a local
+            hora = self._format_timestamp_local(user.get("read_at"), only_time=True)
+            if hora and len(hora) > 5:
+                hora = hora[:5]
+
             tree.insert("", "end", values=(dni, name, grade, hora))
 
         total_users = self._readings_role_totals.get(role_key, 0)
@@ -2036,7 +2063,10 @@ class AlertGui:
         for schedule in items:
             schedule_id = schedule.get("schedule_id")
             status = schedule.get("status", "")
-            send_at = schedule.get("send_at", "")
+
+            # v6.5.6: Conversión a local para envios programados
+            send_at = self._format_timestamp_local(schedule.get("send_at", ""))
+
             title = schedule.get("title", "")
             targets = self._format_schedule_targets(schedule)
             tag = ""

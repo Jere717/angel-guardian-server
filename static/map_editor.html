@@ -6,91 +6,184 @@
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css" />
     <style>
-        body { margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; display: flex; height: 100vh; background: #f0f2f5; }
-        #map { flex-grow: 1; height: 100%; z-index: 1; }
-        .sidebar {
-            width: 380px; background: white; padding: 25px; box-shadow: 4px 0 15px rgba(0,0,0,0.05);
-            z-index: 100; overflow-y: auto; display: flex; flex-direction: column;
+        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700;800&family=Segoe+UI:wght@400;700;900&display=swap');
+
+        :root {
+            --bg-dark: #0F172A;
+            --panel-bg: rgba(15, 23, 42, 0.95);
+            --accent-blue: #2563EB;
+            --tactical-green: #10B981;
+            --tactical-yellow: #F59E0B;
+            --tactical-red: #EF4444;
+            --text-main: #E5EDF7;
+            --text-muted: #94A3B8;
+            --border-color: #1E293B;
         }
-        h2 { margin-top: 0; font-size: 22px; color: #1a73e8; font-weight: 800; letter-spacing: -0.5px; }
-        .section-title { font-weight: 700; margin-top: 25px; font-size: 11px; color: #5f6368; text-transform: uppercase; letter-spacing: 1px; border-bottom: 1px solid #f1f3f4; padding-bottom: 8px; margin-bottom: 10px; }
 
-        input, select, button { width: 100%; margin-top: 8px; margin-bottom: 8px; padding: 12px; border-radius: 8px; border: 1px solid #dee2e6; box-sizing: border-box; font-size: 14px; }
-        .btn-blue { background: #1a73e8; color: white; border: none; font-weight: 700; cursor: pointer; transition: all 0.2s; }
-        .btn-blue:hover { background: #1765cc; transform: translateY(-1px); box-shadow: 0 4px 12px rgba(26,115,232,0.3); }
-        .btn-green { background: #34a853; color: white; border: none; font-weight: 700; cursor: pointer; }
-        .btn-outline { background: white; color: #1a73e8; border: 2px solid #e8f0fe; font-weight: 700; cursor: pointer; }
-        .btn-outline:hover { background: #f8fbff; border-color: #1a73e8; }
+        body { margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; display: flex; height: 100vh; background: var(--bg-dark); color: var(--text-main); overflow: hidden; }
+        #map { flex-grow: 1; height: 100%; z-index: 1; filter: saturate(0.8) contrast(1.1) brightness(0.9); }
 
-        .zone-item { background: #f8f9fa; border-radius: 8px; padding: 12px; margin-bottom: 8px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; border: 1px solid #f1f3f4; cursor: pointer; }
-        .zone-item:hover { border-color: #1a73e8; background: #f1f3f4; }
-        .delete-btn { width: auto; background: #fee2e2; color: #dc2626; border: none; padding: 6px 10px; cursor: pointer; border-radius: 6px; font-size: 11px; font-weight: 700; margin-left: 5px; }
-        .delete-btn:hover { background: #fecaca; }
+        /* Efecto Scanlines Militar */
+        body::after {
+            content: ""; position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: linear-gradient(rgba(18, 16, 16, 0) 50%, rgba(0, 0, 0, 0.05) 50%);
+            z-index: 9999; background-size: 100% 4px; pointer-events: none; opacity: 0.1;
+        }
 
-        /* Pantalla de Login */
+        .sidebar {
+            width: 360px; background: var(--panel-bg); padding: 25px; box-shadow: 10px 0 40px rgba(0,0,0,0.6);
+            z-index: 100; overflow-y: auto; display: flex; flex-direction: column; border-right: 1px solid var(--border-color);
+            backdrop-filter: blur(12px); border-top: 4px solid var(--accent-blue);
+        }
+
+        h2 { margin-top: 0; font-size: 18px; color: #fff; font-weight: 800; font-family: 'JetBrains Mono', monospace; letter-spacing: 1px; text-transform: uppercase; }
+        .section-title { font-family: 'JetBrains Mono', monospace; font-size: 9px; color: var(--accent-blue); text-transform: uppercase; margin-top: 25px; margin-bottom: 10px; font-weight: 800; letter-spacing: 2px; border-bottom: 1px solid var(--border-color); padding-bottom: 8px; }
+
+        input, select, button {
+            width: 100%; margin-top: 8px; margin-bottom: 8px; padding: 12px; border-radius: 4px;
+            border: 1px solid var(--border-color); box-sizing: border-box; font-size: 13px;
+            transition: all 0.2s; background: rgba(0,0,0,0.3); color: var(--text-main);
+            font-family: 'JetBrains Mono', monospace;
+        }
+
+        input:focus, select:focus { border-color: var(--accent-blue); outline: none; background: rgba(37, 99, 235, 0.05); }
+
+        .btn-blue { background: var(--accent-blue); color: white; border: none; font-weight: 800; cursor: pointer; text-transform: uppercase; letter-spacing: 1px; }
+        .btn-blue:hover { filter: brightness(1.2); }
+        .btn-outline { background: transparent; color: var(--accent-blue); border: 1px solid var(--accent-blue); font-weight: 800; cursor: pointer; text-transform: uppercase; font-size: 11px; }
+        .btn-outline:hover { background: var(--accent-blue); color: #fff; }
+
+        .zone-item {
+            background: rgba(255,255,255,0.02); border: 1px solid var(--border-color);
+            border-radius: 4px; padding: 12px; margin-bottom: 8px; font-size: 11px;
+            display: flex; justify-content: space-between; align-items: center; cursor: pointer;
+            transition: all 0.2s;
+        }
+        .zone-item:hover { border-color: var(--accent-blue); background: rgba(37, 99, 235, 0.05); }
+        .zone-name { font-weight: 800; color: #fff; font-family: 'JetBrains Mono', monospace; }
+
+        .delete-btn {
+            width: auto; background: rgba(239, 68, 68, 0.1); color: var(--tactical-red);
+            border: 1px solid var(--tactical-red); padding: 4px 8px; cursor: pointer;
+            border-radius: 2px; font-size: 9px; font-weight: 800; margin-left: 5px;
+            text-transform: uppercase;
+        }
+        .delete-btn:hover { background: var(--tactical-red); color: #fff; }
+
+        .edit-btn {
+            width: auto; background: rgba(37, 99, 235, 0.1); color: var(--accent-blue);
+            border: 1px solid var(--accent-blue); padding: 4px 8px; cursor: pointer;
+            border-radius: 2px; font-size: 9px; font-weight: 800; margin-left: 5px;
+            text-transform: uppercase;
+        }
+        .edit-btn:hover { background: var(--accent-blue); color: #fff; }
+
+        /* Pantalla de Login Tactical */
         #loginScreen {
             position: fixed; top: 0; left: 0; width: 100%; height: 100%;
-            background: linear-gradient(135deg, #1a73e8 0%, #0d47a1 100%);
-            z-index: 10000; display: flex; justify-content: center; align-items: center;
+            background: var(--bg-dark); z-index: 10000; display: flex; justify-content: center; align-items: center;
         }
         .login-card {
-            background: white; padding: 40px; border-radius: 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.3);
-            width: 320px; text-align: center;
+            background: rgba(15, 23, 42, 0.8); padding: 50px; border-radius: 4px; border: 2px solid var(--accent-blue);
+            width: 340px; text-align: center; box-shadow: 0 0 60px rgba(37, 99, 235, 0.2);
+        }
+        .login-card h3 { font-family: 'JetBrains Mono', monospace; color: #fff; font-weight: 800; margin-bottom: 5px; }
+        .login-card p { color: var(--accent-blue); font-size: 9px; font-weight: 800; letter-spacing: 2px; margin-bottom: 30px; text-transform: uppercase; }
+
+        #vertexEditor {
+            background: rgba(37, 99, 235, 0.05); padding: 15px; border-radius: 4px;
+            border: 1px dashed var(--accent-blue); margin-top: 15px;
         }
 
-        #vertexEditor { background: #f8f9fa; padding: 10px; border-radius: 8px; border: 1px dashed #dadce0; margin-top: 10px; }
-        .vertex-row { display: flex; gap: 5px; margin-bottom: 5px; }
-        .vertex-row input { margin: 0; font-size: 10px; padding: 4px; }
+        .status-badge {
+            padding: 2px 6px; border-radius: 2px; font-size: 8px; font-weight: 900;
+            background: var(--tactical-green); color: #000; margin-left: 10px;
+        }
+
+        ::-webkit-scrollbar { width: 4px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: var(--border-color); }
+        ::-webkit-scrollbar-thumb:hover { background: var(--accent-blue); }
+
+        /* Leaflet Draw Custom Styles for Dark Theme */
+        .leaflet-draw-toolbar a { background-color: var(--panel-bg) !important; border-bottom: 1px solid var(--border-color) !important; color: #fff !important; }
+        .leaflet-draw-toolbar a:hover { background-color: var(--accent-blue) !important; }
+        .leaflet-draw-actions { background-color: var(--panel-bg) !important; }
+        .leaflet-draw-actions li a { background-color: var(--panel-bg) !important; color: #fff !important; }
+        .leaflet-draw-actions li a:hover { background-color: var(--tactical-red) !important; }
+
+        /* Etiquetas de Zona Legibles */
+        .zone-label {
+            background: rgba(15, 23, 42, 0.85) !important;
+            border: 1px solid var(--accent-blue) !important;
+            color: #fff !important;
+            font-weight: 800 !important;
+            font-family: 'JetBrains Mono', monospace !important;
+            font-size: 10px !important;
+            padding: 4px 8px !important;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.5) !important;
+            border-radius: 4px !important;
+            text-transform: uppercase;
+        }
+        .zone-label-master { border-color: var(--tactical-red) !important; color: var(--tactical-red) !important; }
     </style>
 </head>
 <body>
 
     <div id="loginScreen" style="display:none;">
         <div class="login-card">
-            <div style="font-size: 40px; margin-bottom: 15px;">🛡️</div>
-            <h3>Ángel Guardián</h3>
-            <p>Ingrese el Token de Seguridad para gestionar el Escudo Geográfico.</p>
-            <input type="password" id="tokenInput" placeholder="••••••••" onkeyup="if(event.key==='Enter') attemptLogin()"/>
-            <button class="btn-blue" onclick="attemptLogin()">INICIAR SESIÓN</button>
-            <div id="loginError" style="color:#dc2626; font-size:11px; margin-top:10px; display:none;">Token inválido.</div>
+            <div style="font-size: 40px; margin-bottom: 20px;">🛡️</div>
+            <h3>SISTEMA ÁNGEL</h3>
+            <p>OPERATIONAL SHIELD CONFIG v5.9</p>
+            <input type="password" id="tokenInput" class="search-box" style="text-align:center; font-size:20px;" placeholder="TOKEN" onkeyup="if(event.key==='Enter') attemptLogin()"/>
+            <button class="btn-blue" onclick="attemptLogin()" style="margin-top:20px; padding:16px;">ENLAZAR TERMINAL</button>
+            <div id="loginError" style="color:var(--tactical-red); font-size:10px; margin-top:20px; display:none; font-weight:800; font-family: 'JetBrains Mono', monospace;">ERROR: ACCESO DENEGADO</div>
         </div>
     </div>
 
     <div class="sidebar">
-        <div style="display:flex; align-items:center; gap:10px; margin-bottom:20px;">
-            <div style="background:#1a73e8; color:white; padding:8px; border-radius:10px; font-weight:900;">AG</div>
+        <div style="display:flex; align-items:center; gap:12px; margin-bottom:10px;">
+            <div style="background:var(--accent-blue); color:white; padding:6px 10px; border-radius:4px; font-weight:900; font-family:'JetBrains Mono'; font-size:12px;">TAC-ED</div>
             <h2>Configurador</h2>
         </div>
 
-        <div class="section-title">Mapa Activo</div>
+        <div class="section-title">Mapa de Operaciones</div>
         <select id="profileSelector" onchange="switchProfile(this.value)"></select>
-        <button class="btn-outline" onclick="createNewProfile()">+ CREAR NUEVO MAPA</button>
+        <button class="btn-outline" onclick="createNewProfile()">+ CREAR NUEVO DESPLIEGUE</button>
 
         <div id="editorPanel" style="display:none;">
-            <div class="section-title" id="editorTitle">Nueva Capa</div>
+            <div class="section-title" id="editorTitle">Capa de Perímetro</div>
             <input type="hidden" id="editingId" value="" />
-            <input type="text" id="zoneName" placeholder="Nombre (ej: Patio, Aula 1)" />
+            <input type="text" id="zoneName" placeholder="Identificador (ej: Sector A)" />
             <select id="zoneType">
                 <option value="true">🛡️ PREDIO MAESTRO</option>
                 <option value="false">📍 ZONA INTERNA</option>
             </select>
 
             <div id="vertexEditor" style="display:none;">
-                <div style="font-size:10px; font-weight:bold; color:#555;">AJUSTE DE PUNTOS</div>
-                <div id="vertexList"></div>
-                <button class="btn-outline" style="font-size:10px; padding:5px;" onclick="applyManualCoords()">Refrescar Dibujo</button>
+                <div style="font-size:9px; font-weight:800; color:var(--accent-blue); font-family:'JetBrains Mono'; margin-bottom:8px;">COORDENADAS DE VÉRTICES</div>
+                <div id="vertexList" style="max-height: 150px; overflow-y: auto;"></div>
+                <button class="btn-outline" style="font-size:9px; margin-top:10px;" onclick="applyManualCoords()">Sincronizar Manualmente</button>
             </div>
 
-            <button id="btnSaveZone" class="btn-blue" onclick="saveCurrentShape()">💾 GUARDAR EN MAPA</button>
-            <button id="btnCancelEdit" class="btn-outline" style="display:none;" onclick="cancelEditing()">CANCELAR EDICIÓN</button>
+            <button id="btnSaveZone" class="btn-blue" onclick="saveCurrentShape()">💾 GUARDAR CAMBIOS</button>
+            <button id="btnCancelEdit" class="btn-outline" style="display:none; color:var(--tactical-red); border-color:var(--tactical-red);" onclick="cancelEditing()">DESCARTAR</button>
 
-            <div class="section-title">Estructura de Capas</div>
+            <div class="section-title">Capas Detectadas</div>
             <div id="zoneList"></div>
         </div>
 
-        <div class="section-title">Herramientas</div>
-        <button class="btn-outline" onclick="exportMap()" style="font-size:12px;">📥 EXPORTAR .JSON</button>
-        <button class="btn-outline" onclick="logout()" style="font-size:12px; color:#6b7280; border-color:#f3f4f6; margin-top:10px;">CERRAR SESIÓN</button>
+        <div style="margin-top: auto;">
+            <div class="section-title">Navegación Táctica</div>
+            <div style="display:flex; gap:4px;">
+                <input type="text" id="jumpCoords" placeholder="Lat, Lon" style="font-size:10px; padding:8px;">
+                <button class="btn-outline" style="width:auto; padding:0 10px;" onclick="jumpToCoords()">Ir</button>
+            </div>
+
+            <div class="section-title">Sistema</div>
+            <button class="btn-outline" onclick="exportMap()" style="font-size:10px;">📥 EXPORTAR CONFIGURACIÓN (.JSON)</button>
+            <button class="btn-outline" onclick="logout()" style="font-size:10px; color:var(--text-muted); border-color:var(--border-color); margin-top:10px;">CERRAR TERMINAL</button>
+        </div>
     </div>
 
     <div id="map"></div>
@@ -99,16 +192,37 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
     <script>
         const defaultCenter = [-42.0392062, -71.5653384]; // Agro-717
-        const map = L.map('map', { zoomControl: false }).setView(defaultCenter, 18);
+        const map = L.map('map', {
+            zoomControl: false,
+            attributionControl: false,
+            maxZoom: 18,
+            minZoom: 5
+        }).setView(defaultCenter, 18);
 
-        L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}').addTo(map);
+        // Mapa Base Satelital de Alta Calidad
+        L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+            maxZoom: 18,
+            attribution: 'Esri, Maxar'
+        }).addTo(map);
+
+        // Capa de Etiquetas sutil
+        L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', {
+            pane: 'shadowPane',
+            opacity: 0.6,
+            maxZoom: 18
+        }).addTo(map);
+
         L.control.zoom({ position: 'bottomright' }).addTo(map);
 
         const drawnItems = new L.FeatureGroup();
         map.addLayer(drawnItems);
 
         const drawControl = new L.Control.Draw({
-            draw: { polygon: true, rectangle: true, circle: false, marker: false, circlemarker: false, polyline: false },
+            draw: {
+                polygon: { allowIntersection: false, showArea: true, shapeOptions: { color: '#2563EB' } },
+                rectangle: { shapeOptions: { color: '#2563EB' } },
+                circle: false, marker: false, circlemarker: false, polyline: false
+            },
             edit: { featureGroup: drawnItems }
         });
         map.addControl(drawControl);
@@ -123,15 +237,15 @@
                 document.getElementById('loginScreen').style.display = 'flex';
                 return;
             }
-            await loadProfiles();
+            await loadProfiles(false);
         }
 
         function attemptLogin() {
             const val = document.getElementById('tokenInput').value;
-            if (val) { AG_TOKEN = val; loadProfiles(); }
+            if (val) { AG_TOKEN = val; loadProfiles(true); }
         }
 
-        async function loadProfiles() {
+        async function loadProfiles(showError = false) {
             try {
                 const resp = await fetch('/api/v1/geo/profiles', { headers: {'Authorization': 'Bearer ' + AG_TOKEN} });
                 if (resp.ok) {
@@ -150,13 +264,17 @@
                     if (selectedProfileId) loadZones(selectedProfileId);
                 } else {
                     document.getElementById('loginScreen').style.display = 'flex';
-                    document.getElementById('loginError').style.display = 'block';
+                    if (showError || AG_TOKEN) {
+                        document.getElementById('loginError').style.display = 'block';
+                    }
                 }
-            } catch (e) { alert("Error de conexión"); }
+            } catch (e) {
+                if (showError) alert("FALLO DE COMUNICACIÓN CON SERVIDOR");
+            }
         }
 
         async function createNewProfile() {
-            const name = prompt("Nombre del nuevo mapa:");
+            const name = prompt("IDENTIFICADOR DEL NUEVO DESPLIEGUE:");
             if (!name) return;
             await fetch('/api/v1/geo/profiles', {
                 method: 'POST', headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + AG_TOKEN},
@@ -167,7 +285,7 @@
 
         async function switchProfile(id) {
             selectedProfileId = id;
-            if (confirm("¿Activar este mapa como oficial?")) {
+            if (confirm("¿ESTABLECER COMO MAPA OPERATIVO ACTUAL?")) {
                 await fetch(`/api/v1/geo/profiles/${id}/activate`, {
                     method: 'POST', headers: {'Authorization': 'Bearer ' + AG_TOKEN}
                 });
@@ -186,17 +304,35 @@
             list.innerHTML = '';
 
             zonesData.forEach(z => {
-                const color = z.is_master_perimeter ? '#ea4335' : '#1a73e8';
-                const layer = L.geoJSON(z.coordinates, { style: { color: color, fillOpacity: 0.15 } });
-                layer.addTo(map).bindPopup(`<b>${z.name}</b>`);
+                const isMaster = z.is_master_perimeter;
+                const color = isMaster ? '#EF4444' : '#F59E0B';
+                const layer = L.geoJSON(z.coordinates, {
+                    style: {
+                        color: color,
+                        fillOpacity: 0.15,
+                        weight: 2.5,
+                        dashArray: isMaster ? '8, 8' : '0'
+                    }
+                }).addTo(map);
+
+                // Etiqueta siempre visible y legible
+                layer.bindTooltip(z.name, {
+                    permanent: true,
+                    direction: 'center',
+                    className: 'zone-label' + (isMaster ? ' zone-label-master' : '')
+                });
 
                 const item = document.createElement('div');
                 item.className = 'zone-item';
-                item.innerHTML = `<span>${z.name} ${z.is_master_perimeter ? '(M)' : ''}</span>
-                                  <div>
-                                    <button class="delete-btn" style="background:#e8f0fe; color:#1a73e8" onclick="editExistingZone(${z.id}); event.stopPropagation();">EDITAR</button>
-                                    <button class="delete-btn" onclick="deleteZone(${z.id}); event.stopPropagation();">BORRAR</button>
-                                  </div>`;
+                item.innerHTML = `
+                    <div style="display:flex; flex-direction:column;">
+                        <span class="zone-name">${z.name}</span>
+                        <span style="font-size:8px; color:var(--text-muted);">${z.is_master_perimeter ? 'ESCUDO MAESTRO' : 'ZONA TÁCTICA'}</span>
+                    </div>
+                    <div style="display:flex; gap:4px;">
+                        <button class="edit-btn" onclick="editExistingZone(${z.id}); event.stopPropagation();">MOD</button>
+                        <button class="delete-btn" onclick="deleteZone(${z.id}); event.stopPropagation();">X</button>
+                    </div>`;
                 item.onclick = () => { map.fitBounds(layer.getBounds()); };
                 list.appendChild(item);
             });
@@ -215,47 +351,86 @@
             document.getElementById('editingId').value = zone.id;
             document.getElementById('zoneName').value = zone.name;
             document.getElementById('zoneType').value = zone.is_master_perimeter.toString();
-            document.getElementById('btnSaveZone').innerText = "💾 ACTUALIZAR CAPA";
+            document.getElementById('btnSaveZone').innerText = "💾 ACTUALIZAR PERÍMETRO";
             document.getElementById('btnCancelEdit').style.display = "block";
 
-            // Convertir GeoJSON a Layer de Leaflet para poder editarlo
-            const tempLayer = L.geoJSON(zone.coordinates).getLayers()[0];
-            currentLayer = tempLayer;
-            drawnItems.addLayer(currentLayer);
-            updateVertexEditor();
-            map.fitBounds(currentLayer.getBounds());
+            // Convertir GeoJSON a Layer editable
+                const geojson = L.geoJSON(zone.coordinates);
+                const tempLayer = geojson.getLayers()[0];
+
+                if (!tempLayer) return;
+
+                currentLayer = tempLayer;
+                currentLayer.setStyle({ color: '#2563EB', weight: 4, fillOpacity: 0.3 });
+                drawnItems.addLayer(currentLayer);
+
+                // Configuración de edición profesional para evitar "puntos infinitos"
+                if (currentLayer.editing) {
+                    currentLayer.editing.enable();
+                }
+
+                updateVertexEditor();
+                map.fitBounds(currentLayer.getBounds());
+
+            // Listener para actualizar lista de vértices al arrastrar puntos
+            map.on('draw:editmove', updateVertexEditor);
+            map.on('draw:editresize', updateVertexEditor);
+            currentLayer.on('edit', updateVertexEditor);
         }
 
         function cancelEditing() {
-            document.getElementById('editorTitle').innerText = "Nueva Capa";
+            document.getElementById('editorTitle').innerText = "Capa de Perímetro";
             document.getElementById('editingId').value = "";
             document.getElementById('zoneName').value = "";
-            document.getElementById('btnSaveZone').innerText = "💾 GUARDAR EN MAPA";
+            document.getElementById('btnSaveZone').innerText = "💾 GUARDAR CAMBIOS";
             document.getElementById('btnCancelEdit').style.display = "none";
+
+            if (currentLayer && currentLayer.editing) {
+                currentLayer.editing.disable();
+            }
+
             drawnItems.clearLayers();
             currentLayer = null;
             document.getElementById('vertexEditor').style.display = 'none';
+            map.off('draw:editmove', updateVertexEditor);
+            map.off('draw:editresize', updateVertexEditor);
         }
 
         map.on(L.Draw.Event.CREATED, (e) => {
-            if (currentLayer) drawnItems.removeLayer(currentLayer);
+            if (currentLayer) {
+                if (currentLayer.editing) currentLayer.editing.disable();
+                drawnItems.removeLayer(currentLayer);
+            }
             currentLayer = e.layer;
             drawnItems.addLayer(currentLayer);
+            if (currentLayer.editing) currentLayer.editing.enable();
             updateVertexEditor();
+
+            currentLayer.on('edit', updateVertexEditor);
         });
 
         function updateVertexEditor() {
             const list = document.getElementById('vertexList');
             const container = document.getElementById('vertexEditor');
             list.innerHTML = '';
+
             if (!currentLayer) { container.style.display = 'none'; return; }
             container.style.display = 'block';
 
-            const latlngs = currentLayer.getLatLngs()[0];
+            // Obtener latlngs (manejar polígonos simples y huecos si los hubiera)
+            let latlngs = currentLayer.getLatLngs();
+            if (Array.isArray(latlngs[0])) latlngs = latlngs[0];
+
             latlngs.forEach((ll, i) => {
                 const row = document.createElement('div');
                 row.className = 'vertex-row';
-                row.innerHTML = `<input type="text" value="${ll.lat.toFixed(7)}"> <input type="text" value="${ll.lng.toFixed(7)}">`;
+                row.style.display = 'flex';
+                row.style.gap = '4px';
+                row.style.marginBottom = '4px';
+                row.innerHTML = `
+                    <input type="text" value="${ll.lat.toFixed(7)}" style="padding:4px; font-size:9px; margin:0;">
+                    <input type="text" value="${ll.lng.toFixed(7)}" style="padding:4px; font-size:9px; margin:0;">
+                `;
                 list.appendChild(row);
             });
         }
@@ -269,13 +444,17 @@
                 newLatLngs.push([parseFloat(inputs[0].value), parseFloat(inputs[1].value)]);
             });
             currentLayer.setLatLngs(newLatLngs);
+            if (currentLayer.editing) {
+                currentLayer.editing.disable();
+                currentLayer.editing.enable();
+            }
             map.fitBounds(currentLayer.getBounds());
         }
 
         async function saveCurrentShape() {
-            if (!currentLayer) return alert("Dibuja o selecciona un área primero");
+            if (!currentLayer) return alert("DIBUJE O SELECCIONE UN ÁREA PRIMERO");
             const name = document.getElementById('zoneName').value;
-            if (!name) return alert("Ingresa un nombre");
+            if (!name) return alert("INGRESE UN IDENTIFICADOR");
 
             const editingId = document.getElementById('editingId').value;
 
@@ -287,7 +466,6 @@
                 profile_id: selectedProfileId
             };
 
-            // Si estamos editando, borramos la vieja para reemplazarla (v5.6 logic simplificada)
             if (editingId) {
                 await fetch(`/api/v1/geo/zones/${editingId}`, { method: 'DELETE', headers: {'Authorization': 'Bearer ' + AG_TOKEN} });
             }
@@ -298,14 +476,15 @@
             });
 
             if (resp.ok) {
-                alert(editingId ? "Capa actualizada" : "Capa guardada");
                 cancelEditing();
                 loadZones(selectedProfileId);
+            } else {
+                alert("ERROR AL GUARDAR CAMBIOS");
             }
         }
 
         async function deleteZone(id) {
-            if (!confirm("¿Borrar esta capa definitivamente?")) return;
+            if (!confirm("¿CONFIRMAR ELIMINACIÓN PERMANENTE?")) return;
             await fetch(`/api/v1/geo/zones/${id}`, { method: 'DELETE', headers: {'Authorization': 'Bearer ' + AG_TOKEN} });
             loadZones(selectedProfileId);
         }
@@ -316,8 +495,29 @@
             const blob = new Blob([JSON.stringify(data.data)], { type: 'application/json' });
             const url = window.URL.createObjectURL(blob);
             const a = document.createElement('a');
-            a.href = url; a.download = 'mapa_717.json'; a.click();
+            a.href = url; a.download = 'config_geofence.json'; a.click();
         }
+
+        function jumpToCoords() {
+            const val = document.getElementById('jumpCoords').value;
+            if (!val.includes(',')) return alert("FORMATO REQUERIDO: Lat, Lon");
+            const [lat, lon] = val.split(',').map(Number);
+            if (isNaN(lat) || isNaN(lon)) return alert("COORDENADAS INVÁLIDAS");
+            map.flyTo([lat, lon], 19);
+            L.circleMarker([lat, lon], { radius: 5, color: '#F59E0B' }).addTo(map).fadeOut(2000);
+        }
+
+        L.Layer.prototype.fadeOut = function (duration) {
+            const self = this;
+            let opacity = 1;
+            const interval = 50;
+            const step = interval / duration;
+            const timer = setInterval(() => {
+                opacity -= step;
+                if (opacity <= 0) { clearInterval(timer); map.removeLayer(self); }
+                else { self.setStyle({ opacity: opacity, fillOpacity: opacity * 0.5 }); }
+            }, interval);
+        };
 
         function logout() { localStorage.removeItem('ag_token'); location.reload(); }
 

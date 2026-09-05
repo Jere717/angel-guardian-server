@@ -38,8 +38,11 @@ class SyncService:
         self.session = requests.Session()
         self.running = False
         
-        # Headers con autenticación
-        self.headers = {"Content-Type": "application/json"}
+        # Headers con autenticación y User-Agent real para evitar bloqueos de hosting
+        self.headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 AngelGuardianServer/1.1"
+        }
         if self.api_key:
             self.headers["X-API-Key"] = self.api_key
         
@@ -134,11 +137,18 @@ class SyncService:
     def get_pending_activations(self) -> List[Dict]:
         """Consulta activaciones híbridas pendientes en el hosting."""
         try:
-            response = self.session.get(self.endpoint_activations_pending, headers=self.headers, timeout=15)
+            # Forzamos una petición fresca sin usar la sesión persistente
+            # para evitar problemas de Keep-Alive con LiteSpeed
+            response = requests.get(
+                self.endpoint_activations_pending,
+                headers=self.headers,
+                timeout=25,
+                verify=True
+            )
             response.raise_for_status()
             return response.json()
         except Exception as e:
-            logger.warning(f"❌ Error GET activations: {str(e)}")
+            logger.warning(f"❌ Error GET activations ({self.endpoint_activations_pending}): {str(e)}")
             return []
 
     def get_pending_alerts(self) -> List[Dict]:
@@ -274,6 +284,8 @@ class SyncService:
         status: Optional[int] = None,
         location: Optional[str] = None,
         uid: Optional[str] = None,
+        sector: Optional[str] = None,
+        estudiantes_cargo: Optional[int] = None,
     ) -> tuple:
         """
         Procesa una confirmación de lectura del buzón.
@@ -328,7 +340,9 @@ class SyncService:
                 user_id=user_id,
                 status=status,
                 location=location,
-                uid=uid
+                uid=uid,
+                sector=sector,
+                estudiantes_cargo=estudiantes_cargo,
             )
             
             if user is None:
@@ -377,6 +391,7 @@ class SyncService:
                 break
             
             iteration += 1
+            logger.info(f"📡 [Radar Nube] Ciclo #{iteration} - Buscando actividad en internet...")
 
             # Abrimos sesión para esta iteración
             db: Session = db_factory()
@@ -384,27 +399,32 @@ class SyncService:
                 # --- 1. PROCESAR ACTIVACIONES HÍBRIDAS (Radar Siempre Activo) ---
                 activations = self.get_pending_activations()
                 if activations:
+                    logger.info(f"📡 Radar Nube: Detectadas {len(activations)} solicitudes de activación pendientes.")
                     from app.services.activation_service import ActivationService
                     processed_act_ids = []
                     for act in activations:
-                        # Usamos UID si existe, sino DNI
                         identifier = act.get('uid') or act.get('dni')
                         if not identifier:
                             logger.warning("❌ Activación ignorada: falta UID y DNI en la solicitud.")
                             processed_act_ids.append(act['id'])
                             continue
 
+                        logger.info(f"⏳ Procesando activación local para ID: {identifier}...")
                         res = ActivationService.process_activation(
                             db, identifier, act['code'], act['device_uuid'], act['fcm_token'], act['role']
                         )
+
                         if res['status'] == 'success':
                             processed_act_ids.append(act['id'])
-                            logger.info(f"✅ Activación híbrida exitosa para ID: {identifier}")
+                            logger.info(f"✅ ÉXITO: Dispositivo vinculado localmente para {identifier}.")
                         else:
-                            logger.warning(f"❌ Activación híbrida fallida ({identifier}): {res['message']}")
+                            logger.warning(f"❌ FALLO local para {identifier}: {res.get('message')}")
+                            # Si el error es 'Código ya utilizado' o 'Usuario no encontrado',
+                            # lo marcamos como procesado para no trabar el radar.
                             processed_act_ids.append(act['id'])
 
                     if processed_act_ids:
+                        logger.info(f"📤 Notificando a la nube el procesamiento de {len(processed_act_ids)} registros...")
                         self.acknowledge_activations(processed_act_ids)
 
                 # --- 1.5 PROCESAR ALERTAS REMOTAS (Sincronización Bidireccional) ---
@@ -446,6 +466,7 @@ class SyncService:
                             dni = conf.get("dni"); uid = conf.get("uid"); message_id = conf.get("id_alerta")
                             timestamp_str = conf.get("timestamp"); method = conf.get("metodo", "HOSTING")
                             status = conf.get("status"); location = conf.get("location")
+                            sector = conf.get("sector"); cargo = conf.get("estudiantes_cargo")
                             conf_id = conf.get("id")
 
                             if not (dni or uid) or not message_id or not timestamp_str: continue
@@ -453,7 +474,8 @@ class SyncService:
                             success, error = self.process_confirmation(
                                 db=db, dni=dni, message_id=message_id,
                                 timestamp_str=timestamp_str, communication_method=method,
-                                status=status, location=location, uid=uid
+                                status=status, location=location, uid=uid,
+                                sector=sector, estudiantes_cargo=cargo
                             )
                             if success and conf_id: processed_ids.append(conf_id)
                         
