@@ -47,7 +47,9 @@ def sync_user_status_to_hosting(
         "first_name": user.first_name,
         "last_name": user.last_name,
         "initial_grade": user.initial_grade,
+        "rank": user.rank, # v7.1.3: Sincronización de cargo
         "device_id": device.id if device else None,
+        "device_name": device.device_name if device else None,
         "active": bool(user.active),
         "fcm_state": fcm_state,
         "is_gatillador": bool(user.is_gatillador),
@@ -97,6 +99,36 @@ def sync_user_devices_to_hosting(user: models.User, db: Session, settings, sessi
         try:
             client.post(endpoint, json=payload, headers=headers, timeout=5)
         except Exception: pass
+
+def sync_alert_to_hosting(detail: models.Message, targets: list[str], settings) -> bool:
+    """v7.5.1: Sincroniza el contenido y los destinatarios de la alerta con el hosting."""
+    if not settings.hosting_sync_enabled or not settings.hosting_base_url:
+        return True
+
+    base_url = settings.hosting_base_url.rstrip("/")
+    endpoint = f"{base_url}/alerts/sync" if "/api/" in base_url else f"{base_url}/api/angel_guardian_v2/alerts/sync"
+
+    payload = {
+        "alert": {
+            "message_id": detail.message_id,
+            "title": detail.title,
+            "body": detail.body,
+            "category": getattr(detail, 'category', 'EMERGENCY'),
+            "sender_name": getattr(detail, 'sender_name', None),
+            "sender_role": getattr(detail, 'sender_role', None),
+        },
+        "targets": targets # v7.5.1 Memoria de audiencia
+    }
+
+    headers = {"Content-Type": "application/json"}
+    if settings.hosting_api_key:
+        headers["X-API-Key"] = settings.hosting_api_key
+
+    try:
+        response = requests.post(endpoint, json=payload, headers=headers, timeout=10)
+        return response.status_code < 400
+    except Exception:
+        return False
 
 def delete_device_from_hosting(device_uuid: str, settings) -> bool:
     """Borra un dispositivo específico de la nube."""

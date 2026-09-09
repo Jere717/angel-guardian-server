@@ -286,6 +286,7 @@ class SyncService:
         uid: Optional[str] = None,
         sector: Optional[str] = None,
         estudiantes_cargo: Optional[int] = None,
+        battery: Optional[int] = None, # v7.4
     ) -> tuple:
         """
         Procesa una confirmación de lectura del buzón.
@@ -304,6 +305,7 @@ class SyncService:
             status: Código de estado (1, 2, 3)
             location: Coordenadas "lat,long"
             uid: UID del usuario (Nuevo estándar)
+            battery: Nivel de batería (v7.4)
 
         Returns:
             Tupla (success, error_msg)
@@ -343,6 +345,7 @@ class SyncService:
                 uid=uid,
                 sector=sector,
                 estudiantes_cargo=estudiantes_cargo,
+                battery=battery, # v7.4
             )
             
             if user is None:
@@ -467,6 +470,7 @@ class SyncService:
                             timestamp_str = conf.get("timestamp"); method = conf.get("metodo", "HOSTING")
                             status = conf.get("status"); location = conf.get("location")
                             sector = conf.get("sector"); cargo = conf.get("estudiantes_cargo")
+                            battery = conf.get("battery") # v7.4
                             conf_id = conf.get("id")
 
                             if not (dni or uid) or not message_id or not timestamp_str: continue
@@ -475,7 +479,8 @@ class SyncService:
                                 db=db, dni=dni, message_id=message_id,
                                 timestamp_str=timestamp_str, communication_method=method,
                                 status=status, location=location, uid=uid,
-                                sector=sector, estudiantes_cargo=cargo
+                                sector=sector, estudiantes_cargo=cargo,
+                                battery=battery # v7.4
                             )
                             if success and conf_id: processed_ids.append(conf_id)
                         

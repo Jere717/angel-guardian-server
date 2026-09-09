@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 import requests
 from fastapi import Depends, FastAPI, HTTPException, Request, Header
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse, FileResponse
 from collections.abc import Generator
 
 from sqlalchemy import create_engine, func, text
@@ -1259,6 +1259,7 @@ def _ensure_schema_compatibility() -> None:
         "ALTER TABLE operational_alert_credits ADD COLUMN IF NOT EXISTS sender_label VARCHAR(240) NOT NULL DEFAULT 'unknown'",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255)",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_gatillador BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS rank VARCHAR(50)", # v7.1.2: Soporte para cargos
         "ALTER TABLE devices ADD COLUMN IF NOT EXISTS is_authorized_gatillador BOOLEAN DEFAULT FALSE",
         "ALTER TABLE reads ADD COLUMN IF NOT EXISTS status INTEGER",
         "ALTER TABLE reads ADD COLUMN IF NOT EXISTS location VARCHAR(60)",
@@ -1268,6 +1269,7 @@ def _ensure_schema_compatibility() -> None:
         "ALTER TABLE reads ADD COLUMN IF NOT EXISTS estudiantes_cargo INTEGER",
         "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS sector VARCHAR(30)",
         "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS estudiantes_cargo INTEGER",
+        "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS battery INTEGER", # v7.4 Telemetría
         "ALTER TABLE users ALTER COLUMN initial_grade TYPE VARCHAR(3)",
         "ALTER TABLE reads DROP CONSTRAINT IF EXISTS idx_reads_user_message",
         "ALTER TABLE reads DROP CONSTRAINT IF EXISTS reads_user_id_message_id_key",
@@ -1339,6 +1341,11 @@ async def validation_exception_handler(_, exc: RequestValidationError) -> JSONRe
         status_code=422,
         content=api_response("error", "Validacion fallida", {"errors": exc.errors()}),
     )
+
+
+@app.get("/")
+def read_root():
+    return RedirectResponse(url="/static/index.html")
 
 
 @app.get("/api/v1/status")
@@ -1506,7 +1513,8 @@ def trigger_alert(
     gatillador: models.User = Depends(authenticate_gatillador),
 ) -> dict:
     trigger_user = gatillador.name
-    trigger_role = gatillador.role
+    # v7.1.2: Priorizamos el Cargo Institucional (rank) sobre el rol genérico
+    trigger_role = gatillador.rank or gatillador.role
 
     content = _trigger_alert_content(payload)
     event_id = content["event_id"]
@@ -1690,6 +1698,7 @@ def list_users(
                 "last_name": user.last_name,
                 "name": user.name,
                 "role": user.role,
+                "rank": user.rank, # v7.1.4: Incluido en la respuesta del listado
                 "initial_grade": user.initial_grade,
                 "active": user.active,
                 "is_gatillador": user.is_gatillador,
@@ -2361,10 +2370,11 @@ async def receive_confirmation(
         location = body.location
         sector = body.sector
         estudiantes_cargo = body.estudiantes_cargo
+        battery = body.battery # v7.4
 
         if debug_enabled:
             logger.info(
-                "CONFIRM DEBUG parsed dni=%s uid=%s id_alerta=%s timestamp=%s metodo=%s status=%s location=%s sector=%s cargo=%s",
+                "CONFIRM DEBUG parsed dni=%s uid=%s id_alerta=%s timestamp=%s metodo=%s status=%s location=%s sector=%s cargo=%s battery=%s",
                 dni,
                 uid,
                 message_id,
@@ -2374,6 +2384,7 @@ async def receive_confirmation(
                 location,
                 sector,
                 estudiantes_cargo,
+                battery
             )
             log_path = os.getenv("AG_CONFIRM_DEBUG_FILE", "").strip() or "confirmations_debug.log"
             try:
@@ -2438,6 +2449,7 @@ async def receive_confirmation(
             location=location,
             sector=sector,
             estudiantes_cargo=estudiantes_cargo,
+            battery=battery, # v7.4
         )
         
         # Procesar confirmación
@@ -2702,6 +2714,155 @@ def clear_geo_config(db: Session = Depends(get_db), token: str = Depends(authent
 # DASHBOARD - ANÁLISIS DE LECTURAS DEL DÍA
 # ============================================================================
 
+@app.post("/api/v1/trigger_all_clear/{message_id}")
+def trigger_all_clear(
+    message_id: str,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+) -> dict:
+    """
+    CIERRE POR ALERTA v7.5: Envía una notificación de cierre quirúrgica vinculada
+    a un evento específico. Solo afecta a los receptores de dicha alerta.
+    """
+    # 1. Buscamos la alerta original
+    original_msg = db.query(models.Message).filter(models.Message.message_id == message_id).first()
+    if not original_msg:
+        raise HTTPException(status_code=404, detail="No se encontró la alerta de referencia.")
+
+    # 2. Extraemos la audiencia exacta
+    audience = db.query(models.MessageAudience).filter(models.MessageAudience.message_id == message_id).first()
+    if not audience:
+        raise HTTPException(status_code=404, detail="No se encontró registro de audiencia para esta alerta.")
+
+    targets = audience.targets
+    topics = audience.topics
+    ports = audience.lan_ports
+
+    # 3. Detectamos contexto
+    is_simulacro = "SIMULACRO" in (original_msg.title.upper() + original_msg.body.upper())
+
+    if is_simulacro:
+        title = f"✅ SIMULACRO FINALIZADO"
+        body = f"El ejercicio '{original_msg.title}' ha concluido. Panel táctico desactivado."
+    else:
+        title = f"✅ TODO DESPEJADO"
+        body = f"La situación '{original_msg.title}' ha finalizado. El panel de reporte se ha cerrado."
+
+    alert_metadata = {
+        "category": "SYSTEM",
+        "sender_name": "Mando Central",
+        "sender_role": "Administración",
+        "type": "ALL_CLEAR",
+        "reference_id": message_id, # v7.5 Vínculo de seguridad
+        "priority": "normal"
+    }
+
+    # 4. Envío quirúrgico (Exactamente a la misma audiencia)
+    result = _send_notification(
+        db, title, body, topics, True, True, ports,
+        event_id="ALL-CLEAR-" + message_id[:8],
+        alert_metadata=alert_metadata
+    )
+
+    return api_response("success", f"Evento {message_id} finalizado para: {', '.join(targets)}", result)
+
+    # Enviamos a TODOS los roles por AMBOS canales
+    targets = ["estudiantes", "personal", "familia"]
+    topics = [settings.fcm_topic_students, settings.fcm_topic_staff, settings.fcm_topic_families]
+    ports = [settings.lan_port_estudiante, settings.lan_port_personal, settings.lan_port_familiar]
+
+    result = _send_notification(
+        db, title, body, topics, True, True, ports,
+        event_id="ALL-CLEAR-" + datetime.now().strftime("%Y%m%d%H%M"),
+        alert_metadata=alert_metadata
+    )
+
+    return api_response("success", "Notificación de cierre enviada", result)
+
+
+@app.get("/api/v1/dashboard/global-status")
+def get_global_status(
+    date: str | None = None,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+) -> dict:
+    """
+    VISTA TÁCTICA GLOBAL: Retorna la última ubicación y estado conocido de cada usuario hoy.
+    Independiente de la alerta a la que respondieron.
+    """
+    try:
+        if date:
+            try:
+                target_date = datetime.strptime(date, "%Y-%m-%d")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Fecha inválida")
+        else:
+            target_date = datetime.now()
+
+        # Rango del día
+        now_local = target_date.astimezone()
+        local_today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        local_today_end = local_today_start + timedelta(days=1)
+        today_start = local_today_start.astimezone(timezone.utc)
+        today_end = local_today_end.astimezone(timezone.utc)
+
+        # Subconsulta para obtener el ID de la confirmación más reciente por usuario
+        latest_conf_ids = (
+            db.query(func.max(models.ReadingConfirmation.id))
+            .filter(models.ReadingConfirmation.timestamp >= today_start)
+            .filter(models.ReadingConfirmation.timestamp < today_end)
+            .group_by(models.ReadingConfirmation.uid)
+            .subquery()
+        )
+
+        # Consulta principal con JOIN a usuarios
+        confirmations = (
+            db.query(models.ReadingConfirmation, models.User)
+            .join(models.User, models.User.id == models.ReadingConfirmation.user_id)
+            .filter(models.ReadingConfirmation.id.in_(latest_conf_ids))
+            .all()
+        )
+
+        global_users = []
+        for conf, user in confirmations:
+            location_display = "N/A"
+            if conf.location and "," in conf.location:
+                try:
+                    lat, lon = map(float, conf.location.split(','))
+                    analysis = LocationAnalysisService.analyze_position(db, lat, lon)
+                    location_display = analysis["display"]
+                except: pass
+
+            global_users.append({
+                "dni": user.dni or "N/A",
+                "uid": user.uid or "N/A",
+                "name": user.name,
+                "role": user.role,
+                "grade": user.initial_grade,
+                "read_at": isoformat_z(conf.timestamp),
+                "status_code": conf.status,
+                "location": conf.location,
+                "location_display": location_display,
+                "sector": conf.sector,
+                "estudiantes_cargo": conf.estudiantes_cargo,
+                "battery": conf.battery, # v7.4
+                "is_gatillador": user.is_gatillador,
+                "age_minutes": int((utcnow() - conf.timestamp).total_seconds() / 60)
+            })
+
+        return api_response(
+            "success",
+            "Estado global obtenido",
+            {
+                "date": local_today_start.date().isoformat(),
+                "users": global_users
+            }
+        )
+    except Exception as e:
+        logger.exception("Error en vista global: %s", e)
+        raise HTTPException(status_code=500, detail="Error en vista global")
+
+
 @app.get("/api/v1/dashboard/today-readings")
 def get_today_readings(
     date: str | None = None,
@@ -2787,18 +2948,28 @@ def get_today_readings(
                 "personal": 0,
                 "familia": 0,
             }
-            seen_users = set()
+            # v7.3.2: Mapa de mejores confirmaciones por usuario para esta alerta
+            best_confirmations = {}
+
             for conf in confirmations:
                 user = users_by_id.get(conf.user_id) if conf.user_id is not None else None
                 if user is None and conf.dni:
                     user = users_by_dni.get(conf.dni)
-                if not user:
-                    continue
+                if not user: continue
 
-                user_key = f"user:{user.id}"
-                if user_key in seen_users:
-                    continue
-                seen_users.add(user_key)
+                user_id = user.id
+                # Si ya tenemos una confirmación con ubicación para este usuario, no la sobreescribimos con una vacía
+                if user_id in best_confirmations:
+                    existing = best_confirmations[user_id]["conf"]
+                    # Prioridad: 1. Tiene ubicación, 2. Es más reciente
+                    if not existing.location and conf.location:
+                        best_confirmations[user_id] = {"conf": conf, "user": user}
+                else:
+                    best_confirmations[user_id] = {"conf": conf, "user": user}
+
+            for entry in best_confirmations.values():
+                conf = entry["conf"]
+                user = entry["user"]
 
                 normalized_role = (user.role or "").strip().lower()
                 if normalized_role in read_counts_by_role:
@@ -2830,6 +3001,8 @@ def get_today_readings(
                     "location_display": location_display,
                     "sector": conf.sector,
                     "estudiantes_cargo": conf.estudiantes_cargo,
+                    "battery": conf.battery, # v7.4
+                    "is_gatillador": user.is_gatillador,
                     "status": "✅ Leído"
                 })
             

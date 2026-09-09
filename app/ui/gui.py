@@ -99,8 +99,42 @@ class AlertGui:
         self._init_vars()
         self._build_styles()
         self._build_layout()
-        self._populate_from_config()
+        self._apply_initial_config()
         self._configure_logging()
+
+    def _apply_initial_config(self) -> None:
+        self._set_event_id(generate_event_id(), auto=True)
+        self.title_var.set(self.config.default_title)
+        self.topic_students_var.set(self.config.fcm_topic_students)
+        self.topic_staff_var.set(self.config.fcm_topic_staff)
+        self.topic_families_var.set(self.config.fcm_topic_families)
+        self.lan_port_estudiante_var.set(str(self.config.lan_port_estudiante))
+        self.lan_port_personal_var.set(str(self.config.lan_port_personal))
+        self.lan_port_familiar_var.set(str(self.config.lan_port_familiar))
+        self.broadcast_var.set(self.config.broadcast_address)
+        self.credentials_var.set(self.config.firebase_credentials_path)
+        self.api_base_url_var.set(self.config.api_base_url or self.api_base_url_default)
+        self.alert_category_var.set("OPERATIONAL")
+        self.sender_name_var.set("Servidor Central")
+        self.sender_role_var.set("Administración")
+        self.enable_lan_var.set(self.config.enable_lan)
+        self.enable_fcm_var.set(self.config.enable_fcm)
+        self.use_default_title_var.set(True)
+
+        self.message_text.delete("1.0", "end")
+        self.message_text.insert("1.0", self.config.default_message)
+        self._last_title = self.title_var.get()
+        self._last_message = self._get_message_text()
+        self._update_payload_bytes()
+        self._toggle_lan()
+        self._toggle_fcm()
+        self._toggle_title()
+        self._sync_category_buttons()
+        self._set_schedule_in(5)
+        for delay_ms in (250, 1500, 4000):
+            self.root.after(delay_ms, self._refresh_operational_credits)
+        self.root.after(200, lambda: self._refresh_schedules(silent=True))
+        self._start_schedule_auto_refresh()
 
     def _init_vars(self) -> None:
         self.event_id_var = tk.StringVar()
@@ -165,29 +199,37 @@ class AlertGui:
         self.root.configure(background=self.colors["bg"])
 
     def _build_layout(self) -> None:
-        container = ttk.Frame(self.root, style="Main.TFrame")
-        container.pack(fill="both", expand=True)
+        main_container = ttk.Frame(self.root, style="Main.TFrame")
+        main_container.pack(fill="both", expand=True)
 
-        header = tk.Canvas(container, height=96, highlightthickness=0, bg=self.colors["bg"])
+        header = tk.Canvas(main_container, height=70, highlightthickness=0, bg=self.colors["bg"])
         header.pack(fill="x")
         header.bind("<Configure>", self._draw_header)
         self.header = header
 
+        # Contenedor para Sidebar + Contenido v8.2
+        body_container = ttk.Frame(main_container, style="Main.TFrame")
+        body_container.pack(fill="both", expand=True)
+
         self._views = {}
-        self._view_canvases = {}
+        self._view_canvases = {} # v8.2.1 Fix: Inicialización faltante
         self._nav_buttons = {}
         self._current_view = None
 
-        nav = ttk.Frame(container, padding=(18, 8), style="Nav.TFrame")
-        nav.pack(fill="x")
+        # BARRA LATERAL (v8.2)
+        nav = ttk.Frame(body_container, width=200, padding=(10, 20), style="Nav.TFrame")
+        nav.pack(side="left", fill="y")
+        nav.pack_propagate(False)
         self._build_navbar(nav)
 
-        view_stack = ttk.Frame(container, style="Main.TFrame")
-        view_stack.pack(fill="both", expand=True)
+        # ÁREA DE CONTENIDO
+        view_stack = ttk.Frame(body_container, style="Main.TFrame")
+        view_stack.pack(side="left", fill="both", expand=True)
         view_stack.rowconfigure(0, weight=1)
         view_stack.columnconfigure(0, weight=1)
         self._view_stack = view_stack
 
+        # --- INICIALIZACIÓN DE VISTAS ---
         home_view = self._create_view("home", scrollable=False, padding=18)
         self._build_home_view(home_view)
 
@@ -212,15 +254,21 @@ class AlertGui:
         self._show_view("home")
         self._bind_mousewheel()
 
+        # Barra de estado inferior
+        status = ttk.Frame(main_container, padding=(18, 8), style="Main.TFrame")
+        status.pack(fill="x")
+        ttk.Label(status, text="SERVIDOR ÁNGEL: OPERATIVO", style="Status.TLabel").pack(side="left")
+        ttk.Label(status, text=f"v{self.config.version or '8.2'}", style="Status.TLabel").pack(side="right")
+
     def _build_navbar(self, frame: ttk.Frame) -> None:
         nav_items = [
-            ("home", "Inicio"),
-            ("send", "Enviar"),
-            ("schedule", "Programados"),
-            ("readings", "Lecturas"),
-            ("maps", "Mapas"),
-            ("config", "Configuracion"),
-            ("activity", "Actividad"),
+            ("home", "🏠 Inicio"),
+            ("send", "🚨 Alertas"),
+            ("schedule", "📅 Programados"),
+            ("readings", "✅ Lecturas"),
+            ("maps", "🗺️ Mapas"),
+            ("config", "⚙️ Configuración"),
+            ("activity", "📋 Actividad"),
         ]
         for idx, (key, label) in enumerate(nav_items):
             btn = ttk.Button(
@@ -229,7 +277,7 @@ class AlertGui:
                 style="Nav.TButton",
                 command=lambda k=key: self._show_view(k),
             )
-            btn.pack(side="left", padx=(0 if idx == 0 else 8, 0))
+            btn.pack(side="top", fill="x", pady=2)
             self._nav_buttons[key] = btn
 
     def _show_view(self, key: str) -> None:
@@ -1376,9 +1424,11 @@ class AlertGui:
         tree.configure(yscrollcommand=scrollbar.set)
         scrollbar.grid(row=4, column=1, sticky="ns", pady=(8, 0))
 
-        tree.tag_configure("error", foreground=self.colors["personal"])
-        tree.tag_configure("expired", foreground=self.colors["personal_dark"])
-        tree.tag_configure("sent", foreground=self.colors["estudiantes_dark"])
+        tree.tag_configure("error", foreground=self.colors["danger"])
+        tree.tag_configure("expired", foreground=self.colors["muted"])
+        tree.tag_configure("sent", foreground=self.colors["success"])
+        tree.tag_configure("scheduled", foreground=self.colors["accent"])
+        tree.tag_configure("cancelled", foreground=self.colors["muted"])
 
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(4, weight=1)
@@ -1471,54 +1521,20 @@ class AlertGui:
 
         canvas.create_text(
             24,
-            40,
-            text="Servidor de Alertas",
+            25,
+            text="Centro de Mando Táctico",
             anchor="w",
             fill="#FFFFFF",
             font=self.fonts["display"],
         )
         canvas.create_text(
             24,
-            68,
-            text="Envios LAN y FCM",
+            50,
+            text="SISTEMA ÁNGEL GUARDIÁN - ESTADO: OPERATIVO",
             anchor="w",
             fill=self.colors["header_subtext"],
-            font=self.fonts["small"],
+            font=self.fonts["mono"],
         )
-
-    def _populate_from_config(self) -> None:
-        self._set_event_id(generate_event_id(), auto=True)
-        self.title_var.set(self.config.default_title)
-        self.topic_students_var.set(self.config.fcm_topic_students)
-        self.topic_staff_var.set(self.config.fcm_topic_staff)
-        self.topic_families_var.set(self.config.fcm_topic_families)
-        self.lan_port_estudiante_var.set(str(self.config.lan_port_estudiante))
-        self.lan_port_personal_var.set(str(self.config.lan_port_personal))
-        self.lan_port_familiar_var.set(str(self.config.lan_port_familiar))
-        self.broadcast_var.set(self.config.broadcast_address)
-        self.credentials_var.set(self.config.firebase_credentials_path)
-        self.api_base_url_var.set(self.config.api_base_url or self.api_base_url_default)
-        self.alert_category_var.set("OPERATIONAL")
-        self.sender_name_var.set("Servidor Central")
-        self.sender_role_var.set("Administración")
-        self.enable_lan_var.set(self.config.enable_lan)
-        self.enable_fcm_var.set(self.config.enable_fcm)
-        self.use_default_title_var.set(True)
-
-        self.message_text.delete("1.0", "end")
-        self.message_text.insert("1.0", self.config.default_message)
-        self._last_title = self.title_var.get()
-        self._last_message = self._get_message_text()
-        self._update_payload_bytes()
-        self._toggle_lan()
-        self._toggle_fcm()
-        self._toggle_title()
-        self._sync_category_buttons()
-        self._set_schedule_in(5)
-        for delay_ms in (250, 1500, 4000):
-            self.root.after(delay_ms, self._refresh_operational_credits)
-        self.root.after(200, lambda: self._refresh_schedules(silent=True))
-        self._start_schedule_auto_refresh()
 
     def _generate_event_id(self) -> None:
         self._set_event_id(generate_event_id(), auto=True)

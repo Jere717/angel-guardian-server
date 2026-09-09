@@ -41,6 +41,7 @@ class User(Base):
     first_name: Mapped[str] = mapped_column(String(80), nullable=True)
     last_name: Mapped[str] = mapped_column(String(80), nullable=True)
     initial_grade: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    rank: Mapped[str | None] = mapped_column(String(50), nullable=True) # v7.1.2: Cargo (Director, etc)
     role: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -241,6 +242,7 @@ class ReadingConfirmation(Base):
     location: Mapped[str | None] = mapped_column(String(60), nullable=True)
     sector: Mapped[str | None] = mapped_column(String(30), nullable=True)
     estudiantes_cargo: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    battery: Mapped[int | None] = mapped_column(Integer, nullable=True) # v7.4 Telemetría
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     communication_method: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)

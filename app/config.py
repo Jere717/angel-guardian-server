@@ -29,6 +29,7 @@ DEFAULT_CONFIG = {
     "api_base_url": "http://127.0.0.1:8000",
     "trigger_auth_token": "",
     "max_devices_per_user": 5,
+    "version": "8.2.0-COMMAND",
 }
 
 
@@ -54,6 +55,7 @@ class AppConfig:
     api_base_url: str
     trigger_auth_token: str
     max_devices_per_user: int
+    version: str = "8.2.0-COMMAND"
 
     @classmethod
     def from_dict(cls, data: dict) -> "AppConfig":
@@ -77,6 +79,7 @@ class AppConfig:
             max_devices_per_user = int(max_devices_raw)
         except (TypeError, ValueError):
             max_devices_per_user = int(DEFAULT_CONFIG["max_devices_per_user"])
+
         return cls(
             fcm_topic_students=str(fcm_topic_students),
             fcm_topic_staff=str(fcm_topic_staff),
@@ -98,6 +101,7 @@ class AppConfig:
             api_base_url=api_base_url,
             trigger_auth_token=str(merged.get("trigger_auth_token", "")),
             max_devices_per_user=max(0, int(max_devices_per_user)),
+            version=str(merged.get("version", DEFAULT_CONFIG["version"])),
         )
 
     def to_dict(self) -> dict:
@@ -124,6 +128,7 @@ class AppConfig:
             "api_base_url": self.api_base_url,
             "trigger_auth_token": self.trigger_auth_token,
             "max_devices_per_user": self.max_devices_per_user,
+            "version": self.version,
         }
 
 

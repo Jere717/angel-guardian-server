@@ -889,6 +889,7 @@ def create_reading_confirmation(
     location: Optional[str] = None,
     sector: Optional[str] = None,
     estudiantes_cargo: Optional[int] = None,
+    battery: Optional[int] = None, # v7.4 Telemetría
 ) -> models.ReadingConfirmation:
     """
     Crea una nueva confirmación de lectura desde el "buzón".
@@ -906,6 +907,7 @@ def create_reading_confirmation(
         location=location,
         sector=sector,
         estudiantes_cargo=estudiantes_cargo,
+        battery=battery, # v7.4
         processed=False,
     )
     db.add(confirmation)
