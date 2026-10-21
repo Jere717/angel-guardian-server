@@ -9,7 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 class UserRole(str, Enum):
     estudiante = "estudiante"
     personal = "personal"
-    familiar = "familia"
+    familia = "familia"
+    familiar = "familiar"
 
 
 class UserCreate(BaseModel):
@@ -18,6 +19,7 @@ class UserCreate(BaseModel):
     first_name: str = Field(..., min_length=1, max_length=80)
     last_name: str = Field(..., min_length=1, max_length=80)
     role: UserRole
+    rank: Optional[str] = Field(default=None, max_length=50)
     initial_grade: Optional[str] = Field(default=None, max_length=3)
 
 
@@ -27,6 +29,7 @@ class UserUpdate(BaseModel):
     first_name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     last_name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     role: Optional[UserRole] = None
+    rank: Optional[str] = Field(default=None, max_length=50)
     initial_grade: Optional[str] = Field(default=None, max_length=3)
     active: Optional[bool] = None
     is_gatillador: Optional[bool] = None
@@ -61,6 +64,7 @@ class FcmStatusUpdate(BaseModel):
     device_uuid: str = Field(..., min_length=4, max_length=120)
     fcm_enabled: bool
     fcm_token: Optional[str] = Field(default=None, min_length=6, max_length=512)
+    device_name: Optional[str] = Field(default=None, max_length=100) # v7.9.6
     last_error: Optional[str] = Field(default=None, max_length=500)
 
 

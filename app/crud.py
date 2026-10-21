@@ -11,6 +11,15 @@ from app import models
 from app.utils import activation_expires_at, generate_activation_code, generate_message_id
 
 
+def safe_commit(db: Session) -> None:
+    """Ejecuta db.commit() con rollback automático ante excepciones para evitar sesiones corruptas."""
+    try:
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise e
+
+
 def create_user(
     db: Session,
     dni: str,
@@ -19,6 +28,7 @@ def create_user(
     role: str,
     initial_grade: Optional[str],
     uid: Optional[str] = None,
+    rank: Optional[str] = None,
 ) -> models.User:
     full_name = f"{first_name} {last_name}".strip()
     if not uid:
@@ -30,11 +40,12 @@ def create_user(
         last_name=last_name,
         name=full_name,
         role=role,
+        rank=rank,
         initial_grade=initial_grade,
         active=True,
     )
     db.add(user)
-    db.commit()
+    safe_commit(db)
     db.refresh(user)
     return user
 
@@ -82,7 +93,7 @@ def create_activation(db: Session, user_id: int) -> models.Activation:
         used=False,
     )
     db.add(activation)
-    db.commit()
+    safe_commit(db)
     db.refresh(activation)
     return activation
 
@@ -107,7 +118,7 @@ def get_latest_device(db: Session, user_id: int) -> Optional[models.Device]:
 def mark_activation_used(db: Session, activation: models.Activation) -> models.Activation:
     activation.used = True
     db.add(activation)
-    db.commit()
+    safe_commit(db)
     db.refresh(activation)
     return activation
 
@@ -115,6 +126,9 @@ def mark_activation_used(db: Session, activation: models.Activation) -> models.A
 def upsert_device(
     db: Session, user_id: int, device_uuid: str, fcm_token: str | None = None, device_name: str | None = None
 ) -> models.Device:
+    user = db.query(models.User).filter(models.User.id == user_id).one_or_none()
+    is_gatillador = user.is_gatillador if user else False
+
     device = (
         db.query(models.Device)
         .filter(models.Device.device_uuid == device_uuid)
@@ -127,8 +141,10 @@ def upsert_device(
         if device_name:
             device.device_name = device_name
         device.activated_at = datetime.now(timezone.utc)
+        if is_gatillador:
+            device.is_authorized_gatillador = True
         db.add(device)
-        db.commit()
+        safe_commit(db)
         db.refresh(device)
         return device
 
@@ -136,10 +152,12 @@ def upsert_device(
         user_id=user_id,
         device_uuid=device_uuid,
         fcm_token=fcm_token or "",
-        device_name=device_name
+        device_name=device_name,
+        is_authorized_gatillador=is_gatillador,
+        activated_at=datetime.now(timezone.utc)
     )
     db.add(device)
-    db.commit()
+    safe_commit(db)
     db.refresh(device)
     return device
 
@@ -161,6 +179,7 @@ def get_user_device_snapshot(db: Session, user_ids: list[int]) -> dict[int, dict
         db.query(
             models.Device.user_id.label("user_id"),
             models.Device.id.label("device_id"),
+            models.Device.device_name.label("device_name"),
             models.Device.activated_at.label("activated_at"),
             models.Device.fcm_enabled.label("fcm_enabled"),
             models.Device.is_authorized_gatillador.label("is_authorized_gatillador"),
@@ -198,6 +217,7 @@ def get_user_device_snapshot(db: Session, user_ids: list[int]) -> dict[int, dict
         entry = snapshot.setdefault(user_id, {"device_count": 0, "device": None})
         entry["device"] = {
             "id": row.device_id,
+            "device_name": row.device_name,
             "activated_at": row.activated_at,
             "fcm_enabled": row.fcm_enabled,
             "is_authorized_gatillador": row.is_authorized_gatillador,
@@ -219,6 +239,9 @@ def upsert_device_with_limit(
     Registra un dispositivo y asegura que el usuario no supere el limite.
     Retorna (dispositivo_creado, lista_de_device_uuids_eliminados).
     """
+    user = db.query(models.User).filter(models.User.id == user_id).one_or_none()
+    is_gatillador = user.is_gatillador if user else False
+
     device = (
         db.query(models.Device)
         .filter(models.Device.device_uuid == device_uuid)
@@ -230,6 +253,8 @@ def upsert_device_with_limit(
         if device_name:
             device.device_name = device_name
         device.activated_at = datetime.now(timezone.utc)
+        if is_gatillador:
+            device.is_authorized_gatillador = True
         db.add(device)
     else:
         device = models.Device(
@@ -237,6 +262,8 @@ def upsert_device_with_limit(
             device_uuid=device_uuid,
             fcm_token=fcm_token,
             device_name=device_name,
+            is_authorized_gatillador=is_gatillador,
+            activated_at=datetime.now(timezone.utc)
         )
         db.add(device)
 
@@ -275,6 +302,7 @@ def update_device_fcm_status(
     fcm_enabled: bool,
     fcm_token: str | None = None,
     last_error: str | None = None,
+    device_name: str | None = None, # v7.9.6: Reparación de identidad
 ) -> Optional[models.Device]:
     device = (
         db.query(models.Device)
@@ -286,6 +314,8 @@ def update_device_fcm_status(
 
     if fcm_token:
         device.fcm_token = fcm_token
+    if device_name:
+        device.device_name = device_name # Actualizamos si viene el dato
     device.fcm_enabled = bool(fcm_enabled)
     device.fcm_updated_at = datetime.now(timezone.utc)
     if last_error is not None:
@@ -299,7 +329,7 @@ def update_device_fcm_status(
     return device
 
 
-def create_message(db: Session, title: str, body: str, source: str, message_id: str | None = None) -> models.Message:
+def create_message(db: Session, title: str, body: str, source: str, message_id: str | None = None, category: str | None = None, message_type: str | None = None) -> models.Message:
     if message_id is None:
         message_id = None
         for _ in range(5):
@@ -315,7 +345,7 @@ def create_message(db: Session, title: str, body: str, source: str, message_id: 
         if message_id is None:
             message_id = generate_message_id()
 
-    message = models.Message(message_id=message_id, title=title, body=body, source=source)
+    message = models.Message(message_id=message_id, title=title, body=body, source=source, category=category, message_type=message_type)
     db.add(message)
     db.commit()
     db.refresh(message)
@@ -463,6 +493,7 @@ def update_user(
     first_name: Optional[str] = None,
     last_name: Optional[str] = None,
     role: Optional[str] = None,
+    rank: Optional[str] = None,
     initial_grade: Optional[str] = None,
     active: Optional[bool] = None,
     is_gatillador: Optional[bool] = None,
@@ -479,6 +510,8 @@ def update_user(
         user.last_name = last_name
     if role is not None:
         user.role = role
+    if rank is not None:
+        user.rank = rank
     if force_grade or initial_grade is not None:
         user.initial_grade = initial_grade
     if active is not None:
@@ -1082,3 +1115,98 @@ def delete_old_confirmations(
     )
     db.commit()
     return deleted
+
+
+def get_forensic_timeline(db: Session, message_id: str | None = None, date_str: str | None = None) -> dict:
+    """
+    Retorna la línea de tiempo forense completa y peritaje por docente para una alerta o fecha dada.
+    """
+    query = db.query(models.Message)
+    if message_id:
+        query = query.filter(models.Message.message_id == message_id)
+    elif date_str:
+        try:
+            target_date = datetime.strptime(date_str, "%Y-%m-%d")
+            now_local = target_date.astimezone()
+            start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+            end_local = start_local + timedelta(days=1)
+            query = query.filter(models.Message.created_at >= start_local.astimezone(timezone.utc)).filter(models.Message.created_at < end_local.astimezone(timezone.utc))
+        except ValueError:
+            pass
+
+    messages = query.order_by(models.Message.created_at.desc()).all()
+    if not messages:
+        return {"events": [], "teacher_audits": {}, "total_students_initial": 0, "total_students_final": 0}
+
+    m_ids = [m.message_id for m in messages if m.message_id]
+
+    confirmations = (
+        db.query(models.ReadingConfirmation)
+        .filter(models.ReadingConfirmation.message_id.in_(m_ids))
+        .order_by(models.ReadingConfirmation.timestamp.asc())
+        .all()
+    )
+
+    timeline_events = []
+    teacher_history = {}
+    initial_students_map = {}
+    final_students_map = {}
+
+    for msg in messages:
+        msg_time_str = msg.created_at.isoformat() if msg.created_at else ""
+        actor_name = getattr(msg, "sender_name", None) or getattr(msg, "source", "Servidor Central")
+        actor_role = getattr(msg, "sender_role", None) or ""
+        display_actor = f"{actor_role} {actor_name}".strip() if actor_role else actor_name
+
+        timeline_events.append({
+            "timestamp": msg_time_str,
+            "type": "ALERT_TRIGGER",
+            "message_id": msg.message_id,
+            "title": msg.title,
+            "body": msg.body,
+            "category": msg.category or "EMERGENCY",
+            "actor": display_actor
+        })
+
+    for conf in confirmations:
+        user_name = conf.user.name if conf.user else (conf.dni or conf.uid or "Desconocido")
+        role = conf.user.role if conf.user else "personal"
+        rank = conf.user.rank if conf.user else ""
+
+        status_text = "OK (Bien)" if conf.status == 1 else ("AYUDA (Asistencia)" if conf.status == 2 else ("RIESGO (Peligro)" if conf.status == 3 else "RECIBIDO"))
+
+        event_item = {
+            "timestamp": conf.timestamp.isoformat() if conf.timestamp else (conf.received_at.isoformat() if conf.received_at else ""),
+            "type": "TACTICAL_REPORT",
+            "message_id": conf.message_id,
+            "user_id": conf.user_id,
+            "user_name": user_name,
+            "role": role,
+            "rank": rank,
+            "status": conf.status,
+            "status_text": status_text,
+            "sector": conf.sector or "No especificado",
+            "students": conf.estudiantes_cargo or 0,
+            "battery": conf.battery or 0,
+            "location": conf.location or None
+        }
+        timeline_events.append(event_item)
+
+        if user_name not in teacher_history:
+            teacher_history[user_name] = []
+            initial_students_map[user_name] = conf.estudiantes_cargo or 0
+
+        final_students_map[user_name] = conf.estudiantes_cargo or 0
+        teacher_history[user_name].append(event_item)
+
+    timeline_events.sort(key=lambda x: x["timestamp"])
+
+    total_initial = sum(initial_students_map.values())
+    total_final = sum(final_students_map.values())
+
+    return {
+        "events": timeline_events,
+        "teacher_audits": teacher_history,
+        "total_students_initial": total_initial,
+        "total_students_final": total_final
+    }

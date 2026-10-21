@@ -15,7 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, FileResponse
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, func, text
+from sqlalchemy import create_engine, func, text, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import crud, fcm, lan, models, schemas
@@ -68,7 +68,15 @@ def _detect_environment():
 _detected_ip = _detect_environment()
 
 settings = load_settings()
-engine = create_engine(settings.database_url, pool_pre_ping=True)
+
+try:
+    engine = create_engine(settings.database_url, pool_pre_ping=True)
+    with engine.connect() as _test_conn:
+        pass
+except Exception as _db_err:
+    logger.warning(f"⚠️ Falló conexión a DB configurada ({settings.database_url}): {_db_err}. Usando SQLite local ('sqlite:///./app.db') como respaldo...")
+    engine = create_engine("sqlite:///./app.db", connect_args={"check_same_thread": False})
+
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 def get_db():
@@ -417,12 +425,12 @@ def _normalize_role_value(role: str | None) -> str | None:
     if role is None:
         return None
     normalized = role.strip().lower()
-    if normalized == "estudiante":
+    if normalized in ("estudiante", "estudiantes"):
         return "estudiante"
-    if normalized == "personal":
+    if normalized in ("personal", "staff"):
         return "personal"
-    if normalized == "familia":
-        return "familia"
+    if normalized in ("familia", "familiar", "familias"):
+        return "familiar"
     return normalized
 
 
@@ -672,12 +680,15 @@ def _normalize_alert_metadata_values(
         "EMERGENCY": "EMERGENCY",
         "EMERGENCIA": "EMERGENCY",
         "OPERATIONAL": "OPERATIONAL",
+        "AVISO": "OPERATIONAL",
         "AVISO_HOY": "OPERATIONAL",
         "AVISO HOY": "OPERATIONAL",
         "SIMULACRO": "SIMULACRO",
+        "SYSTEM": "SISTEMA",
+        "SISTEMA": "SISTEMA"
     }
     category = category_aliases.get(raw_category, raw_category)
-    if category and category not in {"EMERGENCY", "OPERATIONAL", "SIMULACRO"}:
+    if category and category not in {"EMERGENCY", "OPERATIONAL", "SIMULACRO", "SISTEMA"}:
         raise HTTPException(status_code=400, detail=f"Categoria invalida: {category_value}")
 
     sender_name = (sender_name_value or "").strip()
@@ -844,9 +855,13 @@ def _send_notification(
     clean_metadata = {
         str(key): str(value)
         for key, value in (alert_metadata or {}).items()
-        if value is not None and str(value).strip() and str(key) in {"category", "sender_name", "sender_role"}
+        if value is not None and str(value).strip() and str(key) in {"category", "sender_name", "sender_role", "type", "reference_id"}
     }
-    message = crud.create_message(db, title, body, settings.default_source, message_id)
+
+    category = clean_metadata.get("category")
+    message_type = clean_metadata.get("type")
+
+    message = crud.create_message(db, title, body, settings.default_source, message_id, category=category, message_type=message_type)
     sent_time = isoformat_z(utcnow())
     alert_wire_payload = {
         "message_id": message.message_id,
@@ -854,6 +869,8 @@ def _send_notification(
         "sender_name": clean_metadata.get("sender_name", ""),
         "sender_role": clean_metadata.get("sender_role", ""),
         "category": clean_metadata.get("category", ""),
+        "type": clean_metadata.get("type", ""),
+        "reference_id": clean_metadata.get("reference_id", ""),
         "title": title,
         "message": body,
     }
@@ -990,9 +1007,21 @@ def _scheduler_loop(stop_event: threading.Event) -> None:
         settings.schedule_grace_seconds,
         settings.schedule_max_batch,
     )
+
+    last_heartbeat_date = None
+
     while not stop_event.is_set():
         try:
             now = utcnow()
+            now_local = now.astimezone(LOCAL_TIMEZONE)
+
+            # --- HEARTBEAT TÁCTICO v7.5.3 ---
+            # Se envía cada 2 días a las 07:00 AM para mantener la App en la cubeta activa de Android
+            # y evitar hibernación de FCM o NAT timeouts.
+            if now_local.hour == 7 and (last_heartbeat_date is None or (now_local.date() - last_heartbeat_date).days >= 2):
+                _send_tactical_heartbeat()
+                last_heartbeat_date = now_local.date()
+
             with SessionLocal() as db:
                 stale_after = max(
                     settings.schedule_grace_seconds,
@@ -1247,6 +1276,31 @@ def _stop_user_status_sync() -> None:
     _user_status_sync_stop_event = None
 
 
+def _send_tactical_heartbeat() -> None:
+    """Envía una notificación invisible a todos los sectores para mantener activa la conexión FCM."""
+    logger.info("Enviando Heartbeat Táctico diario...")
+    try:
+        with SessionLocal() as db:
+            topics = [settings.fcm_topic_students, settings.fcm_topic_staff, settings.fcm_topic_families]
+            alert_metadata = {
+                "category": "HEARTBEAT",
+                "sender_name": "Sistema",
+                "sender_role": "Mantenimiento",
+                "priority": "normal"
+            }
+            _send_notification(
+                db,
+                "Heartbeat",
+                "Keep-alive",
+                topics,
+                False, # No LAN para no saturar WiFi
+                True,  # Solo FCM que es lo que se "congela"
+                alert_metadata=alert_metadata
+            )
+    except Exception as e:
+        logger.warning(f"Error en heartbeat táctico: {e}")
+
+
 def _ensure_schema_compatibility() -> None:
     statements = [
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS uid VARCHAR(64) UNIQUE",
@@ -1270,6 +1324,8 @@ def _ensure_schema_compatibility() -> None:
         "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS sector VARCHAR(30)",
         "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS estudiantes_cargo INTEGER",
         "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS battery INTEGER", # v7.4 Telemetría
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS category VARCHAR(32)", # v7.5.3
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS message_type VARCHAR(32)", # v7.5.3
         "ALTER TABLE users ALTER COLUMN initial_grade TYPE VARCHAR(3)",
         "ALTER TABLE reads DROP CONSTRAINT IF EXISTS idx_reads_user_message",
         "ALTER TABLE reads DROP CONSTRAINT IF EXISTS reads_user_id_message_id_key",
@@ -1452,57 +1508,12 @@ def get_user_status_v1(
             "fcm_state": fcm_state,
             "lock_fcm": lock_fcm,
             "is_authorized": activated and (device.is_authorized_gatillador if device else False),
+            "is_crisis_active": _is_crisis_active_now(db) # v7.6.4: Sincro de estado
         },
     )
 
 
-@app.post("/api/v1/gatillador/login")
-def gatillador_login(
-    payload: schemas.GatilladorLoginRequest,
-    db: Session = Depends(get_db),
-) -> dict:
-    user = crud.get_user_by_uid(db, payload.uid)
-    if not user or not user.is_gatillador:
-        logger.warning("Intento de login fallido (UID inexistente o no gatillador): %s", payload.uid)
-        raise HTTPException(status_code=401, detail="Credenciales invalidas")
 
-    if not verify_password(payload.password, user.password_hash):
-        logger.warning("Intento de login fallido (Password incorrecto): %s", user.name)
-        raise HTTPException(status_code=401, detail="Credenciales invalidas")
-
-    # Actualizar o crear dispositivo con el nombre recibido
-    crud.upsert_device(db, user.id, payload.device_uuid, device_name=payload.device_name)
-
-    device = (
-        db.query(models.Device)
-        .filter(models.Device.user_id == user.id, models.Device.device_uuid == payload.device_uuid)
-        .one_or_none()
-    )
-
-    if not device:
-        logger.info("Login exitoso para %s pero dispositivo no vinculado: %s", user.name, payload.device_uuid)
-        return api_response(
-            "success",
-            "Login exitoso. Dispositivo pendiente de vinculación.",
-            {
-                "token": settings.trigger_auth_token,
-                "is_authorized": False,
-                "name": user.name,
-                "role": user.role,
-            },
-        )
-
-    logger.info("Login exitoso para Gatillador: %s (UUID: %s)", user.name, payload.device_uuid)
-    return api_response(
-        "success",
-        "Login exitoso",
-        {
-            "token": settings.trigger_auth_token,
-            "is_authorized": bool(device.is_authorized_gatillador),
-            "name": user.name,
-            "role": user.role,
-        },
-    )
 
 
 @app.post("/api/v1/trigger_alert")
@@ -1655,6 +1666,7 @@ def create_user(
         payload.last_name.strip(),
         normalized_role or payload.role.value,
         initial_grade,
+        rank=payload.rank,
     )
     sync_user_status_to_hosting(user, db, settings)
     return api_response(
@@ -1706,6 +1718,8 @@ def list_users(
                 "created_at": isoformat_z(user.created_at),
                 "activated": activated,
                 "device_count": device_count,
+                "device_id": latest_device.get("id") if latest_device else None,
+                "device_name": latest_device.get("device_name") if latest_device else None,
                 "activated_at": activated_at,
                 "fcm_enabled": fcm_enabled,
                 "fcm_updated_at": fcm_updated_at,
@@ -1761,12 +1775,18 @@ def update_user(
         first_name=payload.first_name,
         last_name=payload.last_name,
         role=_normalize_role_value(payload.role.value) if payload.role else None,
+        rank=payload.rank,
         initial_grade=initial_grade_param,
         active=payload.active,
         is_gatillador=payload.is_gatillador,
         password=payload.password,
         force_grade=force_grade,
     )
+    if payload.is_gatillador is not None:
+        user_devices = db.query(models.Device).filter(models.Device.user_id == user.id).all()
+        for dev in user_devices:
+            dev.is_authorized_gatillador = bool(payload.is_gatillador)
+        db.commit()
     sync_user_status_to_hosting(updated, db, settings)
     _sync_fcm_for_user(db, updated, previous_active, previous_role)
     device = crud.get_latest_device(db, user_id)
@@ -1968,6 +1988,9 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
             {
                 "device_id": result["device_id"],
                 "uid": user.uid,
+                "user_name": user.name,
+                "user_role": user.role,
+                "is_gatillador": user.is_gatillador,
                 "subscribed_topics": [],
             },
         )
@@ -1987,6 +2010,7 @@ def update_fcm_status(
         payload.fcm_enabled,
         fcm_token=payload.fcm_token,
         last_error=payload.last_error,
+        device_name=payload.device_name, # v7.9.6 Pass to CRUD
     )
     if not device:
         raise HTTPException(status_code=404, detail="Dispositivo no encontrado")
@@ -2020,6 +2044,27 @@ def authorize_device_gatillador(
     device.is_authorized_gatillador = authorized
     db.add(device)
     db.commit()
+
+    # --- COMUNICADO DE MANDO v7.9.1 ---
+    if settings.enable_fcm and fcm.is_available() and device.fcm_token:
+        try:
+            title = "🛡️ Mando Táctico Habilitado" if authorized else "⚠️ Acceso Revocado"
+            body = "Su dispositivo ha sido autorizado para emitir alertas." if authorized else "Su permiso para emitir alertas ha sido desactivado por seguridad."
+            fcm.send_notification_to_token(
+                token=device.fcm_token,
+                title=title,
+                body=body,
+                message_id="GAT-AUTH-" + utils.generate_message_id(),
+                source="server",
+                credentials_path=settings.firebase_credentials_path,
+                extra_data={
+                    "type": "GATILLADOR_AUTH_CHANGE",
+                    "category": "SISTEMA",
+                    "authorized": str(authorized)
+                }
+            )
+        except Exception as e:
+            logger.warning(f"No se pudo avisar al Gatillador por FCM: {e}")
 
     # Sincronizar con la nube para que la app sepa que está autorizada (v5.9.1)
     if device.user:
@@ -2704,6 +2749,44 @@ def import_geo_config(payload: dict, db: Session = Depends(get_db), token: str =
         db.rollback()
         raise HTTPException(status_code=400, detail=f"Error al importar: {str(e)}")
 
+@app.post("/api/v1/geo/import")
+def import_geo_config(
+    payload: dict,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+) -> dict:
+    """
+    Importa una configuración completa de zonas (PULL de la Nube).
+    """
+    try:
+        zones_data = payload.get("zones", [])
+        # 1. Obtener o crear perfil activo
+        profile = db.query(models.GeoProfile).filter(models.GeoProfile.is_active == True).first()
+        if not profile:
+            profile = models.GeoProfile(name="Mapa Sincronizado", is_active=True)
+            db.add(profile)
+            db.flush()
+
+        # 2. Limpiar zonas actuales del perfil
+        db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == profile.id).delete()
+
+        # 3. Insertar nuevas
+        for z_data in zones_data:
+            zone = models.SchoolZone(
+                name=z_data["name"],
+                is_master_perimeter=z_data.get("is_master", False),
+                coordinates=z_data["coordinates"],
+                profile_id=profile.id
+            )
+            db.add(zone)
+
+        db.commit()
+        return api_response("success", "Mapa sincronizado desde la nube correctamente")
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Error al importar: {str(e)}")
+
+
 @app.delete("/api/v1/geo/clear")
 def clear_geo_config(db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
     db.query(models.SchoolZone).delete()
@@ -2743,10 +2826,10 @@ def trigger_all_clear(
 
     if is_simulacro:
         title = f"✅ SIMULACRO FINALIZADO"
-        body = f"El ejercicio '{original_msg.title}' ha concluido. Panel táctico desactivado."
+        body = f"El ejercicio de entrenamiento '{original_msg.title}' ha concluido satisfactoriamente. Gracias por su participación."
     else:
-        title = f"✅ TODO DESPEJADO"
-        body = f"La situación '{original_msg.title}' ha finalizado. El panel de reporte se ha cerrado."
+        title = f"✅ PROTOCOLO FINALIZADO"
+        body = f"La situación de alerta '{original_msg.title}' ha concluido. La institución retoma sus actividades normales bajo indicación directiva."
 
     alert_metadata = {
         "category": "SYSTEM",
@@ -2778,6 +2861,94 @@ def trigger_all_clear(
     )
 
     return api_response("success", "Notificación de cierre enviada", result)
+
+
+@app.post("/api/v1/trigger_global_all_clear")
+def trigger_global_all_clear(
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+) -> dict:
+    """
+    CIERRE INTELIGENTE v8.3: Cierra la crisis activa enviando el ALL_CLEAR exactamente
+    a los roles involucrados en la alerta (si fue 1, a 1; si fueron 2 o 3, a los involucrados).
+    """
+    now_local = datetime.now(LOCAL_TIMEZONE)
+    local_today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = local_today_start.astimezone(timezone.utc)
+
+    latest_msg = (
+        db.query(models.Message)
+        .filter(models.Message.created_at >= today_start)
+        .filter(models.Message.category.in_(["EMERGENCY", "SIMULACRO"]))
+        .order_by(models.Message.created_at.desc())
+        .first()
+    )
+
+    topics = []
+    ports = []
+    ref_id = None
+
+    if latest_msg:
+        ref_id = latest_msg.message_id
+        audience = db.query(models.MessageAudience).filter(models.MessageAudience.message_id == latest_msg.message_id).first()
+        if audience:
+            topics = audience.topics
+            ports = audience.lan_ports
+
+    if not topics:
+        topics = [settings.fcm_topic_students, settings.fcm_topic_staff, settings.fcm_topic_families]
+        ports = [settings.lan_port_estudiante, settings.lan_port_personal, settings.lan_port_familiar]
+
+    title = "✅ PROTOCOLO FINALIZADO"
+    body = "La situación de alerta/simulacro ha concluido. El sistema retorna a vigilancia normal. Siga las instrucciones de las autoridades."
+
+    alert_metadata = {
+        "category": "SYSTEM",
+        "sender_name": "Mando Central",
+        "sender_role": "Administración",
+        "type": "ALL_CLEAR",
+        "reference_id": ref_id,
+        "priority": "normal"
+    }
+
+    result = _send_notification(
+        db, title, body, topics, True, True, ports,
+        event_id="ALL-CLEAR-GLOBAL-" + datetime.now().strftime("%Y%m%d%H%M"),
+        alert_metadata=alert_metadata
+    )
+
+    return api_response("success", "Cierre enviado a los sectores involucrados", result)
+
+
+def _is_crisis_active_now(db: Session) -> bool:
+    """
+    Determina si hay una crisis activa hoy basándose en el historial de mensajes.
+    Una crisis está activa si el mensaje crítico más reciente de hoy NO ha sido
+    seguido por un mensaje de tipo ALL_CLEAR.
+    """
+    now_local = datetime.now(LOCAL_TIMEZONE)
+    local_today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = local_today_start.astimezone(timezone.utc)
+
+    latest_msg = (
+        db.query(models.Message)
+        .filter(models.Message.created_at >= today_start)
+        .filter(or_(
+            models.Message.category.in_(["EMERGENCY", "SIMULACRO"]),
+            models.Message.message_type == "ALL_CLEAR"
+        ))
+        .order_by(models.Message.created_at.desc())
+        .first()
+    )
+
+    if not latest_msg:
+        logger.info("Crisis Check: No hay mensajes criticos hoy. Estado Normal.")
+        return False
+
+    is_active = latest_msg.category in ["EMERGENCY", "SIMULACRO"]
+    logger.info("Crisis Check: Ultimo mensaje critico id=%s categoria=%s -> Crisis activa: %s",
+                latest_msg.message_id, latest_msg.category, is_active)
+    return is_active
 
 
 @app.get("/api/v1/dashboard/global-status")
@@ -2812,7 +2983,7 @@ def get_global_status(
             .filter(models.ReadingConfirmation.timestamp >= today_start)
             .filter(models.ReadingConfirmation.timestamp < today_end)
             .group_by(models.ReadingConfirmation.uid)
-            .subquery()
+            .scalar_subquery()
         )
 
         # Consulta principal con JOIN a usuarios
@@ -2855,6 +3026,7 @@ def get_global_status(
             "Estado global obtenido",
             {
                 "date": local_today_start.date().isoformat(),
+                "crisis_active": _is_crisis_active_now(db),
                 "users": global_users
             }
         )
@@ -3030,6 +3202,7 @@ def get_today_readings(
                 "date": local_today_start.date().isoformat(),
                 "total_alerts": len(result),
                 "totals_by_role": role_totals,
+                "crisis_active": _is_crisis_active_now(db),
                 "alerts": result
             }
         )
@@ -3037,3 +3210,21 @@ def get_today_readings(
     except Exception as e:
         logger.exception("Error obteniendo análisis de lecturas: %s", e)
         raise HTTPException(status_code=500, detail="Error obteniendo análisis")
+
+
+@app.get("/api/v1/forensics")
+def get_forensic_data(
+    message_id: str | None = None,
+    date: str | None = None,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+) -> dict:
+    """
+    PERITAJE FORENSE v8.3: Retorna la línea de tiempo cromática y la cadena de auditoría por docente.
+    """
+    try:
+        data = crud.get_forensic_timeline(db, message_id=message_id, date_str=date)
+        return api_response("success", "Peritaje forense obtenido", data)
+    except Exception as e:
+        logger.exception("Error en peritaje forense: %s", e)
+        raise HTTPException(status_code=500, detail="Error en consulta forense")

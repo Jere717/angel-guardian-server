@@ -37,6 +37,7 @@ def _build_fonts(root: tk.Tk) -> dict[str, tuple]:
         "body": (body_font, 10),
         "body_bold": (body_font, 10, "bold"),
         "small": (body_font, 9),
+        "small_bold": (body_font, 9, "bold"),
         "mono": (mono_font, 9),
     }
 
@@ -55,50 +56,81 @@ def _configure_panel_style(style: ttk.Style, name: str, background: str, border:
 
 def apply_theme(style: ttk.Style, root: tk.Tk) -> tuple[dict, dict]:
     fonts = _build_fonts(root)
-    # --- PALETA "MODERN LIGHT - BLUE" v8.2 (Identidad Servidor) ---
+    # --- PALETA TÁCTICA EXPANDIDA "AZUL COMANDO" v8.3.5 (Identidad Servidor) ---
     colors = {
-        "bg": "#F8FAFC",          # Fondo Slate muy claro
-        "card": "#FFFFFF",        # Tarjetas Blanco Puro
-        "card_alt": "#F1F5F9",    # Gris suave para secciones
-        "accent": "#2563EB",      # AZUL COMANDO
-        "accent_dark": "#1E40AF", # Azul Profundo
-        "accent_soft": "#EFF6FF", # Azul pastel para hover
-        "accent_tint": "#DBEAFE", # Tinte azul suave
-        "text": "#1E293B",        # Slate Oscuro
-        "muted": "#64748B",       # Gris medio
-        "success": "#16A34A",     # Verde éxito
-        "warning": "#D97706",     # Ámbar
-        "danger": "#DC2626",      # Rojo
-        "header_start": "#2563EB",# Degradado Azul
+        # --- SUPERFICIES SLATE PREMIUN ---
+        "bg": "#F8FAFC",          # Slate 50
+        "card": "#FFFFFF",        # Blanco puro
+        "card_alt": "#F1F5F9",    # Slate 100
+        "card_hover": "#E2E8F0",  # Slate 200
+        "border": "#CBD5E1",      # Slate 300
+        "border_dark": "#94A3B8", # Slate 400
+        "text": "#0F172A",        # Slate 900
+        "muted": "#64748B",       # Slate 500
+
+        # --- IDENTIDAD COMANDO (AZUL TÁCTICO) ---
+        "accent": "#2563EB",      # Blue 600
+        "accent_dark": "#1E40AF", # Blue 800
+        "accent_soft": "#EFF6FF", # Blue 50
+        "accent_tint": "#DBEAFE", # Blue 100
+        "accent_glow": "#3B82F6", # Blue 500
+
+        # --- SEVERIDADES Y NIVELES DE ALERTA ---
+        "emergency": "#DC2626",       # Red 600
+        "emergency_dark": "#991B1B",  # Red 800
+        "emergency_soft": "#FEE2E2",  # Red 100
+        "simulacro": "#9C27B0",       # Purple 600
+        "simulacro_dark": "#6A1B9A",  # Purple 800
+        "simulacro_soft": "#F3E5F5",  # Purple 100
+        "operational": "#D97706",     # Amber 600
+        "operational_dark": "#92400E",# Amber 800
+        "operational_soft": "#FEF3C7",# Amber 100
+
+        # --- CANALES DE TRANSMISIÓN ---
+        "lan": "#059669",             # Emerald 600
+        "lan_dark": "#065F46",        # Emerald 800
+        "lan_soft": "#ECFDF5",        # Emerald 50
+        "fcm": "#2563EB",             # Blue 600
+        "fcm_dark": "#1E40AF",        # Blue 800
+        "fcm_soft": "#EFF6FF",        # Blue 50
+        "both": "#7C3AED",            # Violet 600
+        "both_dark": "#5B21B6",       # Violet 800
+        "both_soft": "#F5F3FF",       # Violet 50
+        "sandbox": "#0891B2",         # Cyan 600
+        "sandbox_dark": "#155E75",    # Cyan 800
+        "sandbox_soft": "#ECFEFF",    # Cyan 50
+
+        # --- ROLES TÁCTICOS ---
+        "personal": "#9D553B",        # Marrón Tierra
+        "personal_light": "#FFF7F5",
+        "estudiantes": "#2563EB",     # Azul Eléctrico
+        "estudiantes_light": "#EFF6FF",
+        "familiar": "#16A34A",        # Verde Esmeralda
+        "familiar_light": "#F0FDF4",
+        "all": "#0F172A",
+
+        # --- ESTADOS GENERALES Y CONTROLES ---
+        "success": "#16A34A",
+        "warning": "#D97706",
+        "danger": "#DC2626",
+        "header_start": "#2563EB",
         "header_end": "#1E40AF",
         "header_orb_1": "#3B82F6",
         "header_orb_2": "#DBEAFE",
         "header_subtext": "#DBEAFE",
-        "border": "#E2E8F0",
-        "nav_bg": "#F1F5F9",      # Barra Lateral
-        "nav_active": "#FFFFFF",  # Fondo botón activo
-        "nav_active_fg": "#2563EB",# Texto azul activo
+        "nav_bg": "#F1F5F9",
+        "nav_active": "#FFFFFF",
+        "nav_active_fg": "#2563EB",
         "nav_inactive": "transparent",
         "nav_inactive_fg": "#64748B",
         "input_bg": "#FFFFFF",
         "ok_soft": "#DCFCE7",
         "pending_soft": "#FEF3C7",
-        "tooltip_bg": "#1E293B",
+        "tooltip_bg": "#0F172A",
         "tooltip_fg": "#FFFFFF",
         "tooltip_border": "#2563EB",
         "log_bg": "#FFFFFF",
-        "log_fg": "#1E293B",
-        # Compatibilidad con estilos viejos (v6.0)
-        "personal": "#B65A3D",
-        "estudiantes": "#2F855A",
-        "familiar": "#4C6FAF",
-        "all": "#334155",
-        "operational": "#D97706",
-        "operational_soft": "#FEF3C7",
-        "emergency": "#DC2626",
-        "emergency_soft": "#FEE2E2",
-        "simulacro": "#9C27B0",
-        "simulacro_soft": "#F3E5F5",
+        "log_fg": "#0F172A",
     }
 
     style.theme_use("clam")
@@ -218,30 +250,23 @@ def apply_theme(style: ttk.Style, root: tk.Tk) -> tuple[dict, dict]:
         foreground=[("active", colors["accent_dark"]), ("!active", colors["accent"])],
     )
 
-    style.configure(
-        "Treeview",
-        background=colors["card"],
-        fieldbackground=colors["card"],
-        foreground=colors["text"],
-        font=fonts["small"],
-        rowheight=35,
-        borderwidth=0,
-    )
-    style.configure(
-        "Treeview.Heading",
-        background=colors["card_alt"],
-        foreground=colors["text"],
-        font=fonts["body_bold"],
-        relief="flat",
-        padding=(8, 10),
-    )
-    style.map(
-        "Treeview",
-        background=[("selected", colors["accent"])],
-        foreground=[("selected", "#FFFFFF")],
-    )
+    style.configure("Treeview.Heading", background=colors["card_alt"], foreground=colors["text"], font=fonts["body_bold"], relief="flat", padding=(8, 10))
+    style.map("Treeview", background=[("selected", colors["accent"])], foreground=[("selected", "#FFFFFF")])
 
-    # --- ESTILOS DE BOTONES TÁCTICOS v8.3 (Colores Distintivos) ---
+    # --- DISEÑO DE TARJETAS POR ROL v8.3.2 (Simetría de Color) ---
+    style.configure("PersonalCard.TFrame", background=colors["personal_light"], relief="solid", borderwidth=1, bordercolor=colors["personal"])
+    style.configure("EstudianteCard.TFrame", background=colors["estudiantes_light"], relief="solid", borderwidth=1, bordercolor=colors["estudiantes"])
+    style.configure("FamiliarCard.TFrame", background=colors["familiar_light"], relief="solid", borderwidth=1, bordercolor=colors["familiar"])
+
+    style.configure("PersonalBody.TLabel", background=colors["personal_light"], foreground=colors["text"], font=fonts["body"])
+    style.configure("EstudianteBody.TLabel", background=colors["estudiantes_light"], foreground=colors["text"], font=fonts["body"])
+    style.configure("FamiliarBody.TLabel", background=colors["familiar_light"], foreground=colors["text"], font=fonts["body"])
+
+    style.configure("PersonalHeader.TLabel", background=colors["personal"], foreground="#FFFFFF", font=fonts["body_bold"], padding=5)
+    style.configure("EstudianteHeader.TLabel", background=colors["estudiantes"], foreground="#FFFFFF", font=fonts["body_bold"], padding=5)
+    style.configure("FamiliarHeader.TLabel", background=colors["familiar"], foreground="#FFFFFF", font=fonts["body_bold"], padding=5)
+
+    # --- ESTILOS DE BOTONES TÁCTICOS v8.3 ---
 
     # 1. Categorías de Alerta
     style.configure("OperationalActive.TButton", background="#D97706", foreground="#FFFFFF", font=fonts["body_bold"])
@@ -259,8 +284,10 @@ def apply_theme(style: ttk.Style, root: tk.Tk) -> tuple[dict, dict]:
     style.configure("Familiar.TButton", background="#16A34A", foreground="#FFFFFF", font=fonts["body_bold"])
     style.configure("All.TButton", background="#1E293B", foreground="#FFFFFF", font=fonts["body_bold"])
 
-    # 3. Canales de Envío (LAN / FCM) v8.3.1
-    style.configure("ChannelActive.TButton", background="#2563EB", foreground="#FFFFFF", font=fonts["body_bold"])
+    # 3. Canales de Envío (LAN / FCM) v8.3.1 - Colores Diferenciados Tácticos
+    style.configure("LanChannelActive.TButton", background="#059669", foreground="#FFFFFF", font=fonts["body_bold"])
+    style.configure("FcmChannelActive.TButton", background="#2563EB", foreground="#FFFFFF", font=fonts["body_bold"])
+    style.configure("BothChannelActive.TButton", background="#7C3AED", foreground="#FFFFFF", font=fonts["body_bold"])
     style.configure("ChannelInactive.TButton", background="#F1F5F9", foreground="#64748B", font=fonts["body_bold"])
 
     return colors, fonts

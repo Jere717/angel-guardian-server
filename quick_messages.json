@@ -1,0 +1,368 @@
+{
+  "EMERGENCY": [
+    {
+      "title": "EMERGENCIA GENERAL",
+      "body": "Se ha declarado una emergencia general en el establecimiento. Mantenga la calma y siga las instrucciones del personal.",
+      "target": "TODOS"
+    },
+    {
+      "title": "ALERTA DE INCENDIO",
+      "body": "Principio de incendio detectado. Evacue inmediatamente el edificio por las rutas establecidas hacia el punto de reunión.",
+      "target": "TODOS"
+    },
+    {
+      "title": "AMENAZA DE INTRUSO",
+      "body": "Situación de seguridad crítica. Cierre con llave las puertas, aléjese de las ventanas y manténgase en silencio.",
+      "target": "TODOS"
+    },
+    {
+      "title": "EVACUACIÓN ELÉCTRICA",
+      "body": "Falla eléctrica general o peligro de cortocircuito. Desconecte equipos y desaloje el sector afectado.",
+      "target": "TODOS"
+    },
+    {
+      "title": "ALERTA POR FUGA DE GAS",
+      "body": "Olor a gas detectado en sector cocinas/talleres. Ventilar el área y evacuar hacia el patio principal.",
+      "target": "TODOS"
+    },
+    {
+      "title": "ANOMALÍA ESTRUCTURAL",
+      "body": "Inconveniente edilicio detectado. Desalojar el sector afectado hacia el punto de encuentro.",
+      "target": "TODOS"
+    },
+    {
+      "title": "ALERTA CLIMÁTICA SEVERA",
+      "body": "Tormenta eléctrica o granizo inminente. Estudiantes dirigirse a sectores techados de inmediato.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "CORTOCIRCUITO EN LABORATORIO",
+      "body": "Inconveniente técnico en laboratorio. Estudiantes desalojar el área con calma y seguir al profesor.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "EMERGENCIA EN CAMPO AGRO",
+      "body": "Atención alumnos en sectores de cultivo: Interrumpir prácticas por contingencia climática y retornar a las aulas.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "PRECAUCIÓN EN TALLERES",
+      "body": "Apagado de emergencia de maquinaria pesada. Alumnos alejarse de la zona de motores.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "EVACUACIÓN DE GIMNASIO",
+      "body": "Inconveniente edilicio menor en el polideportivo. Cursos de educación física reunirse en el patio central.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "SUSPENSIÓN TEMPORAL AULAS",
+      "body": "Atención cursos del bloque secundario: Reunirse en el patio central en orden.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "ASISTENCIA MÉDICA URGENTE",
+      "body": "Se requiere asistencia médica de emergencia en el área central. Personal autorizado acudir de inmediato.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "EMERGENCIA TÁCTICA AGRO",
+      "body": "Atención personal técnico: Fuga de agua/gas en sector talleres. Cortar suministros principales de inmediato.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "PROTOCOLO ACCIDENTE LABORAL",
+      "body": "Se solicita la presencia del brigadista de turno en el sector de galpones productivos.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "ALERTA SEGURIDAD DOCENTE",
+      "body": "Docentes y celadores: Verificar el conteo rápido de alumnos en sus respectivas aulas.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "FALLA EN BOMBEO DE AGUA",
+      "body": "Personal de mantenimiento acudirse al depósito principal de bombeo por baja presión crítica.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "CORTE EMERGENCIA SUMINISTROS",
+      "body": "Interrupción preventiva de servicios energéticos en pabellón de talleres.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "AVISO URGENTE A TUTORES",
+      "body": "Atención Familias: Se activa protocolo de retiro anticipado por contingencia ambiental en la zona.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "COMUNICADO SEGURIDAD FAMILIAR",
+      "body": "Informamos a las familias que la situación está bajo control. Por favor no sobrecargar las líneas de la escuela.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "RETIRO POR CORTE DE AGUA",
+      "body": "Estimadas familias: Por interrupción del suministro de agua potable, se suspenden clases a partir de las 12:00 hs.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "ALERTA TEMPORAL DE VIENTO",
+      "body": "Suspensión de transporte escolar por ráfagas intensas. Los alumnos permanecerán resguardados en el colegio.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "EMERGENCIA SANITARIA LOCAL",
+      "body": "Aviso a tutores: Ante caso sospechoso de contingencia viral, consultar comunicado enviado por cuaderno web.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "COMUNICADO RETIRO TARDÍO",
+      "body": "Servicio de guardia de celadores activo. Los alumnos cuyos tutores se retrasen aguardarán en dirección.",
+      "target": "FAMILIA"
+    }
+  ],
+  "SIMULACRO": [
+    {
+      "title": "INICIO DE SIMULACRO",
+      "body": "Atención: Comienza el simulacro de evacuación institucional. Actúe como si fuera una emergencia real.",
+      "target": "TODOS"
+    },
+    {
+      "title": "SIMULACRO DE INCENDIO",
+      "body": "Prueba de evacuación por incendio. Utilice las salidas de emergencia designadas sin correr.",
+      "target": "TODOS"
+    },
+    {
+      "title": "FIN DE SIMULACRO",
+      "body": "El simulacro ha finalizado con éxito. Retorne a sus actividades habituales en orden.",
+      "target": "TODOS"
+    },
+    {
+      "title": "PRUEBA DE SIRENAS Y LUZ",
+      "body": "Atención: Pruebas de sonido de sirenas y luces de pánico. No evacuar el edificio.",
+      "target": "TODOS"
+    },
+    {
+      "title": "SIMULACRO DESASTRE NATURAL",
+      "body": "Prueba general de repliegue en zonas seguras internas ante eventos meteorológicos.",
+      "target": "TODOS"
+    },
+    {
+      "title": "SIMULACRO CORTE ENERGÍA",
+      "body": "Prueba de encendido automático de luces de emergencia e itinerarios a ciegas en pasillos.",
+      "target": "TODOS"
+    },
+    {
+      "title": "SIMULACRO DE SISMO",
+      "body": "Ejercicio de prevención sísmica. Ubíquese en zonas de seguridad y posición de protección.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "SIMULACRO PRIMEROS AUXILIOS",
+      "body": "Taller y práctica de primeros auxilios y evacuación rápida para el alumnado en el salón principal.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "PRACTICA REUNIÓN EN PATIO",
+      "body": "Ensayo de formación rápida y conteo por delegados en el punto de encuentro.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "SIMULACRO RUTA SEGURO",
+      "body": "Prueba de caminata ordenada por veredas internas hacia la zona de portón secundario.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "SIMULACRO EVACUACIÓN AULAS",
+      "body": "Prueba cronometrada de salida silenciosa de aulas hacia el corredor exterior.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "ENSAYO FORMACIÓN RÁPIDA",
+      "body": "Ejercicio práctico de reunión ordenada por divisiones en el campo deportivo.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "PRUEBA TIEMPO EVACUACIÓN",
+      "body": "Simulacro cronometrado. Los celadores y profesores deben reportar el conteo de alumnos al llegar al punto de reunión.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "SIMULACRO TÁCTICO DOCENTE",
+      "body": "Prueba interna de tiempos de respuesta del equipo docente y directivo en caso de contingencia.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "PRUEBA ROL DE INCENDIO",
+      "body": "Prueba de uso de extintores y revisión de gabinetes de mangueras para personal de mantenimiento.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "SIMULACRO CADENA MANDO",
+      "body": "Ejercicio de transferencia de mando y reporte al puesto de control central del servidor.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "SIMULACRO RECUENTO RÁPIDO",
+      "body": "Prueba de validación de planillas de asistencia de emergencia para preceptores.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "TEST COMUNICACIÓN INTERNA",
+      "body": "Verificación de enlaces de audio e interfonos en salones y talleres.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "SIMULACRO PARA FAMILIAS",
+      "body": "Ejercicio de prueba del sistema de alertas escolares para tutores y familias. No requiere acción presencial.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "SIMULACRO COMUNICACIÓN",
+      "body": "Verificación de recepción de alertas en teléfonos de familias y tutores. Responder con recibido.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "TEST NOTIFICACIONES PUSH",
+      "body": "Prueba de la App Móvil Ángel Guardián para tutores. Favor verificar la llegada del aviso sonoro.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "SIMULACRO RETIRO ORGANIZADO",
+      "body": "Ejercicio simulado de entrega de alumnos por filas en portón principal para medir flujo vehícular.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "PRUEBA DE SMS / WHATSAPP",
+      "body": "Prueba de canal secundario de avisos de emergencia a celulares de contacto de tutores.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "SIMULACRO CATASTROFE FICTICIA",
+      "body": "Prueba anual de protocolo de crisis familiar. Todo el alumnado participa en ejercicio controlado.",
+      "target": "FAMILIA"
+    }
+  ],
+  "OPERATIONAL": [
+    {
+      "title": "AVISO GENERAL",
+      "body": "Comunicado importante para toda la comunidad escolar. Por favor, lea detenidamente los detalles.",
+      "target": "TODOS"
+    },
+    {
+      "title": "SUSPENSIÓN DE ACTIVIDADES",
+      "body": "Debido a condiciones climáticas desfavorables, todas las actividades en el patio quedan suspendidas.",
+      "target": "TODOS"
+    },
+    {
+      "title": "CORTE PROGRAMADO SERVICIOS",
+      "body": "Se informa corte temporal de servicios básicos en el establecimiento por tareas de mantenimiento.",
+      "target": "TODOS"
+    },
+    {
+      "title": "FERIA CIENCIA Y TÉCNICA",
+      "body": "Quedan invitados todos los cursos a la exposición de proyectos de la Escuela Agrotécnica N° 717.",
+      "target": "TODOS"
+    },
+    {
+      "title": "ACTO INSTITUCIONAL",
+      "body": "Se convoca a la comunidad educativa al acto patriótico en el salón de actos.",
+      "target": "TODOS"
+    },
+    {
+      "title": "JORNADA DE LIMPIEZA AGRO",
+      "body": "Se solicita la colaboración comunitaria para el ordenamiento de espacios verdes escolares.",
+      "target": "TODOS"
+    },
+    {
+      "title": "CAMBIO DE HORARIO",
+      "body": "Se informa una modificación temporal en el horario escolar del día de la fecha.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "TALLER Y CAMPOS AGRO",
+      "body": "Estudiantes de ciclo superior: Mañana llevar ropa de campo para prácticas en sector agropecuario.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "RECORDATORIO EVALUACIONES",
+      "body": "Atención alumnos: Mañana inicia el periodo de exámenes trimestrales. Revisar cronograma.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "INSCRIPCIÓN DEPORTES",
+      "body": "Abierta la inscripción para los torneos intercolegiales de fútbol y vóley en preceptoría.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "USO OBLIGATORIO DE EPP",
+      "body": "Recuerden concurrir con calzado de seguridad y antiparras a los talleres mecanizados.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "ORIENTACIÓN VOCACIONAL",
+      "body": "Taller para alumnos de año terminal en salón audiovisual.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "REUNIÓN DE PERSONAL",
+      "body": "Se convoca a reunión de personal docente y administrativo en sala de profesores a la hora indicada.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "CAPACITACIÓN DOCENTE",
+      "body": "Se recuerda al equipo docente la jornada institucional programada para este viernes.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "ENTREGA DE PLANILLAS",
+      "body": "Vencimiento para la carga de calificaciones trimestrales en el sistema institucional.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "FUMIGACIÓN PROGRAMADA",
+      "body": "Cierre de instalaciones a las 18:00 hs por tareas de desinfección en todo el edificio.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "INVENTARIO DE HERRAMIENTAS",
+      "body": "Se solicita a Jefes de Taller enviar el estado actualizado de maquinarias antes del viernes.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "REVISIÓN DE REGLAMENTOS",
+      "body": "Convocatoria para actualización del código de convivencia escolar.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "ENTREGA DE BOLETINES",
+      "body": "Recordatorio a las familias: Mañana se realizará la entrega presencial de informes académicos.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "CONVOCATORIA COOPERADORA",
+      "body": "Reunión abierta de la Comisión de Familias y Cooperadora escolar en la biblioteca.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "RECORDATORIO FICHA MÉDICA",
+      "body": "Ultimo plazo para presentar la ficha de salud y aptitud física del alumno en preceptoría.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "INSCRIPCIÓN A BECAS",
+      "body": "Información sobre solicitud de becas de transporte y comedor escolar disponible en secretaría.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "AVISO SALIDA CAMPAMENTIL",
+      "body": "Autorizaciones para la salida de campo disponibles para firmar en cuaderno de comunicaciones.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "CAMBIO DE MENÚ COMEDOR",
+      "body": "Informamos la actualización del menú nutricional semanal del comedor escolar.",
+      "target": "FAMILIA"
+    }
+  ]
+}

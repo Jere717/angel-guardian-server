@@ -114,6 +114,7 @@ def sync_alert_to_hosting(detail: models.Message, targets: list[str], settings) 
             "title": detail.title,
             "body": detail.body,
             "category": getattr(detail, 'category', 'EMERGENCY'),
+            "type": getattr(detail, 'message_type', None), # v7.5.3: Sincronización de cierres
             "sender_name": getattr(detail, 'sender_name', None),
             "sender_role": getattr(detail, 'sender_role', None),
         },

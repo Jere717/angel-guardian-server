@@ -75,6 +75,8 @@ def send_notification_to_topics(
             "sender_name": "",
             "sender_role": "",
             "category": "",
+            "type": "",
+            "reference_id": "",
             "title": str(title),
             "message": str(body),
         }
@@ -84,16 +86,7 @@ def send_notification_to_topics(
                     continue
                 data_payload[str(key)] = str(value)
         data_payload = {
-            key: str(data_payload.get(key, ""))
-            for key in [
-                "message_id",
-                "sent_time",
-                "sender_name",
-                "sender_role",
-                "category",
-                "title",
-                "message",
-            ]
+            str(k): str(v) for k, v in data_payload.items() if v is not None
         }
         message = messaging.Message(
             data=data_payload,

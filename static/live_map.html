@@ -1,174 +1,13 @@
 <!DOCTYPE html>
-<html>
+<html lang="es">
 <head>
     <title>Monitor Táctico - Ángel Guardián</title>
     <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes" />
+    <meta name="theme-color" content="#0F172A">
+    <meta name="description" content="Monitor Táctico - Sistema de Vigilancia Operativo">
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-    <style>
-        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700;800&family=Segoe+UI:wght@400;700;900&display=swap');
-
-        :root {
-            --bg-dark: #0F172A;
-            --panel-bg: rgba(15, 23, 42, 0.95);
-            --accent-blue: #2563EB;
-            --tactical-green: #10B981;
-            --tactical-yellow: #F59E0B;
-            --tactical-red: #EF4444;
-            --text-main: #E5EDF7;
-            --text-muted: #94A3B8;
-            --border-color: #1E293B;
-            --glow-red: 0 0 20px rgba(239, 68, 68, 0.6);
-            --glow-gold: 0 0 20px rgba(245, 158, 11, 0.5);
-        }
-
-        body { margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; background: var(--bg-dark); color: var(--text-main); overflow: hidden; }
-
-        /* Borde de Pánico Neon (v8.0) */
-        #panicBorder {
-            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
-            pointer-events: none; z-index: 9999;
-            box-shadow: inset 0 0 40px rgba(239, 68, 68, 0);
-            transition: box-shadow 0.5s ease;
-        }
-        body.crisis-active #panicBorder {
-            box-shadow: inset 0 0 60px rgba(239, 68, 68, 0.8);
-            animation: panic-pulse 1.5s infinite;
-        }
-        @keyframes panic-pulse {
-            0% { box-shadow: inset 0 0 20px rgba(239, 68, 68, 0.4); }
-            50% { box-shadow: inset 0 0 80px rgba(239, 68, 68, 0.9); }
-            100% { box-shadow: inset 0 0 20px rgba(239, 68, 68, 0.4); }
-        }
-
-        #map { height: 100vh; width: 100%; background: #000; z-index: 1; filter: saturate(0.8) contrast(1.1) brightness(0.9); }
-
-        /* Efecto Scanlines Militar */
-        body::after {
-            content: ""; position: fixed; top: 0; left: 0; width: 100%; height: 100%;
-            background: linear-gradient(rgba(18, 16, 16, 0) 50%, rgba(0, 0, 0, 0.05) 50%);
-            z-index: 9999; background-size: 100% 4px; pointer-events: none; opacity: 0.2;
-        }
-
-        /* Panel Izquierdo: Controles */
-        .dashboard-left {
-            position: absolute; top: 20px; left: 20px; z-index: 100;
-            background: var(--panel-bg); padding: 20px; border-radius: 8px;
-            box-shadow: 0 10px 40px rgba(0,0,0,0.6); width: 300px; border: 1px solid var(--border-color);
-            backdrop-filter: blur(12px); border-top: 4px solid var(--accent-blue);
-        }
-
-        /* Panel Derecho: Unidades y Confirmaciones */
-        .dashboard-right {
-            position: absolute; top: 20px; right: 20px; bottom: 20px; z-index: 100;
-            background: var(--panel-bg); padding: 0; border-radius: 8px;
-            box-shadow: 0 10px 40px rgba(0,0,0,0.6); width: 340px; border: 1px solid var(--border-color);
-            backdrop-filter: blur(12px); display: flex; flex-direction: column;
-            border-top: 4px solid var(--accent-blue);
-        }
-
-        .header { padding: 15px; border-bottom: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; }
-        .title { font-weight: 800; font-size: 14px; color: #fff; letter-spacing: 1px; text-transform: uppercase; font-family: 'JetBrains Mono', monospace; }
-
-        .section-label { font-family: 'JetBrains Mono', monospace; font-size: 9px; color: var(--accent-blue); text-transform: uppercase; margin-bottom: 8px; font-weight: 800; letter-spacing: 2px; }
-
-        .search-box, .select-alert, .date-picker {
-            width: 100%; padding: 10px; border-radius: 4px; border: 1px solid var(--border-color);
-            background: rgba(0,0,0,0.3); color: var(--text-main); margin-bottom: 12px;
-            font-size: 12px; font-family: 'JetBrains Mono', monospace; box-sizing: border-box;
-        }
-
-        /* Tactical Feed List */
-        .unit-item {
-            background: rgba(255,255,255,0.02); border: 1px solid var(--border-color);
-            border-radius: 4px; padding: 10px; margin-bottom: 8px; font-size: 11px;
-            transition: all 0.2s; position: relative; cursor: pointer;
-        }
-        .unit-item:hover { background: rgba(37, 99, 235, 0.05); border-color: var(--accent-blue); }
-        .unit-item.selected { border-color: var(--tactical-yellow); background: rgba(245, 158, 11, 0.1); }
-        .unit-item.risk { background: rgba(239, 68, 68, 0.1); border-color: var(--tactical-red); }
-        .unit-item.risk::before { content: "⚠️"; position: absolute; left: -15px; top: 10px; }
-        .unit-name { font-weight: 800; color: #fff; display: block; margin-bottom: 2px; }
-        .unit-info { color: var(--text-muted); font-family: 'JetBrains Mono', monospace; font-size: 9px; }
-        .unit-status-badge {
-            position: absolute; top: 10px; right: 10px;
-            padding: 2px 6px; border-radius: 2px; font-size: 8px; font-weight: 900;
-        }
-
-        .badge-1 { background: var(--tactical-green); color: #000; }
-        .badge-2 { background: var(--tactical-yellow); color: #000; }
-        .badge-3 { background: var(--tactical-red); color: #fff; }
-        .badge-read { background: #334155; color: #fff; }
-
-        .btn-focus {
-            margin-top: 8px; background: rgba(37, 99, 235, 0.2); border: 1px solid var(--accent-blue);
-            color: var(--accent-blue); font-size: 8px; padding: 4px 8px; border-radius: 2px;
-            cursor: pointer; font-weight: 800; text-transform: uppercase;
-        }
-        .btn-focus:hover { background: var(--accent-blue); color: #fff; }
-
-        .stats-row {
-            display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;
-            background: rgba(37, 99, 235, 0.1); padding: 8px; border-left: 3px solid var(--accent-blue);
-        }
-        .stat-box { text-align: center; flex: 1; }
-        .stat-val { font-size: 16px; font-weight: 800; display: block; font-family: 'JetBrains Mono'; }
-        .stat-label { font-size: 8px; color: var(--text-muted); text-transform: uppercase; }
-
-        .filter-group {
-            display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 15px;
-        }
-        .filter-btn {
-            background: rgba(255,255,255,0.05); border: 1px solid var(--border-color);
-            color: var(--text-muted); font-size: 9px; padding: 6px; border-radius: 4px;
-            cursor: pointer; font-weight: 800; text-transform: uppercase; transition: all 0.2s;
-        }
-        .filter-btn.active { background: var(--accent-blue); color: #fff; border-color: var(--accent-blue); }
-        .filter-btn.active.staff { background: #2563EB; }
-        .filter-btn.active.gat { background: #F59E0B; color: #000; }
-
-        /* Efecto de Pulso para Gatilladores */
-        @keyframes pulse-gat {
-            0% { stroke-width: 3; stroke-opacity: 1; }
-            50% { stroke-width: 6; stroke-opacity: 0.5; }
-            100% { stroke-width: 3; stroke-opacity: 1; }
-        }
-        .marker-gat { animation: pulse-gat 2s infinite; }
-
-        #loginScreen {
-            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
-            background: var(--bg-dark); z-index: 10000; display: flex; justify-content: center; align-items: center;
-        }
-
-        /* Etiquetas de Zona Legibles (v6.0) */
-        .zone-label {
-            background: rgba(15, 23, 42, 0.85) !important;
-            border: 1px solid var(--accent-blue) !important;
-            color: #fff !important;
-            font-weight: 800 !important;
-            font-family: 'JetBrains Mono', monospace !important;
-            font-size: 10px !important;
-            padding: 4px 8px !important;
-            box-shadow: 0 4px 15px rgba(0,0,0,0.5) !important;
-            border-radius: 4px !important;
-            text-transform: uppercase;
-            pointer-events: none;
-        }
-        .zone-label-master { border-color: var(--tactical-red) !important; color: var(--tactical-red) !important; }
-        .login-card {
-            background: rgba(15, 23, 42, 0.8); padding: 50px; border-radius: 4px; border: 2px solid var(--accent-blue);
-            width: 340px; text-align: center; box-shadow: 0 0 60px rgba(37, 99, 235, 0.2);
-        }
-        .btn-auth { background: var(--accent-blue); color: white; border: none; font-weight: 800; padding: 16px; border-radius: 4px; cursor: pointer; width: 100%; margin-top: 20px; text-transform: uppercase; letter-spacing: 2px; font-family: 'JetBrains Mono', monospace; }
-
-        .empty-state { padding: 40px; text-align: center; color: var(--text-muted); font-size: 11px; font-family: 'JetBrains Mono', monospace; }
-
-        .zone-label { background: transparent; border: none; box-shadow: none; color: rgba(37, 99, 235, 0.5); font-weight: 800; font-family: 'JetBrains Mono', monospace; font-size: 10px; text-transform: uppercase; }
-
-        ::-webkit-scrollbar { width: 4px; }
-        ::-webkit-scrollbar-track { background: transparent; }
-        ::-webkit-scrollbar-thumb { background: var(--border-color); }
-        ::-webkit-scrollbar-thumb:hover { background: var(--accent-blue); }
-    </style>
+    <link rel="stylesheet" href="css/tactical.css">
 </head>
 <body>
 
@@ -215,14 +54,22 @@
             <button id="filterStudents" class="filter-btn active" onclick="toggleFilter('estudiante')">Estudiantes</button>
             <button id="filterFamily" class="filter-btn active" onclick="toggleFilter('familia')">Familias</button>
         </div>
+        <button id="btnToggleGrid" class="filter-btn active" onclick="toggleTacticalGrid()" style="margin-top:8px; width:100%; border:1px solid #4ADE80; color:#4ADE80; background:rgba(74, 222, 128, 0.1);">🌐 Grilla Táctica Militar (ON/OFF)</button>
 
-        <div class="section-label">Bitácora de Eventos</div>
-        <select id="alertSelector" class="select-alert" onchange="changeActiveAlert()"></select>
+        <div class="section-label">Bitácora de Eventos (Scroll)</div>
+        <div id="eventList" class="event-log-container">
+            <!-- Cargado dinámicamente -->
+        </div>
 
         <div class="section-label">Filtro de Unidades</div>
         <input type="text" id="search" class="search-box" placeholder="ID / NOMBRE..." oninput="searchUser()" />
 
-        <button onclick="logout()" style="background:transparent; border:none; color:var(--text-muted); font-size:9px; cursor:pointer; font-weight:800; text-transform:uppercase;">Cerrar Terminal</button>
+        <div id="globalCrisisControls" style="display:none; margin-top: 20px; border-top: 1px solid var(--border-color); padding-top: 15px;">
+            <div class="section-label" style="color:var(--tactical-red)">Mando Global</div>
+            <button onclick="triggerGlobalAllClear()" style="width:100%; background:var(--tactical-red); color:white; border:none; padding:12px; border-radius:4px; font-size:10px; font-weight:800; cursor:pointer; font-family:'JetBrains Mono';">⏹️ FINALIZAR CRISIS TOTAL</button>
+        </div>
+
+        <button onclick="logout()" style="margin-top:20px; background:transparent; border:none; color:var(--text-muted); font-size:9px; cursor:pointer; font-weight:800; text-transform:uppercase;">Cerrar Terminal</button>
     </div>
 
     <!-- Panel de Feed (Derecho) -->
@@ -232,27 +79,52 @@
             <button id="btnFinishEvent" onclick="triggerAllClear()" style="display:none; background:var(--tactical-red); color:white; border:none; padding:4px 8px; border-radius:4px; font-size:9px; font-weight:800; cursor:pointer; font-family:'JetBrains Mono'; margin-left:10px;">⏹️ FINALIZAR EVENTO</button>
             <div style="background:var(--tactical-red); width:8px; height:8px; border-radius:50%; animation: blink 1s infinite; margin-left: auto;"></div>
         </div>
-        <div id="unitList" class="unit-list">
-            <!-- Cargando dinámicamente -->
-            <div class="empty-state">SIN DATOS DE RECEPCIÓN</div>
-        </div>
+
+        <div id="unitList"></div>
     </div>
 
     <div id="map"></div>
 
+    <!-- HUD Táctico 911 de Escala y Coordenadas del Centro -->
+    <div id="tacticalHud" style="position:fixed; bottom:12px; right:12px; z-index:1000; background:rgba(15, 23, 42, 0.90); color:#4ADE80; border:1px solid rgba(74, 222, 128, 0.4); padding:8px 16px; border-radius:8px; font-size:11px; font-family:'JetBrains Mono', monospace; backdrop-filter:blur(6px); box-shadow:0 4px 16px rgba(0,0,0,0.4); display:flex; gap:14px; align-items:center;">
+        <div id="hudScale">📏 Escala: --m</div>
+        <div style="width:1px; height:14px; background:rgba(74,222,128,0.3);"></div>
+        <div id="hudCoords">📍 Centro: --</div>
+        <div style="width:1px; height:14px; background:rgba(74,222,128,0.3);"></div>
+        <div style="color:var(--text-muted); font-size:10px;">💡 [CTRL + Rueda] Zoom Fino</div>
+    </div>
+
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script>
-        const defaultCenter = [-42.0392062, -71.5653384];
+        // --- ROUTER INTELIGENTE v7.6 ---
+        const hostname = window.location.hostname;
+        const isLocal = hostname === 'localhost' || hostname === '127.0.0.1' || hostname.startsWith('192.168.');
+
+        // El prefijo de la API cambia según dónde esté alojado el archivo
+        // Ajustado para tu estructura: /api/angel-guardian-v2/
+        const API_PREFIX = isLocal ? '/api/v1' : '../api/angel-guardian-v2/api.php';
+
+        function getApiUrl(endpoint) {
+            if (isLocal) return `${API_PREFIX}/${endpoint}`;
+            // En el hosting PHP, usamos el ruteo por nombre de endpoint como sufijo
+            return `${API_PREFIX}/${endpoint}`;
+        }
+
+        const defaultCenter = [-42.0392062, -71.5653384]; // Agro-717
         const map = L.map('map', {
             zoomControl: false,
             attributionControl: false,
-            maxZoom: 18,
+            zoomSnap: 0.25,
+            zoomDelta: 0.5,
+            wheelPxPerZoomLevel: 160,
+            maxZoom: 22,
             minZoom: 5
         }).setView(defaultCenter, 18);
 
-        // Mapa Base Satelital de Alta Calidad
+        // Mapa Base Satelital de Alta Calidad (maxNativeZoom 18 evita error de API Key al escalar libremente a zoom 22)
         L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-            maxZoom: 18,
+            maxNativeZoom: 18,
+            maxZoom: 22,
             attribution: 'Esri, Maxar'
         }).addTo(map);
 
@@ -260,17 +132,143 @@
         L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', {
             pane: 'shadowPane',
             opacity: 0.6,
-            maxZoom: 18
+            maxNativeZoom: 18,
+            maxZoom: 22
         }).addTo(map);
 
         L.control.zoom({ position: 'bottomleft' }).addTo(map);
+
+        // --- CONTROL DE ZOOM DE PRECISIÓN FINA CON CTRL + SCROLL ---
+        document.getElementById('map').addEventListener('wheel', function (e) {
+            if (e.ctrlKey) {
+                e.preventDefault();
+                e.stopPropagation();
+                const zoomStep = e.deltaY < 0 ? 0.25 : -0.25;
+                map.setZoom(map.getZoom() + zoomStep, { animate: true });
+            }
+        }, { passive: false });
+
+        // --- FUNCIÓN CARTOGRÁFICA WGS84 A PROYECCIÓN UTM MILITAR REAL ---
+        function latLonToUTM(lat, lon) {
+            const a = 6378137;
+            const f = 1 / 298.257223563;
+            const k0 = 0.9996;
+            const zone = Math.floor((lon + 180) / 6) + 1;
+            const lon0 = (zone - 1) * 6 - 180 + 3;
+
+            const latRad = lat * Math.PI / 180;
+            const lonRad = lon * Math.PI / 180;
+            const lon0Rad = lon0 * Math.PI / 180;
+
+            const e = Math.sqrt(2 * f - f * f);
+            const e2 = (e * e) / (1 - e * e);
+            const N = a / Math.sqrt(1 - e * e * Math.sin(latRad) * Math.sin(latRad));
+            const T = Math.tan(latRad) * Math.tan(latRad);
+            const C = e2 * Math.cos(latRad) * Math.cos(latRad);
+            const A = (lonRad - lon0Rad) * Math.cos(latRad);
+
+            const M = a * ((1 - e*e/4 - 3*Math.pow(e,4)/64 - 5*Math.pow(e,6)/256) * latRad
+                        - (3*e*e/8 + 3*Math.pow(e,4)/32 + 45*Math.pow(e,6)/1024) * Math.sin(2*latRad)
+                        + (15*Math.pow(e,4)/256 + 45*Math.pow(e,6)/1024) * Math.sin(4*latRad)
+                        - (35*Math.pow(e,6)/3072) * Math.sin(6*latRad));
+
+            let easting = k0 * N * (A + (1 - T + C) * Math.pow(A,3)/6 + (5 - 18*T + T*T + 72*C - 58*e2) * Math.pow(A,5)/120) + 500000;
+            let northing = k0 * (M + N * Math.tan(latRad) * (A*A/2 + (5 - T + 9*C + 4*C*C) * Math.pow(A,4)/24 + (61 - 58*T + T*T + 600*C - 330*e2) * Math.pow(A,6)/720));
+            if (lat < 0) northing += 10000000;
+
+            const band = lat >= 0 ? 'N' : 'S';
+            return {
+                zone: `${zone}${band}`,
+                easting: Math.round(easting),
+                northing: Math.round(northing)
+            };
+        }
+
+        // --- GRILLA TÁCTICA MILITAR EN METROS (Canvas Grid Layer) ---
+        const TacticalGridLayer = L.GridLayer.extend({
+            createTile: function (coords) {
+                const tile = L.DomUtil.create('canvas', 'leaflet-tile');
+                const ctx = tile.getContext('2d');
+                const size = this.getTileSize();
+                tile.width = size.x;
+                tile.height = size.y;
+
+                ctx.strokeStyle = 'rgba(74, 222, 128, 0.35)'; // Verde táctico #4ADE80
+                ctx.lineWidth = 1;
+                ctx.setLineDash([4, 4]);
+
+                const step = 64;
+                for (let x = 0; x <= size.x; x += step) {
+                    ctx.beginPath();
+                    ctx.moveTo(x, 0);
+                    ctx.lineTo(x, size.y);
+                    ctx.stroke();
+                }
+                for (let y = 0; y <= size.y; y += step) {
+                    ctx.beginPath();
+                    ctx.moveTo(0, y);
+                    ctx.lineTo(size.x, y);
+                    ctx.stroke();
+                }
+
+                ctx.fillStyle = '#4ADE80';
+                for (let x = 0; x <= size.x; x += step) {
+                    for (let y = 0; y <= size.y; y += step) {
+                        ctx.fillRect(x - 2, y - 2, 4, 4);
+                    }
+                }
+
+                return tile;
+            }
+        });
+
+        const tacticalGrid = new TacticalGridLayer({ zIndex: 400 });
+        let isGridEnabled = true;
+        tacticalGrid.addTo(map);
+
+        // --- ACTUALIZADOR DEL HUD TÁCTICO 911 EN TIEMPO REAL ---
+        function updateTacticalHud() {
+            if (!map) return;
+            const center = map.getCenter();
+            const zoom = map.getZoom();
+            const metersPerPx = 156543.03392 * Math.cos(center.lat * Math.PI / 180) / Math.pow(2, zoom);
+            const gridDistMeters = Math.round(64 * metersPerPx);
+            const utm = latLonToUTM(center.lat, center.lng);
+
+            const scaleEl = document.getElementById('hudScale');
+            const coordsEl = document.getElementById('hudCoords');
+
+            if (scaleEl) scaleEl.innerText = `📏 Escala: ${gridDistMeters.toLocaleString('es-AR')}m`;
+            if (coordsEl) coordsEl.innerText = `📍 Centro: ${center.lat.toFixed(5)}, ${center.lng.toFixed(5)} (UTM ${utm.zone} ${utm.easting.toLocaleString('es-AR')}m E, ${utm.northing.toLocaleString('es-AR')}m N)`;
+        }
+
+        map.on('move', updateTacticalHud);
+        map.on('zoomend', updateTacticalHud);
+        updateTacticalHud();
+
+        function toggleTacticalGrid() {
+            isGridEnabled = !isGridEnabled;
+            const btn = document.getElementById('btnToggleGrid');
+            if (isGridEnabled) {
+                map.addLayer(tacticalGrid);
+                if (btn) btn.style.background = 'rgba(74, 222, 128, 0.2)';
+            } else {
+                map.removeLayer(tacticalGrid);
+                if (btn) btn.style.background = 'transparent';
+            }
+        }
 
         let markers = {};
         let allAlerts = [];
         let selectedAlertId = "global"; // v7.3.3: Global por defecto
         let currentUsersData = [];
         let AG_TOKEN = localStorage.getItem('ag_token') || '';
-        let currentTargetDate = new Date().toISOString().split('T')[0];
+
+        // --- CORRECCIÓN DE FECHA LOCAL v7.6.9 ---
+        // Evitamos el desfase de 1 día que causa .toISOString() al usar UTC
+        const dateObj = new Date();
+        let currentTargetDate = `${dateObj.getFullYear()}-${String(dateObj.getMonth() + 1).padStart(2, '0')}-${String(dateObj.getDate()).padStart(2, '0')}`;
+
         let activeFilters = { personal: true, gatillador: true, estudiante: true, familia: true };
 
         document.getElementById('dateSelector').value = currentTargetDate;
@@ -300,7 +298,7 @@
         async function init(showError = false) {
             if (!AG_TOKEN && !showError) { document.getElementById('loginScreen').style.display = 'flex'; return; }
             try {
-                const resp = await fetch('/api/v1/geo/zones', { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
+                const resp = await fetch(getApiUrl('geo/zones'), { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
                 if (resp.ok) {
                     localStorage.setItem('ag_token', AG_TOKEN);
                     document.getElementById('loginScreen').style.display = 'none';
@@ -339,45 +337,45 @@
 
         async function updateLoop() {
             try {
-                // Si la opción seleccionada es Global, usamos el nuevo endpoint
+                // --- PROCESAMIENTO ROBUSTO v7.6.8 ---
+                let data, alertsData;
+
                 if (selectedAlertId === "global") {
-                    const url = `/api/v1/dashboard/global-status?date=${currentTargetDate}`;
+                    const url = getApiUrl(`dashboard/global-status?date=${currentTargetDate}`);
                     const resp = await fetch(url, { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
-                    const data = await resp.json();
-                    currentUsersData = data.data.users;
+                    data = await resp.json();
 
-                    // Necesitamos refrescar la lista de alertas de todos modos para que el selector no se rompa
-                    const urlAlerts = `/api/v1/dashboard/today-readings?date=${currentTargetDate}`;
+                    const urlAlerts = getApiUrl(`dashboard/today-readings?date=${currentTargetDate}`);
                     const respAlerts = await fetch(urlAlerts, { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
-                    const dataAlerts = await respAlerts.json();
-                    allAlerts = dataAlerts.data.alerts;
-                    updateSelectorUI();
-
-                    processReadings(currentUsersData);
-                    renderUnitList(currentUsersData);
+                    alertsData = await respAlerts.json();
                 } else {
-                    const url = `/api/v1/dashboard/today-readings?date=${currentTargetDate}`;
+                    const url = getApiUrl(`dashboard/today-readings?date=${currentTargetDate}`);
                     const resp = await fetch(url, { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
-                    const data = await resp.json();
-                    allAlerts = data.data.alerts;
-                    updateSelectorUI();
-
-                // --- ACTIVAR BORDE DE PÁNICO v8.0 ---
-                const hasCrisisToday = allAlerts.some(a => a.category === "EMERGENCY" || a.category === "SIMULACRO");
-                if (hasCrisisToday) {
-                    document.body.classList.add('crisis-active');
-                } else {
-                    document.body.classList.remove('crisis-active');
+                    data = await resp.json();
+                    alertsData = data; // En este modo, el mismo JSON tiene todo
                 }
 
-                let targetAlert = (selectedAlertId === "latest") ? allAlerts[0] : allAlerts.find(a => a.message_id === selectedAlertId);
-                    if (targetAlert) {
-                        currentUsersData = targetAlert.users;
+                if (data.status === "success" && alertsData.status === "success") {
+                    allAlerts = alertsData.data.alerts || [];
+                    updateSelectorUI();
+                    updateCrisisUI(data.data.crisis_active);
+
+                    if (selectedAlertId === "global") {
+                        currentUsersData = data.data.users || [];
                         processReadings(currentUsersData);
                         renderUnitList(currentUsersData);
                     } else {
-                        clearMarkers();
-                        document.getElementById('unitList').innerHTML = '<div class="empty-state">SIN EVENTOS REGISTRADOS</div>';
+                        const targetId = (selectedAlertId === "latest" && allAlerts.length > 0) ? allAlerts[0].message_id : selectedAlertId;
+                        const targetAlert = allAlerts.find(a => a.message_id === targetId);
+
+                        if (targetAlert) {
+                            currentUsersData = targetAlert.users || [];
+                            processReadings(currentUsersData);
+                            renderUnitList(currentUsersData, targetAlert);
+                        } else {
+                            clearMarkers();
+                            document.getElementById('unitList').innerHTML = '<div class="empty-state">SIN EVENTOS PARA ESTA SELECCIÓN</div>';
+                        }
                     }
                 }
 
@@ -385,26 +383,30 @@
             setTimeout(updateLoop, 5000);
         }
 
-        function renderUnitList(users) {
+        function renderUnitList(users, activeAlert = null) {
             const list = document.getElementById('unitList');
             const rightPanel = document.querySelector('.dashboard-right');
             const panelTitle = rightPanel.querySelector('.title');
             const btnFinish = document.getElementById('btnFinishEvent');
 
-            // --- UI DINÁMICA v7.3.3 ---
-            if (selectedAlertId === "global") {
+            // --- LÓGICA DE CONTEXTO v7.6.8 ---
+            // Determinamos si estamos en una crisis real una sola vez aquí
+            const isGlobal = selectedAlertId === "global";
+            const isEmergency = activeAlert && (activeAlert.category === "EMERGENCY" || activeAlert.category === "SIMULACRO");
+            const isCriticalContext = isGlobal || isEmergency;
+
+            if (isGlobal) {
                 panelTitle.innerText = "MANDO: ESTADO TOTAL";
-                rightPanel.style.borderTop = "4px solid #F59E0B"; // Dorado Táctico
-                btnFinish.style.display = "none";
+                rightPanel.style.borderTop = "4px solid #F59E0B";
             } else {
-                panelTitle.innerText = "AUDITORÍA DE EVENTO";
-                rightPanel.style.borderTop = "4px solid #2563EB"; // Azul Estándar
-                btnFinish.style.display = (selectedAlertId !== "latest") ? "block" : "none";
+                panelTitle.innerText = isCriticalContext ? "AUDITORÍA DE CRISIS" : "AUDITORÍA DE AVISO";
+                rightPanel.style.borderTop = isCriticalContext ? "4px solid #EF4444" : "4px solid #2563EB";
             }
+
+            btnFinish.style.display = "none";
 
             if (users.length === 0) { list.innerHTML = '<div class="empty-state">SIN CAPTURAS</div>'; return; }
 
-            // Ordenar: Riesgo arriba, luego Auxilio, luego OK
             const sorted = [...users].sort((a, b) => (b.status_code || 0) - (a.status_code || 0));
 
             list.innerHTML = '';
@@ -416,9 +418,9 @@
                 item.onclick = () => focusUser(u.uid);
 
                 let badgeClass = 'badge-read', badgeText = 'LEÍDO';
-                if (status === 1) { badgeClass = 'badge-1'; badgeText = 'OPERATIVO'; }
-                else if (status === 2) { badgeClass = 'badge-2'; badgeText = 'AUXILIO'; }
-                else if (status === 3) { badgeClass = 'badge-3'; badgeText = 'CRÍTICO'; }
+                if (isCriticalContext && status === 1) { badgeClass = 'badge-1'; badgeText = 'OPERATIVO'; }
+                else if (isCriticalContext && status === 2) { badgeClass = 'badge-2'; badgeText = 'AUXILIO'; }
+                else if (isCriticalContext && status === 3) { badgeClass = 'badge-3'; badgeText = 'CRÍTICO'; }
 
                 // --- HORA LOCAL (v7.3.1) ---
                 // Si el servidor ya manda hora local, la mostramos directo. Si manda UTC, el objeto Date se encarga.
@@ -430,17 +432,25 @@
                 const sectorText = u.sector ? `<br/><span style="color:var(--tactical-yellow)">📍 ${u.sector}</span>` : '';
 
                 // Info de antigüedad (v7.0.8)
-                const ageText = (selectedAlertId === "global" && u.age_minutes !== undefined) ?
+                const ageText = (isGlobal && u.age_minutes !== undefined) ?
                     ` <span style="font-size:8px; opacity:0.6;">(HACE ${u.age_minutes}m)</span>` : '';
 
+                // --- MEJORA v7.8.8: Batería para TODOS los tipos de alerta ---
                 const batteryText = (u.battery !== undefined && u.battery !== null) ?
                     `<span style="margin-left:8px; color:${u.battery < 20 ? 'var(--tactical-red)' : (u.battery < 50 ? 'var(--tactical-yellow)' : 'var(--tactical-green)')}">${u.battery}% 🔋</span>` : '';
+
+                // --- MEJORA v7.6.6: Detalle de respuesta condicional ---
+                let statusDetailText = '';
+                if (isCriticalContext && status > 0) {
+                    const statusName = status === 1 ? 'OPERATIVO' : (status === 2 ? 'NECESITA AUXILIO' : 'ESTADO CRÍTICO');
+                    statusDetailText = `<br/><span style="font-weight:800; color:${status === 1 ? 'var(--tactical-green)' : (status === 2 ? 'var(--tactical-yellow)' : 'var(--tactical-red)')}">📝 REPORTE: ${statusName}</span>`;
+                }
 
                 item.innerHTML = `
                     <span class="unit-status-badge ${badgeClass}">${badgeText}</span>
                     <span class="unit-name">${u.name}${ageText}${batteryText}</span>
                     <div class="unit-info">
-                        ${roleText}${gradeLabel} | ${localTime}${sectorText}<br/>
+                        ${roleText}${gradeLabel} | ${localTime}${sectorText}${statusDetailText}<br/>
                         ${u.location_display}
                     </div>
                 `;
@@ -469,35 +479,46 @@
             markers = {};
         }
 
-        function updateSelectorUI() {
-            const selector = document.getElementById('alertSelector');
-            // Calculamos cuántas opciones debería haber: alertas + ÚLTIMA + GLOBAL
-            const expectedCount = allAlerts.length + 2;
+        function changeDate() { currentTargetDate = document.getElementById('dateSelector').value; selectedAlertId = "latest"; clearMarkers(); updateLoop(); }
 
-            if (selector.options.length !== expectedCount) {
-                selector.innerHTML = `
-                    <option value="global" style="background:#1E293B; color:#F59E0B; font-weight:bold;">📡 VISTA TÁCTICA GLOBAL (TODOS)</option>
-                    <option value="latest">-- ÚLTIMA CAPTURA --</option>
-                `;
-                allAlerts.forEach(a => {
-                    // --- CORRECCIÓN DE HORA LOCAL v7.3.2 ---
-                    const dateObj = new Date(a.sent_at);
-                    const time = isNaN(dateObj) ? a.sent_at : dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-                    const category = a.category || "EMERGENCY";
-                    let icon = (category === "SIMULACRO") ? "🟣" : (category === "OPERATIONAL" ? "🟠" : "🚨");
-                    const opt = document.createElement('option');
-                    opt.value = a.message_id; opt.text = `${icon} [${time}] ${a.title.substring(0, 18)}...`;
-                    if (a.message_id === selectedAlertId) opt.selected = true;
-                    selector.add(opt);
-                });
-                // Asegurar que la selección actual se mantenga visualmente
-                selector.value = selectedAlertId;
-            }
+        function selectEvent(id) {
+            selectedAlertId = id;
+            clearMarkers();
+            updateLoop();
         }
 
-        function changeDate() { currentTargetDate = document.getElementById('dateSelector').value; selectedAlertId = "latest"; clearMarkers(); updateLoop(); }
-        function changeActiveAlert() { selectedAlertId = document.getElementById('alertSelector').value; clearMarkers(); updateLoop(); }
+        function updateSelectorUI() {
+            const container = document.getElementById('eventList');
+            if (!container) return;
+
+            let html = `
+                <div class="event-item ${selectedAlertId === 'global' ? 'selected' : ''}" onclick="selectEvent('global')">
+                    <span class="icon">📡</span>
+                    <span>VISTA TÁCTICA GLOBAL</span>
+                </div>
+                <div class="event-item ${selectedAlertId === 'latest' ? 'selected' : ''}" onclick="selectEvent('latest')">
+                    <span class="icon">⏱️</span>
+                    <span>-- ÚLTIMA CAPTURA --</span>
+                </div>
+            `;
+
+            allAlerts.forEach(a => {
+                const dateObj = new Date(a.sent_at);
+                const time = isNaN(dateObj) ? a.sent_at : dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                const category = a.category || "EMERGENCY";
+                let icon = (category === "SIMULACRO") ? "🟣" : (category === "OPERATIONAL" ? "🟠" : "🚨");
+
+                html += `
+                    <div class="event-item ${selectedAlertId === a.message_id ? 'selected' : ''}" onclick="selectEvent('${a.message_id}')">
+                        <span class="icon">${icon}</span>
+                        <span class="time">[${time}]</span>
+                        <span>${a.title.substring(0, 15)}...</span>
+                    </div>
+                `;
+            });
+
+            container.innerHTML = html;
+        }
 
         function processReadings(users) {
             updateStats(users);
@@ -540,8 +561,16 @@
                     `<br/><span style="color:#EF4444; font-weight:800;">ANTIGÜEDAD: ${user.age_minutes} MINUTOS</span>` : '';
 
                 const gradeInfo = user.role.toLowerCase() === 'estudiante' ? ` [${user.grade || '?'}]` : '';
+
+                // --- MEJORA v7.8.8: Batería para TODOS en Popup ---
                 const batteryLine = (user.battery !== undefined && user.battery !== null) ? `<br/><b>BATERÍA:</b> ${user.battery}%` : '';
-                const popupContent = `<div style="font-family:'JetBrains Mono'; font-size:10px;"><b>${user.name}${gradeInfo}</b><br/><span style="color:#94A3B8">ÚLT. CAPTURA: ${timeStr}</span>${ageText}${batteryLine}<br/>${user.location_display}${tacticalInfo}</div>`;
+
+                // --- MEJORA v7.6.5: Estado en Popup ---
+                const statusName = user.status_code === 1 ? 'OPERATIVO' : (user.status_code === 2 ? 'AUXILIO' : (user.status_code === 3 ? 'CRÍTICO' : 'LEÍDO'));
+                const statusColor = user.status_code === 1 ? '#10B981' : (user.status_code === 2 ? '#F59E0B' : (user.status_code === 3 ? '#EF4444' : '#94A3B8'));
+                const statusLine = `<br/><b style="color:${statusColor}">ESTADO: ${statusName}</b>`;
+
+                const popupContent = `<div style="font-family:'JetBrains Mono'; font-size:10px;"><b>${user.name}${gradeInfo}</b><br/><span style="color:#94A3B8">ÚLT. CAPTURA: ${timeStr}</span>${statusLine}${ageText}${batteryLine}<br/>${user.location_display}${tacticalInfo}</div>`;
 
                 // Configuración Visual Táctica (v8.0)
                 let borderColor = '#FFFFFF';
@@ -607,12 +636,42 @@
             if (user && user.location && markers[user.uid]) focusUser(user.uid);
         }
 
+        function updateCrisisUI(isActive) {
+            if (isActive) {
+                document.body.classList.add('crisis-active');
+                document.getElementById('globalCrisisControls').style.display = 'block';
+            } else {
+                document.body.classList.remove('crisis-active');
+                document.getElementById('globalCrisisControls').style.display = 'none';
+            }
+        }
+
+        async function triggerGlobalAllClear() {
+            if (!confirm("🚨 ADVERTENCIA: ¿Desea finalizar el estado de CRISIS GLOBAL?\n\nEsto enviará una señal de 'TODO DESPEJADO' a ESTUDIANTES, PERSONAL y FAMILIAS, cerrando todos los paneles tácticos.")) return;
+
+            try {
+                const resp = await fetch(getApiUrl(`trigger_global_all_clear`), {
+                    method: 'POST',
+                    headers: { 'Authorization': 'Bearer ' + AG_TOKEN }
+                });
+                const result = await resp.json();
+                if (resp.ok) {
+                    alert("✅ Señal de cierre global enviada con éxito.");
+                    updateLoop(); // Refrescar inmediatamente
+                } else {
+                    alert("❌ ERROR: " + result.message);
+                }
+            } catch (e) {
+                alert("❌ FALLO DE COMUNICACIÓN");
+            }
+        }
+
         async function triggerAllClear() {
             if (selectedAlertId === "global" || selectedAlertId === "latest") return;
             if (!confirm("¿Desea enviar la señal de 'TODO DESPEJADO' para este evento? Se cerrará el panel táctico en los celulares de los usuarios afectados.")) return;
 
             try {
-                const resp = await fetch(`/api/v1/trigger_all_clear/${selectedAlertId}`, {
+                const resp = await fetch(getApiUrl(`trigger_all_clear/${selectedAlertId}`), {
                     method: 'POST',
                     headers: { 'Authorization': 'Bearer ' + AG_TOKEN }
                 });

@@ -2,143 +2,44 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
+    <meta name="theme-color" content="#0F172A">
+    <meta name="description" content="Centro de Mando - Sistema Ángel Guardián">
     <title>Ángel Guardián - Centro de Mando</title>
-    <style>
-        @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700;800&family=Segoe+UI:wght@400;700;900&display=swap');
-
-        :root {
-            --bg-dark: #0F172A;
-            --card-bg: #1E293B;
-            --accent-green: #4E6B3E;
-            --accent-blue: #2563EB;
-            --text-main: #F1F5F9;
-            --text-muted: #94A3B8;
-            --border: #334155;
-        }
-
-        body {
-            margin: 0; padding: 0;
-            background-color: var(--bg-dark);
-            color: var(--text-main);
-            font-family: 'Segoe UI', system-ui, sans-serif;
-            display: flex; flex-direction: column;
-            align-items: center; justify-content: center;
-            min-height: 100vh;
-            overflow-x: hidden;
-        }
-
-        /* Efecto de fondo tecnológico */
-        body::before {
-            content: ""; position: fixed; top: 0; left: 0; width: 100%; height: 100%;
-            background-image:
-                radial-gradient(circle at 2px 2px, var(--border) 1px, transparent 0);
-            background-size: 40px 40px;
-            opacity: 0.1; z-index: -1;
-        }
-
-        .container { width: 90%; max-width: 1000px; text-align: center; }
-
-        .header { margin-bottom: 50px; }
-        .logo { font-size: 64px; margin-bottom: 10px; filter: drop-shadow(0 0 10px var(--accent-green)); }
-        .title { font-family: 'JetBrains Mono', monospace; font-size: 32px; font-weight: 800; letter-spacing: -1px; margin: 0; }
-        .subtitle { color: var(--accent-green); font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 800; letter-spacing: 4px; text-transform: uppercase; margin-top: 5px; }
-
-        .grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-            gap: 24px;
-            margin-top: 20px;
-        }
-
-        .card {
-            background: var(--card-bg);
-            border: 1px solid var(--border);
-            border-radius: 12px;
-            padding: 30px;
-            text-align: left;
-            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-            cursor: pointer;
-            position: relative;
-            overflow: hidden;
-            text-decoration: none;
-            color: inherit;
-        }
-
-        .card:hover {
-            transform: translateY(-5px);
-            border-color: var(--accent-blue);
-            box-shadow: 0 10px 30px rgba(0,0,0,0.5), 0 0 15px rgba(37, 99, 235, 0.2);
-        }
-
-        .card::before {
-            content: ""; position: absolute; top: 0; left: 0; width: 4px; height: 100%;
-            background: var(--accent-blue); opacity: 0; transition: opacity 0.3s;
-        }
-        .card:hover::before { opacity: 1; }
-
-        .card-icon { font-size: 32px; margin-bottom: 20px; display: block; }
-        .card-title { font-family: 'JetBrains Mono', monospace; font-size: 18px; font-weight: 800; margin-bottom: 10px; color: #fff; }
-        .card-desc { font-size: 14px; color: var(--text-muted); line-height: 1.5; }
-
-        .status-bar {
-            margin-top: 60px;
-            padding: 15px 30px;
-            background: rgba(0,0,0,0.2);
-            border: 1px solid var(--border);
-            border-radius: 50px;
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 11px;
-            color: var(--text-muted);
-        }
-
-        .pulse-dot {
-            display: inline-block; width: 8px; height: 8px;
-            background: var(--accent-green); border-radius: 50%;
-            margin-right: 10px; animation: pulse 2s infinite;
-        }
-
-        @keyframes pulse {
-            0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(78, 107, 62, 0.7); }
-            70% { transform: scale(1); box-shadow: 0 0 0 10px rgba(78, 107, 62, 0); }
-            100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(78, 107, 62, 0); }
-        }
-
-        .footer { margin-top: 40px; font-size: 10px; color: var(--text-muted); opacity: 0.5; }
-    </style>
+    <link rel="stylesheet" href="css/mando.css">
 </head>
 <body>
 
     <div class="container">
         <div class="header">
-            <div class="logo">🛡️</div>
+            <div class="logo" role="img" aria-label="Escudo de protección">🛡️</div>
             <h1 class="title">CENTRO DE MANDO</h1>
             <div class="subtitle">SISTEMA ÁNGEL GUARDIÁN</div>
         </div>
 
         <div class="grid">
-            <a href="/static/live_map.html" class="card">
-                <span class="card-icon">🗺️</span>
+            <a href="live_map.html" class="card" role="button" tabindex="0">
+                <span class="card-icon" aria-hidden="true">🗺️</span>
                 <div class="card-title">MONITOR TÁCTICO</div>
                 <div class="card-desc">Visualización en tiempo real del personal, geocercas y estados de emergencia con telemetría de batería.</div>
             </a>
 
-            <a href="/static/map_editor.html" class="card">
-                <span class="card-icon">📐</span>
+            <a href="map_editor.html" class="card" role="button" tabindex="0">
+                <span class="card-icon" aria-hidden="true">📐</span>
                 <div class="card-title">EDITOR DE MAPAS</div>
                 <div class="card-desc">Configuración de zonas de seguridad, perímetros institucionales y puntos de interés táctico.</div>
             </a>
 
-            <div class="card" onclick="alert('Acceso a API Docs: /docs')">
-                <span class="card-icon">🔌</span>
+            <button class="card" onclick="alert('Acceso a API Docs: /docs')" role="button" tabindex="0">
+                <span class="card-icon" aria-hidden="true">🔌</span>
                 <div class="card-title">NÚCLEO API</div>
                 <div class="card-desc">Acceso a la documentación técnica y endpoints del servidor para integraciones avanzadas.</div>
-            </a>
+            </button>
         </div>
 
-        <div class="status-bar">
-            <span class="pulse-dot"></span>
-            ESTADO DEL SISTEMA: <span style="color:#fff">OPERATIVO</span> | VERSIÓN: <span style="color:#fff">8.0.0-TACTICAL</span>
+        <div class="status-bar" role="status" aria-live="polite">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span>ESTADO DEL SISTEMA: <span style="color:#fff">OPERATIVO</span> | VERSIÓN: <span style="color:#fff">8.0.0-TACTICAL</span></span>
         </div>
 
         <div class="footer">

@@ -109,10 +109,11 @@ class SyncService:
         """
         try:
             logger.debug(f"[GET] {self.endpoint_pending}")
-            response = self.session.get(
+            response = requests.get(
                 self.endpoint_pending,
                 headers=self.headers,
-                timeout=15
+                timeout=(5.0, 15.0),
+                verify=True
             )
             response.raise_for_status()
             data = response.json()
@@ -137,12 +138,10 @@ class SyncService:
     def get_pending_activations(self) -> List[Dict]:
         """Consulta activaciones híbridas pendientes en el hosting."""
         try:
-            # Forzamos una petición fresca sin usar la sesión persistente
-            # para evitar problemas de Keep-Alive con LiteSpeed
             response = requests.get(
                 self.endpoint_activations_pending,
                 headers=self.headers,
-                timeout=25,
+                timeout=(5.0, 15.0),
                 verify=True
             )
             response.raise_for_status()
@@ -154,7 +153,12 @@ class SyncService:
     def get_pending_alerts(self) -> List[Dict]:
         """Consulta alertas disparadas remotamente en el hosting."""
         try:
-            response = self.session.get(self.endpoint_alerts_pending, headers=self.headers, timeout=15)
+            response = requests.get(
+                self.endpoint_alerts_pending,
+                headers=self.headers,
+                timeout=(5.0, 15.0),
+                verify=True
+            )
             response.raise_for_status()
             return response.json()
         except Exception as e:
@@ -165,10 +169,18 @@ class SyncService:
         """Marca activaciones como procesadas en el hosting."""
         if not activation_ids: return False
         try:
-            self.session.post(self.endpoint_activations_acknowledge, json={"activation_ids": activation_ids}, headers=self.headers, timeout=15)
+            res = requests.post(
+                self.endpoint_activations_acknowledge,
+                json={"activation_ids": activation_ids},
+                headers=self.headers,
+                timeout=(5.0, 15.0),
+                verify=True
+            )
+            res.raise_for_status()
+            logger.info(f"✅ Acknowledge activaciones OK para IDs: {activation_ids}")
             return True
         except Exception as e:
-            logger.warning(f"❌ Error acknowledge activations: {str(e)}")
+            logger.warning(f"❌ Error acknowledge activations ({self.endpoint_activations_acknowledge}): {str(e)}")
             return False
 
     def acknowledge_alerts(self, message_ids: List[str]) -> bool:
@@ -446,6 +458,8 @@ class SyncService:
                                 message_id=msg_id,
                                 title=ra.get('title', 'Alerta Remota'),
                                 body=ra.get('body', ''),
+                                category=ra.get('category', 'EMERGENCY'),
+                                message_type=ra.get('type'),
                                 source='CLOUD_RELAY',
                                 created_at=datetime.fromisoformat(ra.get('created_at').replace('Z', '+00:00')) if ra.get('created_at') else datetime.now(timezone.utc)
                             )

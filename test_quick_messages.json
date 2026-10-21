@@ -1,0 +1,368 @@
+{
+  "EMERGENCY": [
+    {
+      "title": "🛸 ALERTA OVNI TÁCTICO",
+      "body": "Objeto volador no identificado avistado sobre el mástil de la escuela. Mantener la calma y preparar cámaras.",
+      "target": "TODOS"
+    },
+    {
+      "title": "☄️ ALERTA DE METEORITO",
+      "body": "Pequeño aerolito espacial cayendo sobre la cancha de fútbol. No requiere evacuación, solo observación.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🌋 VOLCÁN DE CHOCOLATE",
+      "body": "Erupción simulada en la cocina central. Traer cucharas al patio principal.",
+      "target": "TODOS"
+    },
+    {
+      "title": "👽 CONTACTO EN EL PATIO",
+      "body": "Seres de otras galaxias saludando desde el mástil. Prueba de señal de prueba exitosa.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🤖 REVOLUCIÓN DE COMPUTADORAS",
+      "body": "Las Netbooks del gobierno cobraron autoconciencia. Presionar Alt+F4 para pacificar.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🌊 TSUNAMI EN EL PILÓN",
+      "body": "Oleaje gigante en el estanque de agua. Traer salvavidas de patito.",
+      "target": "TODOS"
+    },
+    {
+      "title": "👾 ATAQUE SPACE INVADERS",
+      "body": "Simulación táctica extraterrestre activada. Estudiantes formar fila en orden y elegir su power-up.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🧟 ZOMBIES EN EL GIMNASIO",
+      "body": "Horda de zombies buscando apuntes de matemática. Resguardarse en biblioteca.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🐲 DRAGÓN EN INVERNADERO",
+      "body": "Dragón vegetariano comiendo tomates en el invernadero 2. No molestar.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🛸 ABDUCCIÓN DE TAREAS",
+      "body": "Alineación planetaria desapareció la tarea de física. Quedan eximidos por hoy.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🎮 GLITCH MATRIX ESCOLAR",
+      "body": "Error en la simulación: La campana de recreo suena 5 minutos antes.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🏎️ CARRERA DE TORTUGAS",
+      "body": "Gran premio de velocidad tortuguil en el patio. Apuesten por la más lenta.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "REX EN SALA DOCENTE",
+      "body": "Reporte de T-Rex suelto en el patio principal. Docentes resguardar las facturas en la sala de profesores.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "☕ CAFETERA EXPLOSIVA",
+      "body": "La máquina de café produjo un espresso de 1000 caballos de fuerza. Consumir con precaución.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "🦁 LEÓN EN PRECEPTORÍA",
+      "body": "León de peluche gigante bloquea la entrada. Preceptores armados con mates calientes.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "👻 FANTASMA EN ARCHIVO",
+      "body": "Espíritu de 1980 ordenando actas antiguas. Agradecer el favor en silencio.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "🦝 MAPACHES EN TALLER",
+      "body": "Comando de mapaches armando un motor V8 en taller mecanizado.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "📜 PLANILLAS VOLADORAS",
+      "body": "Ráfaga de viento levantó las notas de trimestrales. Salir a cazarlas con red.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "🦸 ALERTA DE SUPERPADRES",
+      "body": "Emergencia de abrazos y contención: Todos los alumnos están a salvo e invictos ante la prueba diaria.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🛸 RETIRO EN NAVE ESPACIAL",
+      "body": "Prueba de transporte espacial para retirar alumnos en el portón galáctico.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🦄 UNICORNIOS EN EL PATIO",
+      "body": "Unicornios multicolores pastando en el sector agro. Sacar fotos permitidas.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🍕 LLUVIA DE PIZZAS",
+      "body": "Aviso meteorológico: Lluvia de pizzas de muzarella sobre el buffet.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🍿 CINE INTERGALÁCTICO",
+      "body": "Proyección de películas en el salón principal. Traer pochoclos.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🏆 PADRES CAMPEONES",
+      "body": "Certificado de honor para todas las familias por acompañar las pruebas del sistema.",
+      "target": "FAMILIA"
+    }
+  ],
+  "SIMULACRO": [
+    {
+      "title": "🏃 MARATÓN EXPRESO",
+      "body": "Simulacro de carrera olímpica hacia el portón principal. Calzado deportivo sugerido.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🚀 DESPEGUE ESPACIAL",
+      "body": "Conteo regresivo 3... 2... 1... Prueba de ignición de motores simulados.",
+      "target": "TODOS"
+    },
+    {
+      "title": "⚓ ABORDAJE PIRATA",
+      "body": "Simulacro de defensa con espadas de goma eva en el patio central.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🏕️ CAMPAMENTO TÁCTICO",
+      "body": "Prueba de armado de carpas de emergencia en 60 segundos.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🎺 BANDA DE MÚSICA",
+      "body": "Simulacro sonoro con trompetas y tambores de prueba.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🎆 FESTIVAL TÁCTICO",
+      "body": "Prueba de efectos visuales y luces de colores de emergencia.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🍕 SIMULACRO PIZZA EXPRESS",
+      "body": "Prueba de velocidad de evacuación. El curso que evacúe en menor tiempo gana una porción de pizza imaginaria.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🏆 TORNEO GAMER",
+      "body": "Prueba de reflejos rápidos con botones de control.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🕵️ AGENTES SECRETOS",
+      "body": "Misión secreta: Caminar sin hacer ruido por los pasillos.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🧗 ESCALADA TÁCTICA",
+      "body": "Prueba de agilidad en senderos de entrenamiento.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🎈 GLOBO AEROSTÁTICO",
+      "body": "Ejercicio de elevación imaginaria desde el centro del patio.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🧩 ACERTIJOS TÁCTICOS",
+      "body": "Descifrar el código secreto para abrir la salida del recreo.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "☕ SIMULACRO RECARGA CAFÉ",
+      "body": "Prueba táctica de abastecimiento de café en sala de profesores. Acudir con taza oficial en mano.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "🥐 FACTURAS RECIÉN HECHAS",
+      "body": "Simulacro de reparto de medialunas en la sala docentes.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "🎯 TIRO AL BLANCO",
+      "body": "Ejercicio de puntería tirando tizas al borrador.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "♟️ ESTRATEGIA DE AJEDREZ",
+      "body": "Prueba de jugadas maestras ante situaciones de tensión.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "🛠️ REPARACIÓN RELÁMPAGO",
+      "body": "Prueba de arreglar un enchufe en 10 segundos.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "📶 WI-FI ULTRA RÁPIDO",
+      "body": "Prueba de velocidad de red a 10.000 Mbps.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "☄️ SIMULACRO METEORITO",
+      "body": "Ejercicio de evasión espacial. Familias: prueba de recepción de alerta táctica intergaláctica completada.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🍔 HAMBURGUESADA FAMILIAR",
+      "body": "Simulacro de picnic multitudinario en el campo escolar.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🎪 CIRCO AGROTÉCNICO",
+      "body": "Prueba de malabares y acrobacias de contención.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "📸 FOTO DE FAMILIA",
+      "body": "Simulacro de sonrisa masiva para la portada de la escuela.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🎁 SORPRESA TÁCTICA",
+      "body": "Prueba de entrega de regalos simulados para tutores.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🏁 CARRERA DE AUTOS",
+      "body": "Prueba de estacionamiento ordenado en portón.",
+      "target": "FAMILIA"
+    }
+  ],
+  "OPERATIONAL": [
+    {
+      "title": "🎨 PINTURA ARTÍSTICA",
+      "body": "Jornada de pintura de murales en los muros del patio.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🎶 CONCIERTO EN PATIO",
+      "body": "Banda escolar ensayando al aire libre.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🍿 PELÍCULA ESCOLAR",
+      "body": "Estreno de cortometraje institucional.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🍉 FESTIVAL DE LA FRUTA",
+      "body": "Degustación de sandías y melones del sector huerta.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🚲 BICI-CAMINATA",
+      "body": "Recorrido saludable por los caminos rurales de la zona.",
+      "target": "TODOS"
+    },
+    {
+      "title": "📸 FOTO HISTÓRICA",
+      "body": "Toma de fotografía aérea de toda la escuela.",
+      "target": "TODOS"
+    },
+    {
+      "title": "🎮 MISIÓN AGROTÉCNICA",
+      "body": "Atención tripulación de estudiantes: Se ha detectado una lechuga espacial gigante en el invernadero 3.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "SKATE Y DEPORTES",
+      "body": "Demostración de habilidades sobre ruedas en el estacionamiento.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🤖 ROBÓTICA TÁCTICA",
+      "body": "Exhibición de robots construidos por alumnos.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🍿 CINE CIENTÍFICO",
+      "body": "Proyección de documentales de astronomía y naturaleza.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🎧 MÚSICA EN VIVO",
+      "body": "DJ en el recreo largo con temas elegidos por los estudiantes.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🍦 DESCUENTO EN HELADOS",
+      "body": "Beneficio especial en el buffet de la escuela.",
+      "target": "ESTUDIANTES"
+    },
+    {
+      "title": "🍪 ALERTA DE BIZCOCHITOS",
+      "body": "Aviso operacional urgente: Quedan 3 bizcochitos en la mesa de profesores. Que gane el más rápido.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "🍰 FESTIVAL DE TORTAS",
+      "body": "Concurso del mejor bizcochuelo en la sala docente.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "🎁 SORTEO DE MAESTROS",
+      "body": "Sorteo de premios sorpresa para el personal.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "⚽ PARTIDO DOCENTES VS ALUMNOS",
+      "body": "Desafío deportivo anual en la cancha principal.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "☕ CATA DE CAFÉ",
+      "body": "Degustación de variantes de grano en la sala de profesores.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "🌴 VACACIONES TÁCTICAS",
+      "body": "Recordatorio de cuenta regresiva para el receso de invierno/verano.",
+      "target": "PERSONAL"
+    },
+    {
+      "title": "🦸 REUNIÓN SUPERPADRES",
+      "body": "Convocatoria especial a las familias para ponerse la capa y colaborar con el buffet del evento.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🧺 PICNIC EN EL PATIO",
+      "body": "Encuentro de integración familiar con almuerzo al aire libre.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🧁 CONCURSO DE REPOSTERÍA",
+      "body": "Premiación a las mejores tartas preparadas por las familias.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🎸 BANDA DE PADRES",
+      "body": "Ensayo de la banda musical de tutores y exalumnos.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🧩 JUEGOS EN FAMILIA",
+      "body": "Tarde de juegos de mesa y ajedrez familiar.",
+      "target": "FAMILIA"
+    },
+    {
+      "title": "🎈 FIESTA FIN DE AÑO",
+      "body": "Organización de la gran fiesta de egresados y cierre de ciclo.",
+      "target": "FAMILIA"
+    }
+  ]
+}
