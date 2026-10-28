@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from app import models
-from app.utils import activation_expires_at, generate_activation_code, generate_message_id
+from app.utils import activation_expires_at, generate_activation_code, generate_message_id, utcnow
 
 
 def safe_commit(db: Session) -> None:
@@ -71,7 +71,7 @@ def get_user_by_device_uuid(db: Session, device_uuid: str) -> Optional[models.Us
     )
 
 
-def create_activation(db: Session, user_id: int) -> models.Activation:
+def create_activation(db: Session, user_id: int, ttl_minutes: Optional[int] = None) -> models.Activation:
     code = None
     for _ in range(5):
         candidate = generate_activation_code()
@@ -86,10 +86,17 @@ def create_activation(db: Session, user_id: int) -> models.Activation:
     if code is None:
         code = generate_activation_code()
 
+    if ttl_minutes is not None and ttl_minutes > 0:
+        expires = utcnow() + timedelta(minutes=ttl_minutes)
+    elif ttl_minutes == 0:
+        expires = utcnow() + timedelta(days=3650)
+    else:
+        expires = activation_expires_at(seconds=1440 * 60)
+
     activation = models.Activation(
         user_id=user_id,
         code=code,
-        expires_at=activation_expires_at(seconds=300), # 5 Minutos (Ajustado para mayor seguridad)
+        expires_at=expires,
         used=False,
     )
     db.add(activation)

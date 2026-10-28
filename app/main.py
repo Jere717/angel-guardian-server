@@ -1837,8 +1837,10 @@ def delete_user(
     return api_response("success", "Usuario eliminado", {"user_id": user.id})
 
 @app.post("/api/users/{user_id}/activation")
-def create_activation(
+@app.post("/api/users/{user_id}/activation")
+async def create_activation(
     user_id: int,
+    request: Request,
     db: Session = Depends(get_db),
     token: str = Depends(authenticate_request),
 ) -> dict:
@@ -1850,16 +1852,35 @@ def create_activation(
     if not user.active:
         raise HTTPException(status_code=409, detail="La cuenta del usuario esta inactiva")
 
+    ttl_minutes = None
+    auto_approve = True
+    try:
+        body_data = await request.json()
+        if isinstance(body_data, dict):
+            if "ttl_minutes" in body_data:
+                ttl_minutes = int(body_data["ttl_minutes"])
+            if "auto_approve" in body_data:
+                auto_approve = bool(body_data["auto_approve"])
+    except Exception:
+        pass
+
     _ensure_activation_fcm_ready()
 
-    activation = crud.create_activation(db, user_id)
-    qr_data = f"angelguardian://activate?dni={user.dni}&uid={user.uid}&code={activation.code}"
+    activation = crud.create_activation(db, user_id, ttl_minutes=ttl_minutes)
+
+    expires_epoch = int(activation.expires_at.timestamp()) if activation.expires_at else None
+    qr_data = f"angelguardian://activate?uid={user.uid}&code={activation.code}"
+    if expires_epoch:
+        qr_data += f"&expires={expires_epoch}"
+    auto_flag = "1" if auto_approve else "0"
+    qr_data += f"&auto_approve={auto_flag}"
+
     return api_response(
         "success",
         "Codigo de activacion generado",
         {
             "code": activation.code,
-            "expires_at": isoformat_z(activation.expires_at),
+            "expires_at": isoformat_z(activation.expires_at) if activation.expires_at else "-",
             "qr_data": qr_data,
         },
     )
@@ -2045,11 +2066,12 @@ def authorize_device_gatillador(
     db.add(device)
     db.commit()
 
-    # --- COMUNICADO DE MANDO v7.9.1 ---
+    # --- COMUNICADO DE MANDO Y ROLE CHANGE FCM v7.9.1 ---
     if settings.enable_fcm and fcm.is_available() and device.fcm_token:
         try:
-            title = "🛡️ Mando Táctico Habilitado" if authorized else "⚠️ Acceso Revocado"
-            body = "Su dispositivo ha sido autorizado para emitir alertas." if authorized else "Su permiso para emitir alertas ha sido desactivado por seguridad."
+            title = "🟢 Privilegios Tácticos Habilitados" if authorized else "ℹ️ Actualización de Privilegios Tácticos"
+            body = "La dirección de la institución le ha concedido permisos para la emisión de alertas de emergencia." if authorized else "Sus permisos de emisión de alertas han sido actualizados por la dirección. Su perfil ha retornado a la vista estándar de Personal."
+            msg_type = "ROLE_GRANTED" if authorized else "ROLE_REVOKED"
             fcm.send_notification_to_token(
                 token=device.fcm_token,
                 title=title,
@@ -2058,8 +2080,9 @@ def authorize_device_gatillador(
                 source="server",
                 credentials_path=settings.firebase_credentials_path,
                 extra_data={
-                    "type": "GATILLADOR_AUTH_CHANGE",
+                    "type": msg_type,
                     "category": "SISTEMA",
+                    "is_gatillador": "true" if authorized else "false",
                     "authorized": str(authorized)
                 }
             )
@@ -2822,14 +2845,14 @@ def trigger_all_clear(
     ports = audience.lan_ports
 
     # 3. Detectamos contexto
-    is_simulacro = "SIMULACRO" in (original_msg.title.upper() + original_msg.body.upper())
+    is_simulacro = (original_msg.category == "SIMULACRO") or ("SIMULACRO" in (original_msg.title.upper() + original_msg.body.upper()))
 
     if is_simulacro:
-        title = f"✅ SIMULACRO FINALIZADO"
-        body = f"El ejercicio de entrenamiento '{original_msg.title}' ha concluido satisfactoriamente. Gracias por su participación."
+        title = "🟣 SIMULACRO FINALIZADO"
+        body = f"El ejercicio de entrenamiento '{original_msg.title}' ha concluido con éxito. Se retoman las actividades normales. Gracias por su participación."
     else:
-        title = f"✅ PROTOCOLO FINALIZADO"
-        body = f"La situación de alerta '{original_msg.title}' ha concluido. La institución retoma sus actividades normales bajo indicación directiva."
+        title = "✅ PROTOCOLO FINALIZADO - TODO DESPEJADO"
+        body = f"La situación de alerta '{original_msg.title}' ha concluido satisfactoriamente. Se retorna a la actividad normal en el establecimiento bajo indicación directiva."
 
     alert_metadata = {
         "category": "SYSTEM",
@@ -2848,19 +2871,6 @@ def trigger_all_clear(
     )
 
     return api_response("success", f"Evento {message_id} finalizado para: {', '.join(targets)}", result)
-
-    # Enviamos a TODOS los roles por AMBOS canales
-    targets = ["estudiantes", "personal", "familia"]
-    topics = [settings.fcm_topic_students, settings.fcm_topic_staff, settings.fcm_topic_families]
-    ports = [settings.lan_port_estudiante, settings.lan_port_personal, settings.lan_port_familiar]
-
-    result = _send_notification(
-        db, title, body, topics, True, True, ports,
-        event_id="ALL-CLEAR-" + datetime.now().strftime("%Y%m%d%H%M"),
-        alert_metadata=alert_metadata
-    )
-
-    return api_response("success", "Notificación de cierre enviada", result)
 
 
 @app.post("/api/v1/trigger_global_all_clear")
@@ -2899,8 +2909,14 @@ def trigger_global_all_clear(
         topics = [settings.fcm_topic_students, settings.fcm_topic_staff, settings.fcm_topic_families]
         ports = [settings.lan_port_estudiante, settings.lan_port_personal, settings.lan_port_familiar]
 
-    title = "✅ PROTOCOLO FINALIZADO"
-    body = "La situación de alerta/simulacro ha concluido. El sistema retorna a vigilancia normal. Siga las instrucciones de las autoridades."
+    is_simulacro = latest_msg and ((latest_msg.category == "SIMULACRO") or ("SIMULACRO" in (latest_msg.title.upper() + latest_msg.body.upper())))
+
+    if is_simulacro:
+        title = "🟣 SIMULACRO FINALIZADO"
+        body = "El ejercicio de entrenamiento ha concluido con éxito. Todas las actividades retoman su curso normal. Gracias por su colaboración."
+    else:
+        title = "✅ PROTOCOLO FINALIZADO - TODO DESPEJADO"
+        body = "La situación de alerta ha concluido satisfactoriamente. Se retorna a la actividad normal en el establecimiento bajo indicación directiva."
 
     alert_metadata = {
         "category": "SYSTEM",

@@ -146,8 +146,11 @@ class SyncService:
             )
             response.raise_for_status()
             return response.json()
+        except requests.exceptions.RequestException:
+            logger.info("📡 Radar Nube: Sin conexión a Internet temporal (reintentando en el próximo ciclo...)")
+            return []
         except Exception as e:
-            logger.warning(f"❌ Error GET activations ({self.endpoint_activations_pending}): {str(e)}")
+            logger.warning(f"❌ Error GET activations: {str(e)}")
             return []
 
     def get_pending_alerts(self) -> List[Dict]:
@@ -161,6 +164,8 @@ class SyncService:
             )
             response.raise_for_status()
             return response.json()
+        except requests.exceptions.RequestException:
+            return []
         except Exception as e:
             logger.warning(f"❌ Error GET alerts: {str(e)}")
             return []
@@ -426,7 +431,7 @@ class SyncService:
 
                         logger.info(f"⏳ Procesando activación local para ID: {identifier}...")
                         res = ActivationService.process_activation(
-                            db, identifier, act['code'], act['device_uuid'], act['fcm_token'], act['role']
+                            db, identifier, act['code'], act['device_uuid'], act['fcm_token'], act['role'], is_remote_sync=True
                         )
 
                         if res['status'] == 'success':

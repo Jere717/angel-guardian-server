@@ -163,6 +163,7 @@ class AlertGui:
         self.show_test_messages_var = tk.BooleanVar(value=False)
         self.low_resource_var = tk.BooleanVar(value=bool(getattr(self.config, "low_resource_mode", False)))
         self.use_default_title_var = tk.BooleanVar(value=True)
+        self.cloud_schedule_var = tk.BooleanVar(value=True)
         self.schedule_date_var = tk.StringVar()
         self.schedule_time_var = tk.StringVar()
         self.schedule_filter_var = tk.StringVar(value="todos")
@@ -202,7 +203,10 @@ class AlertGui:
 
     def _build_styles(self) -> None:
         self.root.title("Angel Guardian - Servidor de Alertas")
-        self.root.minsize(980, 700)
+        try:
+            self.root.minsize(420, 580)
+        except Exception:
+            pass
         style = ttk.Style()
         self.colors, self.fonts = apply_theme(style, self.root)
         self.root.configure(background=self.colors["bg"])
@@ -1465,6 +1469,14 @@ class AlertGui:
             style="Ghost.TButton",
             command=lambda: self._set_schedule_in(30),
         ).pack(side="left")
+
+        chk_cloud = ttk.Checkbutton(
+            quick,
+            text="⚡ Despachar 100% Nube PHP (Funciona con la PC apagada)",
+            variable=self.cloud_schedule_var
+        )
+        chk_cloud.pack(side="left", padx=(16, 0))
+
         ttk.Label(quick, text="Hora local del servidor", style="Muted.TLabel").pack(side="right")
 
         frame.columnconfigure(0, weight=1)
@@ -3010,9 +3022,17 @@ class AlertGui:
 
     def _toggle_lan(self) -> None:
         state = "normal" if self.enable_lan_var.get() else "disabled"
-        for widget in self._lan_port_entries:
-            widget.configure(state=state)
-        self._broadcast_entry.configure(state=state)
+        for widget in getattr(self, "_lan_port_entries", []):
+            if widget is not None:
+                try:
+                    widget.configure(state=state)
+                except Exception:
+                    pass
+        if getattr(self, "_broadcast_entry", None) is not None:
+            try:
+                self._broadcast_entry.configure(state=state)
+            except Exception:
+                pass
         self._update_detected_broadcast()
         self._enforce_payload_limit()
         self._update_payload_bytes()
@@ -3022,10 +3042,18 @@ class AlertGui:
     def _toggle_fcm(self) -> None:
         enabled = self.enable_fcm_var.get()
         state = "normal" if enabled else "disabled"
-        for widget in self._topic_entries:
-            widget.configure(state=state)
-        for widget in (self._credentials_entry, self._browse_button):
-            widget.configure(state=state)
+        for widget in getattr(self, "_topic_entries", []):
+            if widget is not None:
+                try:
+                    widget.configure(state=state)
+                except Exception:
+                    pass
+        for widget in (getattr(self, "_credentials_entry", None), getattr(self, "_browse_button", None)):
+            if widget is not None:
+                try:
+                    widget.configure(state=state)
+                except Exception:
+                    pass
         self._enforce_payload_limit()
         self._update_payload_bytes()
         self._sync_mode_toggles()
@@ -3119,6 +3147,19 @@ class AlertGui:
         except URLError as exc:
             if isinstance(exc.reason, socket.timeout):
                 raise RuntimeError("TIMEOUT_ERROR") from exc
+            err_str = str(exc.reason)
+            if "113" in err_str or "111" in err_str or "refused" in err_str.lower() or "unreachable" in err_str.lower():
+                if "127.0.0.1" not in base_url and "localhost" not in base_url:
+                    fallback_url = "http://127.0.0.1:8000"
+                    self.api_base_url_var.set(fallback_url)
+                    url = f"{fallback_url}{path}"
+                    try:
+                        req_retry = Request(url, data=data, method=method, headers=headers)
+                        with urlopen(req_retry, timeout=5) as resp_retry:
+                            body_retry = resp_retry.read().decode("utf-8")
+                            return json.loads(body_retry) if body_retry else {}
+                    except Exception:
+                        pass
             raise RuntimeError(f"No se pudo conectar a la API: {exc.reason}") from exc
         except socket.timeout:
             raise RuntimeError("TIMEOUT_ERROR")
@@ -3216,6 +3257,26 @@ class AlertGui:
             messagebox.showerror("API", response.get("message", "No se pudo programar el envio"))
             return
 
+        # Sincronización autónoma con Nube PHP si la casilla está marcada
+        if hasattr(self, "cloud_schedule_var") and self.cloud_schedule_var.get():
+            try:
+                target_role = "estudiante" if role_key == "estudiantes" else ("personal" if role_key == "personal" else "familia")
+                cloud_url = f"{self._get_api_base_url()}/api/angel_guardian_v2/schedules/cloud"
+                cloud_payload = {
+                    "title": self.title_var.get().strip(),
+                    "message": self._get_message_text().strip(),
+                    "category": self._get_current_category_key(),
+                    "targets": [target_role],
+                    "send_at": self._parse_schedule_datetime().strftime("%Y-%m-%d %H:%M:%S")
+                }
+                req = Request(cloud_url, data=json.dumps(cloud_payload).encode('utf-8'), headers={"Content-Type": "application/json"}, method="POST")
+                with urlopen(req, timeout=10) as resp:
+                    res_json = json.loads(resp.read().decode('utf-8'))
+                    if res_json.get("status") == "success":
+                        messagebox.showinfo("Programación Nube", f"✅ Alerta programada para [{label}] exitosamente en la Nube PHP.\n\nSe enviará automáticamente a las HH:MM hs aunque apagues esta PC.")
+            except Exception as e:
+                logging.warning("Error enviando alerta programada a la Nube PHP: %s", e)
+
         logging.getLogger(__name__).info("Envio programado para %s.", label)
         self._refresh_schedules(silent=True)
         self._refresh_operational_credits()
@@ -3241,6 +3302,25 @@ class AlertGui:
         if response.get("status") != "success":
             messagebox.showerror("API", response.get("message", "No se pudo programar el envio"))
             return
+
+        # Sincronización autónoma con Nube PHP si la casilla está marcada
+        if hasattr(self, "cloud_schedule_var") and self.cloud_schedule_var.get():
+            try:
+                cloud_url = f"{self._get_api_base_url()}/api/angel_guardian_v2/schedules/cloud"
+                cloud_payload = {
+                    "title": self.title_var.get().strip(),
+                    "message": self._get_message_text().strip(),
+                    "category": self._get_current_category_key(),
+                    "targets": ["estudiante", "personal", "familia"],
+                    "send_at": self._parse_schedule_datetime().strftime("%Y-%m-%d %H:%M:%S")
+                }
+                req = Request(cloud_url, data=json.dumps(cloud_payload).encode('utf-8'), headers={"Content-Type": "application/json"}, method="POST")
+                with urlopen(req, timeout=10) as resp:
+                    res_json = json.loads(resp.read().decode('utf-8'))
+                    if res_json.get("status") == "success":
+                        messagebox.showinfo("Programación 100% Nube", f"✅ Alerta programada exitosamente en la Nube PHP.\n\nSe enviará automáticamente el {cloud_payload['send_at']} a los celulares aunque apagues esta PC.")
+            except Exception as e:
+                logging.warning("Error enviando alerta programada a la Nube PHP: %s", e)
 
         logging.getLogger(__name__).info("Envio programado para todos los roles.")
         self._refresh_schedules(silent=True)
@@ -4031,13 +4111,27 @@ class AlertGui:
         api_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
         api_frame.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
         ttk.Label(api_frame, text="API interna", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(api_frame, text="URL usada para programar envios.", style="Muted.TLabel").grid(
+        ttk.Label(api_frame, text="URL usada para programar envíos y consultar estado.", style="Muted.TLabel").grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
         )
         ttk.Label(api_frame, text="API URL").grid(row=2, column=0, sticky="w")
         self._api_url_entry = ttk.Entry(api_frame, textvariable=self.api_base_url_var)
-        self._api_url_entry.grid(row=3, column=0, columnspan=3, sticky="ew")
+        self._api_url_entry.grid(row=3, column=0, columnspan=2, sticky="ew")
+
+        btn_detect_local = ttk.Button(api_frame, text="📡 Usar Localhost (127.0.0.1)", style="Ghost.TButton", command=self._fill_local_ip_api)
+        btn_detect_local.grid(row=3, column=2, sticky="w", padx=(8, 0))
         api_frame.columnconfigure(0, weight=1)
+
+    def _fill_local_ip_api(self) -> None:
+        self.api_base_url_var.set("http://127.0.0.1:8000")
+        if hasattr(self, "config") and self.config:
+            self.config.api_base_url = "http://127.0.0.1:8000"
+            try:
+                save_config(self.config, Path(self.config_path))
+            except Exception:
+                pass
+        self._set_status("URL de API interna configurada automáticamente a http://127.0.0.1:8000")
+        messagebox.showinfo("API Local Configurada", "Se ha establecido la URL de API interna en http://127.0.0.1:8000 exitosamente.")
 
         fcm_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
         fcm_frame.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 10))

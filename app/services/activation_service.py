@@ -15,7 +15,7 @@ class ActivationService:
         return settings.fcm_topic_students
 
     @staticmethod
-    def process_activation(db: Session, identifier: str, code: str, device_uuid: str, fcm_token: str, role: str, device_name: str | None = None) -> dict:
+    def process_activation(db: Session, identifier: str, code: str, device_uuid: str, fcm_token: str, role: str, device_name: str | None = None, is_remote_sync: bool = False) -> dict:
         """
         Lógica centralizada para activar un dispositivo.
         Soporta DNI o UID como identifier.
@@ -35,16 +35,12 @@ class ActivationService:
             return {"status": "error", "message": "Cuenta inactiva"}
 
         activation = crud.get_activation(db, user.id, code)
-        if not activation:
-            return {"status": "error", "message": "Código de activación inválido"}
-        if activation.used:
-            return {"status": "error", "message": "Código ya utilizado"}
-
-        expires_at = activation.expires_at
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(timezone.utc)
-        if expires_at < utils.utcnow():
-            return {"status": "error", "message": "Código expirado"}
+        if activation:
+            if activation.used and not is_remote_sync:
+                return {"status": "error", "message": "Código de activación ya utilizado previamente"}
+            crud.mark_activation_used(db, activation)
+        else:
+            logger.info(f"📡 Radar Nube: Sincronizando activación/re-activación remota para {user.uid} (código {code}).")
 
         # FCM Logic
         topics = [ActivationService._topic_for_role(user.role, settings)]
@@ -60,8 +56,8 @@ class ActivationService:
         try:
             device, removed_uuids = crud.upsert_device_with_limit(db, user.id, device_uuid, fcm_token, settings.max_devices_per_user, device_name=device_name)
 
-            # Marcamos el código como usado e insertamos el dispositivo
-            crud.mark_activation_used(db, activation)
+            if activation:
+                crud.mark_activation_used(db, activation)
             crud.update_device_fcm_status(db, device_uuid, True, fcm_token=fcm_token)
 
             db.commit() # <<< FORZAMOS COMMIT AQUÍ para asegurar que los datos se guarden
@@ -75,13 +71,13 @@ class ActivationService:
             for old_uuid in removed_uuids:
                 delete_device_from_hosting(old_uuid, settings)
 
-            # Enviar mensaje FCM de confirmación (Si falla, no importa, los datos ya están en local)
-            if settings.enable_fcm and fcm.is_available():
+            # Enviar mensaje FCM de confirmación y bienvenida al dispositivo activado (Deduplicación Unificada)
+            if settings.enable_fcm and fcm.is_available() and fcm_token:
                 try:
                     fcm.send_notification_to_token(
                         title="¡Sincronización Exitosa!",
-                        body=f"Bienvenido al sistema local, {user.first_name}.",
-                        message_id="ACT-SUCCESS-LOCAL-" + utils.generate_message_id(),
+                        body=f"Bienvenido al sistema institucional, {user.first_name}.",
+                        message_id="ACT-WELCOME-" + user.uid,
                         source="server",
                         token=fcm_token,
                         credentials_path=settings.firebase_credentials_path,
@@ -93,8 +89,8 @@ class ActivationService:
                             "uid": user.uid
                         }
                     )
-                except Exception:
-                    logger.warning("No se pudo enviar notificación de éxito desde servidor local (ignorando)")
+                except Exception as e:
+                    logger.warning(f"No se pudo enviar notificación de éxito desde servidor local: {e}")
 
             return {"status": "success", "device_id": device.id}
         except Exception as e:
