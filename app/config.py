@@ -224,11 +224,11 @@ def detect_low_hardware() -> bool:
 
 
 DEFAULT_CONFIG = {
-    "database_url": "postgresql+psycopg2://angel_guardian_user:angelguardian717@localhost:5432/angel_guardian",
+    "database_url": "",
     "fcm_topic": "alerts_estudiante",
     "fcm_topic_students": "alerts_estudiante",
     "fcm_topic_staff": "alerts_personal",
-    "fcm_topic_families": "alerts_familia",
+    "fcm_topic_families": "alerts_familiar",
     "lan_port": 5005,
     "lan_port_estudiante": 5005,
     "lan_port_personal": 5006,
@@ -236,11 +236,12 @@ DEFAULT_CONFIG = {
     "broadcast_address": "<broadcast>",
     "lan_retries": 1,
     "lan_retry_delay_ms": 150,
-    "lan_secret_key": "e07ae586affa247ba279b6d93f0e1c8ac41afc14b02c2cc23a1e8a3cbbf0075a",
+    "lan_secret_key": "",
     "firebase_credentials_path": "firebase/serviceAccountKey.json",
     "default_event_id": "evento-12345",
     "default_title": "Alerta General",
     "default_message": "Se requiere atención inmediata en el punto de encuentro.",
+    "use_default_title": True,
     "enable_lan": True,
     "enable_fcm": True,
     "low_resource_mode": detect_low_hardware(),
@@ -252,9 +253,9 @@ DEFAULT_CONFIG = {
     "school_max_years": 7,
     "version": "8.2.0-COMMAND",
     "default_source": "server",
-    "web_admin_token": "adminEscuela717",
+    "web_admin_token": "",
     "hosting_base_url": "https://agrotecnica717.edu.ar",
-    "hosting_api_key": "angel_guardian_api_717",
+    "hosting_api_key": "",
     "hosting_sync_interval_seconds": 30,
     "hosting_sync_enabled": True,
     "hosting_user_status_sync_interval_seconds": 900,
@@ -278,20 +279,21 @@ class AppConfig:
     default_event_id: str
     default_title: str
     default_message: str
+    use_default_title: bool
     enable_lan: bool
     enable_fcm: bool
     low_resource_mode: bool
     api_base_url: str
     trigger_auth_token: str
     max_devices_per_user: int
-    database_url: str = "postgresql+psycopg2://angel_guardian_user:angelguardian717@localhost:5432/angel_guardian"
+    database_url: str = ""
     institution_name: str = "Escuela de Agrotécnica N° 717"
     institution_subtitle: str = "Sistema Táctico de Respuesta Táctica"
     school_max_years: int = 7
     default_source: str = "server"
-    web_admin_token: str = "adminEscuela717"
+    web_admin_token: str = ""
     hosting_base_url: str = "https://agrotecnica717.edu.ar"
-    hosting_api_key: str = "angel_guardian_api_717"
+    hosting_api_key: str = ""
     hosting_sync_interval_seconds: int = 30
     hosting_sync_enabled: bool = True
     hosting_user_status_sync_interval_seconds: int = 900
@@ -356,6 +358,7 @@ class AppConfig:
             default_event_id=str(merged["default_event_id"]),
             default_title=str(merged["default_title"]),
             default_message=str(merged["default_message"]),
+            use_default_title=bool(merged.get("use_default_title", True)),
             enable_lan=bool(merged["enable_lan"]),
             enable_fcm=bool(merged["enable_fcm"]),
             low_resource_mode=bool(merged.get("low_resource_mode", False)),
@@ -396,6 +399,7 @@ class AppConfig:
             "default_event_id": self.default_event_id,
             "default_title": self.default_title,
             "default_message": self.default_message,
+            "use_default_title": self.use_default_title,
             "enable_lan": self.enable_lan,
             "enable_fcm": self.enable_fcm,
             "low_resource_mode": self.low_resource_mode,
@@ -493,8 +497,21 @@ def load_config(path: str) -> AppConfig:
     if config_path.exists():
         try:
             data = json.loads(config_path.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"{config_path.name} no contiene JSON válido (línea {exc.lineno}, "
+                f"columna {exc.colno}). Corrige el archivo y vuelve a iniciar."
+            ) from None
+        except (OSError, UnicodeDecodeError) as exc:
+            raise RuntimeError(
+                f"No se pudo leer {config_path.name} ({type(exc).__name__}). "
+                "Comprueba permisos y que el archivo use UTF-8."
+            ) from None
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                f"{config_path.name} debe contener un objeto JSON. "
+                "Restaura una copia válida o vuelve a generarlo desde config.example.json."
+            )
 
     qm_path = config_path.parent / "quick_messages.json"
     data["quick_messages"] = load_quick_messages(qm_path, legacy_data=data)
@@ -515,6 +532,12 @@ def load_config(path: str) -> AppConfig:
 
     if env_credentials:
         data["firebase_credentials_path"] = env_credentials
+    credentials_path = Path(
+        str(data.get("firebase_credentials_path", "firebase/serviceAccountKey.json"))
+    ).expanduser()
+    if not credentials_path.is_absolute():
+        credentials_path = config_path.resolve().parent / credentials_path
+    data["firebase_credentials_path"] = str(credentials_path)
     if env_topic:
         data["fcm_topic"] = env_topic
     if env_topic_students:
@@ -544,7 +567,13 @@ def load_config(path: str) -> AppConfig:
             "on",
         }
 
-    return AppConfig.from_dict(data)
+    try:
+        return AppConfig.from_dict(data)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError(
+            f"{config_path.name} contiene un valor incompatible ({type(exc).__name__}). "
+            "Revisa puertos, intervalos y límites numéricos; corrige el archivo y reinicia."
+        ) from None
 
 
 def save_config(config: AppConfig, path: str) -> None:

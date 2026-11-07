@@ -35,51 +35,64 @@ def dispatch_alert(
             send_fcm = False
 
     if send_lan:
-        ports = lan_ports or [config.lan_port_estudiante]
+        ports = lan_ports or []
         unique_ports = []
         for port in ports:
             if port not in unique_ports:
                 unique_ports.append(port)
-        try:
-            sent_time = isoformat_z(utcnow())
-            lan_payload = {
-                "message_id": alert.event_id,
-                "sent_time": sent_time,
-                "sender_name": clean_metadata.get("sender_name", ""),
-                "sender_role": clean_metadata.get("sender_role", ""),
-                "category": clean_metadata.get("category", ""),
-                "title": alert.title,
-                "message": alert.message,
+        if not unique_ports:
+            results["lan"] = {
+                "status": "error",
+                "detail": "No hay puertos LAN destinatarios.",
             }
-            lan_results = lan.send_broadcast_to_ports(
-                lan_payload,
-                config.broadcast_address,
-                unique_ports,
-                retries=config.lan_retries,
-                retry_delay_ms=config.lan_retry_delay_ms,
-                secret_key=config.lan_secret_key,
-                low_resource_mode=config.low_resource_mode,
-            )
-            if not lan_results:
-                results["lan"] = {"status": "skipped", "detail": "No LAN ports resolved"}
-            else:
-                has_error = any(item["status"] == "error" for item in lan_results)
-                has_success = any(item["status"] == "success" for item in lan_results)
-                lan_status = "success"
-                if has_error and has_success:
-                    lan_status = "partial"
-                elif has_error and not has_success:
-                    lan_status = "error"
-                results["lan"] = {"status": lan_status, "targets": lan_results}
-        except Exception as exc:
-            logger.exception("LAN: Error al enviar la alerta: %s", exc)
-            results["lan"] = {"status": "error", "detail": str(exc)}
+        else:
+            try:
+                sent_time = isoformat_z(utcnow())
+                lan_payload = {
+                    "message_id": alert.event_id,
+                    "sent_time": sent_time,
+                    "sender_name": clean_metadata.get("sender_name", ""),
+                    "sender_role": clean_metadata.get("sender_role", ""),
+                    "category": clean_metadata.get("category", ""),
+                    "title": alert.title,
+                    "message": alert.message,
+                }
+                lan_results = lan.send_broadcast_to_ports(
+                    lan_payload,
+                    config.broadcast_address,
+                    unique_ports,
+                    retries=config.lan_retries,
+                    retry_delay_ms=config.lan_retry_delay_ms,
+                    secret_key=config.lan_secret_key,
+                    low_resource_mode=config.low_resource_mode,
+                )
+                if not lan_results:
+                    results["lan"] = {
+                        "status": "error",
+                        "detail": "LAN no confirmó ningún puerto destinatario.",
+                    }
+                else:
+                    has_error = any(item["status"] == "error" for item in lan_results)
+                    has_success = any(item["status"] == "success" for item in lan_results)
+                    lan_status = "success"
+                    if has_error and has_success:
+                        lan_status = "partial"
+                    elif has_error and not has_success:
+                        lan_status = "error"
+                    results["lan"] = {"status": lan_status, "targets": lan_results}
+            except Exception as exc:
+                logger.exception("LAN: Error al enviar la alerta: %s", exc)
+                results["lan"] = {"status": "error", "detail": str(exc)}
 
     if send_fcm:
-        topics_to_send = clean_topics or [config.fcm_topic_students]
-        if not fcm.is_available():
+        if not clean_topics:
+            results["fcm"] = {
+                "status": "error",
+                "detail": "No hay topics FCM destinatarios.",
+            }
+        elif not fcm.is_available():
             logger.warning("FCM: Firebase Admin SDK no esta instalado.")
-            results["fcm"] = "no disponible"
+            results["fcm"] = {"status": "error", "detail": "FCM no disponible"}
         else:
             try:
                 extra_data = {
@@ -96,7 +109,7 @@ def dispatch_alert(
                     alert.message,
                     alert.event_id,
                     "server",
-                    topics_to_send,
+                    clean_topics,
                     config.firebase_credentials_path,
                     extra_data=extra_data,
                 )

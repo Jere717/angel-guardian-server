@@ -11,10 +11,8 @@ SuccessLogger = Callable[[int, int, str, str], None]
 
 
 def resolve_retry_delay_ms(retry_delay_ms: int, low_resource_mode: bool = False) -> int:
-    effective_delay = max(0, int(retry_delay_ms))
-    if low_resource_mode:
-        return min(effective_delay, 50)
-    return effective_delay
+    """Keep the configured LAN retry delay; low-resource mode must not create bursts."""
+    return max(0, int(retry_delay_ms))
 
 
 def send_udp_bytes(

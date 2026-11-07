@@ -1,0 +1,35 @@
+# Angel Guardian - Ruteo de Alta Compatibilidad y Blindaje de Archivos Sensibles
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Desactivar MultiViews y Listado de Directorios
+    Options -MultiViews -Indexes
+
+    # Si el archivo o carpeta NO existe físicamente...
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    
+    # ...enviar TODO a api.php sin condiciones extra
+    RewriteRule ^ api.php [L]
+</IfModule>
+
+# Seguridad: Denegar acceso web directo a configuraciones y llaves
+<FilesMatch "\.(json|key|sql|lock|log)$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+<FilesMatch "config.*\.php">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>

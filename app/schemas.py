@@ -46,6 +46,13 @@ class ActivationCreated(BaseModel):
     expires_at: str
 
 
+class ActivationCodeOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ttl_minutes: int | None = Field(default=None, ge=0, le=525600, strict=True)
+    auto_approve: bool = Field(default=True, strict=True)
+
+
 class ActivationRequest(BaseModel):
     uid: str = Field(..., min_length=4, max_length=120)  # Solo UID
     code: str = Field(..., min_length=4, max_length=32)

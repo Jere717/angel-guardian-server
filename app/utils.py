@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+import math
 from pathlib import Path
 import json
 import logging
@@ -78,15 +80,63 @@ def _read_config(path: str) -> dict:
     if not config_path.exists():
         return {}
     try:
-        return json.loads(config_path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"{config_path.name} no contiene JSON válido (línea {exc.lineno}, "
+            f"columna {exc.colno}). Corrige el archivo y vuelve a iniciar."
+        ) from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(
+            f"No se pudo leer {config_path.name} ({type(exc).__name__}). "
+            "Comprueba permisos y que el archivo use UTF-8."
+        ) from None
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"{config_path.name} debe contener un objeto JSON; restaura una copia válida."
+        )
+    return data
 
 
-def _parse_bool(value: Optional[str], default: bool) -> bool:
+def _parse_bool(value: object | None, default: bool, name: str) -> bool:
     if value is None:
         return default
-    return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in {0, 1}:
+        return bool(value)
+    if not isinstance(value, str):
+        raise RuntimeError(f"{name} debe ser true/false (o 1/0).")
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise RuntimeError(
+        f"{name} debe ser true/false (o 1/0); revisa config.json o la variable de entorno."
+    )
+
+
+def _parse_int_setting(
+    name: str,
+    value: object,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise RuntimeError(
+            f"{name} debe ser un número entero entre {minimum} y {maximum}."
+        ) from None
+    if not minimum <= parsed <= maximum:
+        raise RuntimeError(
+            f"{name} debe estar entre {minimum} y {maximum}; corrige la configuración."
+        )
+    return parsed
 
 
 def _resolve_base_dir() -> Path:
@@ -95,11 +145,26 @@ def _resolve_base_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def get_user_data_dir() -> Path:
+    if sys.platform == "win32":
+        base = os.getenv("LOCALAPPDATA")
+        local_dir = Path(base) if base else Path.home() / "AppData" / "Local"
+        return local_dir / "AngelGuardian" / "Servidor"
+    base = os.getenv("XDG_DATA_HOME")
+    data_dir = Path(base) if base else Path.home() / ".local" / "share"
+    return data_dir / "angel-guardian" / "server"
+
+
 def get_default_config_path() -> str:
     env_path = os.getenv("AG_CONFIG_PATH")
     if env_path:
         return env_path
     base_dir = _resolve_base_dir()
+    if getattr(sys, "frozen", False):
+        legacy_path = base_dir / "config.json"
+        if legacy_path.exists():
+            return str(legacy_path)
+        return str(get_user_data_dir() / "config.json")
     candidate = base_dir / "config.json"
     if candidate.exists():
         return str(candidate)
@@ -114,10 +179,14 @@ def load_settings() -> Settings:
     data = _read_config(config_path)
 
     database_url = os.getenv("DATABASE_URL", data.get("database_url", DEFAULT_DATABASE_URL))
-    firebase_credentials_path = os.getenv(
-        "FIREBASE_CREDENTIALS_PATH",
-        data.get("firebase_credentials_path", "firebase/serviceAccountKey.json"),
-    )
+    firebase_credentials_path = Path(
+        os.getenv(
+            "FIREBASE_CREDENTIALS_PATH",
+            data.get("firebase_credentials_path", "firebase/serviceAccountKey.json"),
+        )
+    ).expanduser()
+    if not firebase_credentials_path.is_absolute():
+        firebase_credentials_path = Path(config_path).resolve().parent / firebase_credentials_path
     legacy_topic = data.get("fcm_topic", "alerts_estudiante")
     fcm_topic_students = os.getenv(
         "FCM_TOPIC_STUDENTS",
@@ -129,10 +198,10 @@ def load_settings() -> Settings:
     )
     fcm_topic_families = os.getenv(
         "FCM_TOPIC_FAMILIES",
-        data.get("fcm_topic_families", "alerts_familia"),
+        data.get("fcm_topic_families", "alerts_familiar"),
     )
-    legacy_port_raw = os.getenv("LAN_PORT", str(data.get("lan_port", 5005)))
-    legacy_port = int(legacy_port_raw) if legacy_port_raw.isdigit() else 5005
+    legacy_port_raw = os.getenv("LAN_PORT", data.get("lan_port", 5005))
+    legacy_port = _parse_int_setting("LAN_PORT", legacy_port_raw, 5005, 1, 65535)
     lan_port_estudiante_raw = os.getenv(
         "LAN_PORT_ESTUDIANTE",
         str(data.get("lan_port_estudiante", legacy_port)),
@@ -145,26 +214,54 @@ def load_settings() -> Settings:
         "LAN_PORT_FAMILIAR",
         str(data.get("lan_port_familiar", 5007)),
     )
-    lan_port_estudiante = int(lan_port_estudiante_raw) if lan_port_estudiante_raw.isdigit() else legacy_port
-    lan_port_personal = int(lan_port_personal_raw) if lan_port_personal_raw.isdigit() else legacy_port
-    lan_port_familiar = int(lan_port_familiar_raw) if lan_port_familiar_raw.isdigit() else legacy_port
+    lan_port_estudiante = _parse_int_setting(
+        "LAN_PORT_ESTUDIANTE", lan_port_estudiante_raw, legacy_port, 1, 65535
+    )
+    lan_port_personal = _parse_int_setting(
+        "LAN_PORT_PERSONAL", lan_port_personal_raw, 5006, 1, 65535
+    )
+    lan_port_familiar = _parse_int_setting(
+        "LAN_PORT_FAMILIAR", lan_port_familiar_raw, 5007, 1, 65535
+    )
     broadcast_address = os.getenv(
         "BROADCAST_ADDRESS",
         data.get("broadcast_address", "192.168.0.255"),
     )
-    lan_retries = int(os.getenv("LAN_RETRIES", data.get("lan_retries", 1)))
-    lan_retry_delay_ms = int(
-        os.getenv("LAN_RETRY_DELAY_MS", data.get("lan_retry_delay_ms", 150))
+    lan_retries = _parse_int_setting(
+        "LAN_RETRIES", os.getenv("LAN_RETRIES", data.get("lan_retries", 1)), 1, 0, 10
+    )
+    lan_retry_delay_ms = _parse_int_setting(
+        "LAN_RETRY_DELAY_MS",
+        os.getenv("LAN_RETRY_DELAY_MS", data.get("lan_retry_delay_ms", 150)),
+        150,
+        0,
+        60_000,
     )
     lan_secret_key = os.getenv(
         "LAN_SECRET_KEY",
         data.get("lan_secret_key", ""),
     )
-    enable_lan = _parse_bool(os.getenv("ENABLE_LAN"), bool(data.get("enable_lan", True)))
-    enable_fcm = _parse_bool(os.getenv("ENABLE_FCM"), bool(data.get("enable_fcm", True)))
+    enable_lan = _parse_bool(
+        os.getenv("ENABLE_LAN", data.get("enable_lan", True)),
+        True,
+        "ENABLE_LAN",
+    )
+    enable_fcm = _parse_bool(
+        os.getenv("ENABLE_FCM", data.get("enable_fcm", True)),
+        True,
+        "ENABLE_FCM",
+    )
+    if enable_lan and len(
+        {lan_port_estudiante, lan_port_personal, lan_port_familiar}
+    ) != 3:
+        raise RuntimeError(
+            "LAN_PORT_ESTUDIANTE, LAN_PORT_PERSONAL y LAN_PORT_FAMILIAR deben ser "
+            "distintos para que los tres receptores puedan iniciar."
+        )
     low_resource_mode = _parse_bool(
-        os.getenv("LOW_RESOURCE_MODE"),
-        bool(data.get("low_resource_mode", False)),
+        os.getenv("LOW_RESOURCE_MODE", data.get("low_resource_mode", False)),
+        False,
+        "LOW_RESOURCE_MODE",
     )
     default_source = os.getenv("DEFAULT_SOURCE", data.get("default_source", "server"))
     trigger_auth_token = (
@@ -178,23 +275,35 @@ def load_settings() -> Settings:
         or trigger_auth_token
     )
 
-    schedule_poll_seconds = int(
+    schedule_poll_seconds = _parse_int_setting(
+        "SCHEDULE_POLL_SECONDS",
         os.getenv(
             "SCHEDULE_POLL_SECONDS",
             data.get("schedule_poll_seconds", DEFAULT_SCHEDULE_POLL_SECONDS),
-        )
+        ),
+        DEFAULT_SCHEDULE_POLL_SECONDS,
+        1,
+        3600,
     )
-    schedule_grace_seconds = int(
+    schedule_grace_seconds = _parse_int_setting(
+        "SCHEDULE_GRACE_SECONDS",
         os.getenv(
             "SCHEDULE_GRACE_SECONDS",
             data.get("schedule_grace_seconds", DEFAULT_SCHEDULE_GRACE_SECONDS),
-        )
+        ),
+        DEFAULT_SCHEDULE_GRACE_SECONDS,
+        0,
+        86_400,
     )
-    schedule_max_batch = int(
+    schedule_max_batch = _parse_int_setting(
+        "SCHEDULE_MAX_BATCH",
         os.getenv(
             "SCHEDULE_MAX_BATCH",
             data.get("schedule_max_batch", DEFAULT_SCHEDULE_MAX_BATCH),
-        )
+        ),
+        DEFAULT_SCHEDULE_MAX_BATCH,
+        1,
+        1000,
     )
     hosting_base_url = os.getenv(
         "HOSTING_BASE_URL",
@@ -204,33 +313,44 @@ def load_settings() -> Settings:
         "HOSTING_API_KEY",
         data.get("hosting_api_key", ""),
     )
-    hosting_sync_interval_seconds = int(
+    hosting_sync_interval_seconds = _parse_int_setting(
+        "HOSTING_SYNC_INTERVAL_SECONDS",
         os.getenv(
             "HOSTING_SYNC_INTERVAL_SECONDS",
             data.get("hosting_sync_interval_seconds", DEFAULT_HOSTING_SYNC_INTERVAL_SECONDS),
-        )
+        ),
+        DEFAULT_HOSTING_SYNC_INTERVAL_SECONDS,
+        1,
+        86_400,
     )
     hosting_sync_enabled = _parse_bool(
-        os.getenv("HOSTING_SYNC_ENABLED"),
-        bool(data.get("hosting_sync_enabled", False)),
+        os.getenv("HOSTING_SYNC_ENABLED", data.get("hosting_sync_enabled", False)),
+        False,
+        "HOSTING_SYNC_ENABLED",
     )
-    hosting_user_status_sync_interval_seconds = int(
+    hosting_user_status_sync_interval_seconds = _parse_int_setting(
+        "HOSTING_USER_STATUS_SYNC_INTERVAL_SECONDS",
         os.getenv(
             "HOSTING_USER_STATUS_SYNC_INTERVAL_SECONDS",
             data.get(
                 "hosting_user_status_sync_interval_seconds",
                 DEFAULT_HOSTING_USER_STATUS_SYNC_INTERVAL_SECONDS,
             ),
-        )
+        ),
+        DEFAULT_HOSTING_USER_STATUS_SYNC_INTERVAL_SECONDS,
+        60,
+        604_800,
     )
-    max_devices_per_user_raw = os.getenv(
+    max_devices_per_user = _parse_int_setting(
         "MAX_DEVICES_PER_USER",
-        data.get("max_devices_per_user", DEFAULT_MAX_DEVICES_PER_USER),
+        os.getenv(
+            "MAX_DEVICES_PER_USER",
+            data.get("max_devices_per_user", DEFAULT_MAX_DEVICES_PER_USER),
+        ),
+        DEFAULT_MAX_DEVICES_PER_USER,
+        0,
+        100,
     )
-    try:
-        max_devices_per_user = int(max_devices_per_user_raw)
-    except (TypeError, ValueError):
-        max_devices_per_user = DEFAULT_MAX_DEVICES_PER_USER
 
     return Settings(
         database_url=str(database_url),
@@ -261,12 +381,30 @@ def load_settings() -> Settings:
         hosting_user_status_sync_interval_seconds=max(
             60, int(hosting_user_status_sync_interval_seconds)
         ),
-        max_devices_per_user=max(0, int(max_devices_per_user)),
+        max_devices_per_user=max_devices_per_user,
     )
 
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def parse_retry_after_seconds(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(
+                0,
+                math.ceil((retry_at - datetime.now(timezone.utc)).total_seconds()),
+            )
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 def isoformat_z(value: datetime) -> str:

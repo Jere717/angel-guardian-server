@@ -813,13 +813,25 @@ def claim_due_schedules(
     )
     if not due:
         return []
-    ids = []
+    ids: list[int] = []
     for schedule in due:
-        schedule.status = models.SCHEDULE_STATUS_SENDING
-        schedule.sending_started_at = now
-        schedule.last_error = None
-        db.add(schedule)
-        ids.append(schedule.id)
+        updated = (
+            db.query(models.ScheduledNotification)
+            .filter(
+                models.ScheduledNotification.id == schedule.id,
+                models.ScheduledNotification.status == models.SCHEDULE_STATUS_SCHEDULED,
+            )
+            .update(
+                {
+                    models.ScheduledNotification.status: models.SCHEDULE_STATUS_SENDING,
+                    models.ScheduledNotification.sending_started_at: now,
+                    models.ScheduledNotification.last_error: None,
+                },
+                synchronize_session=False,
+            )
+        )
+        if updated == 1:
+            ids.append(schedule.id)
     db.commit()
     return ids
 
@@ -835,6 +847,25 @@ def mark_schedule_sent(
     schedule.sending_started_at = None
     schedule.sent_at = sent_at
     schedule.message_id = message_id
+    schedule.result = result
+    db.add(schedule)
+    db.commit()
+    db.refresh(schedule)
+    return schedule
+
+
+def mark_schedule_partial(
+    db: Session,
+    schedule: models.ScheduledNotification,
+    message_id: str,
+    result: dict,
+    sent_at: datetime,
+) -> models.ScheduledNotification:
+    schedule.status = models.SCHEDULE_STATUS_PARTIAL
+    schedule.sending_started_at = None
+    schedule.sent_at = sent_at
+    schedule.message_id = message_id
+    schedule.last_error = "Despacho parcial; revisar el resultado por canal antes de actuar."
     schedule.result = result
     db.add(schedule)
     db.commit()
@@ -863,7 +894,26 @@ def cancel_schedule(
     db: Session,
     schedule: models.ScheduledNotification,
     cancelled_at: datetime,
-) -> models.ScheduledNotification:
+) -> models.ScheduledNotification | None:
+    updated = (
+        db.query(models.ScheduledNotification)
+        .filter(
+            models.ScheduledNotification.id == schedule.id,
+            models.ScheduledNotification.status == models.SCHEDULE_STATUS_SCHEDULED,
+        )
+        .update(
+            {
+                models.ScheduledNotification.status: models.SCHEDULE_STATUS_CANCELLED,
+                models.ScheduledNotification.sending_started_at: None,
+                models.ScheduledNotification.cancelled_at: cancelled_at,
+            },
+            synchronize_session=False,
+        )
+    )
+    if updated != 1:
+        db.rollback()
+        return None
+
     if (schedule.category or "").strip().upper() == models.ALERT_CATEGORY_OPERATIONAL:
         credit = get_operational_credit_by_source(
             db,
@@ -873,10 +923,6 @@ def cancel_schedule(
         if credit is not None:
             credit.status = models.OPERATIONAL_CREDIT_STATUS_RELEASED
             db.add(credit)
-    schedule.status = models.SCHEDULE_STATUS_CANCELLED
-    schedule.sending_started_at = None
-    schedule.cancelled_at = cancelled_at
-    db.add(schedule)
     db.commit()
     db.refresh(schedule)
     return schedule

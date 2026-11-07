@@ -12,6 +12,64 @@ def resolve_fcm_state(user: models.User, device: models.Device | None, settings)
         return "active"
     return "pending"
 
+def sync_all_statuses_bulk(db: Session, settings) -> tuple[bool, int | None]:
+    """
+    Sincroniza TODOS los usuarios y sus estados en 1 SOLA PETICIÓN BATCH HTTP (Reducción 98% tráfico).
+    """
+    if not settings.hosting_sync_enabled or not settings.hosting_base_url:
+        return True, None
+
+    try:
+        users = db.query(models.User).all()
+        if not users:
+            return True, None
+
+        base_url = settings.hosting_base_url.rstrip("/")
+        endpoint = f"{base_url}/users/status/bulk" if "/api/" in base_url else f"{base_url}/api/angel_guardian_v2/users/status/bulk"
+
+        headers = {"Content-Type": "application/json"}
+        if settings.hosting_api_key:
+            headers["X-API-Key"] = settings.hosting_api_key
+
+        users_payload = []
+        for u in users:
+            if not u.uid: continue
+            device = crud.get_latest_device(db, u.id)
+            fcm_state = resolve_fcm_state(u, device, settings)
+            users_payload.append({
+                "uid": u.uid,
+                "role": u.role,
+                "first_name": u.first_name or "",
+                "last_name": u.last_name or "",
+                "initial_grade": u.initial_grade or "",
+                "rank": u.rank,
+                "active": bool(u.active),
+                "fcm_state": fcm_state,
+                "is_gatillador": bool(u.is_gatillador),
+                "password_hash": u.password_hash if u.is_gatillador else None
+            })
+
+        response = requests.post(endpoint, json={"users": users_payload}, headers=headers, timeout=(2.0, 4.0))
+        if response.status_code >= 400:
+            logger.warning(
+                "Hosting bulk user status sync respondió HTTP %s",
+                response.status_code,
+            )
+            retry_after = (
+                utils.parse_retry_after_seconds(response.headers.get("Retry-After"))
+                if response.status_code in (429, 503)
+                else None
+            )
+            return False, retry_after
+        return True, None
+    except Exception as e:
+        logger.warning(
+            "Hosting bulk user status sync falló (%s): %s",
+            type(e).__name__,
+            e,
+        )
+        return False, None
+
 def sync_user_status_to_hosting(
     user: models.User,
     db: Session,

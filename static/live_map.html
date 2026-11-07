@@ -14,7 +14,9 @@
     <div id="panicBorder"></div>
     <div id="loginScreen" style="display:none;">
         <div class="login-card">
-            <div style="font-size: 40px; margin-bottom: 20px;">🛡️</div>
+            <div class="brand-mark" role="img" aria-label="Ángel Guardián">
+                <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 4 40 10v12c0 10-6.5 17-16 22C14.5 39 8 32 8 22V10l16-6Z"/><path d="m16 24 5 5 11-12"/></svg>
+            </div>
             <h2 style="font-family: 'JetBrains Mono', monospace; margin-bottom:5px;">SISTEMA ÁNGEL</h2>
             <p style="font-size:9px; color:var(--accent-blue); margin-bottom:30px; font-weight:800; letter-spacing:2px;">OPERATIONAL COMMAND v5.7</p>
             <input type="password" id="tokenInput" class="search-box" style="text-align:center; font-size:20px;" placeholder="TOKEN" onkeyup="if(event.key==='Enter') attemptLogin()"/>
@@ -54,7 +56,8 @@
             <button id="filterStudents" class="filter-btn active" onclick="toggleFilter('estudiante')">Estudiantes</button>
             <button id="filterFamily" class="filter-btn active" onclick="toggleFilter('familia')">Familias</button>
         </div>
-        <button id="btnToggleGrid" class="filter-btn active" onclick="toggleTacticalGrid()" style="margin-top:8px; width:100%; border:1px solid #4ADE80; color:#4ADE80; background:rgba(74, 222, 128, 0.1);">🌐 Grilla Táctica Militar (ON/OFF)</button>
+        <button id="btnToggleGrid" class="filter-btn active" onclick="toggleTacticalGrid()" style="margin-top:8px; width:100%; border:1px solid #3B82F6; color:#93C5FD; background:rgba(59, 130, 246, 0.12);">Grilla Táctica Militar (ON/OFF)</button>
+        <button id="btnToggleSectorLabels" class="filter-btn active" onclick="toggleSectorLabels()" style="margin-top:6px; width:100%; border:1px solid #3B82F6; color:#60A5FA; background:rgba(59, 130, 246, 0.15);">Nombres de Sectores (ON/OFF)</button>
 
         <div class="section-label">Bitácora de Eventos (Scroll)</div>
         <div id="eventList" class="event-log-container">
@@ -66,7 +69,7 @@
 
         <div id="globalCrisisControls" style="display:none; margin-top: 20px; border-top: 1px solid var(--border-color); padding-top: 15px;">
             <div class="section-label" style="color:var(--tactical-red)">Mando Global</div>
-            <button onclick="triggerGlobalAllClear()" style="width:100%; background:var(--tactical-red); color:white; border:none; padding:12px; border-radius:4px; font-size:10px; font-weight:800; cursor:pointer; font-family:'JetBrains Mono';">⏹️ FINALIZAR CRISIS TOTAL</button>
+            <button onclick="triggerGlobalAllClear()" style="width:100%; background:var(--tactical-red); color:white; border:none; padding:12px; border-radius:4px; font-size:10px; font-weight:800; cursor:pointer; font-family:'JetBrains Mono';">FINALIZAR CRISIS TOTAL</button>
         </div>
 
         <button onclick="logout()" style="margin-top:20px; background:transparent; border:none; color:var(--text-muted); font-size:9px; cursor:pointer; font-weight:800; text-transform:uppercase;">Cerrar Terminal</button>
@@ -76,7 +79,7 @@
     <div class="dashboard-right">
         <div class="header">
             <div class="title">Feed de Unidades</div>
-            <button id="btnFinishEvent" onclick="triggerAllClear()" style="display:none; background:var(--tactical-red); color:white; border:none; padding:4px 8px; border-radius:4px; font-size:9px; font-weight:800; cursor:pointer; font-family:'JetBrains Mono'; margin-left:10px;">⏹️ FINALIZAR EVENTO</button>
+            <button id="btnFinishEvent" onclick="triggerAllClear()" style="display:none; background:var(--tactical-red); color:white; border:none; padding:4px 8px; border-radius:4px; font-size:9px; font-weight:800; cursor:pointer; font-family:'JetBrains Mono'; margin-left:10px;">FINALIZAR EVENTO</button>
             <div style="background:var(--tactical-red); width:8px; height:8px; border-radius:50%; animation: blink 1s infinite; margin-left: auto;"></div>
         </div>
 
@@ -86,12 +89,11 @@
     <div id="map"></div>
 
     <!-- HUD Táctico 911 de Escala y Coordenadas del Centro -->
-    <div id="tacticalHud" style="position:fixed; bottom:12px; right:12px; z-index:1000; background:rgba(15, 23, 42, 0.90); color:#4ADE80; border:1px solid rgba(74, 222, 128, 0.4); padding:8px 16px; border-radius:8px; font-size:11px; font-family:'JetBrains Mono', monospace; backdrop-filter:blur(6px); box-shadow:0 4px 16px rgba(0,0,0,0.4); display:flex; gap:14px; align-items:center;">
-        <div id="hudScale">📏 Escala: --m</div>
-        <div style="width:1px; height:14px; background:rgba(74,222,128,0.3);"></div>
-        <div id="hudCoords">📍 Centro: --</div>
-        <div style="width:1px; height:14px; background:rgba(74,222,128,0.3);"></div>
-        <div style="color:var(--text-muted); font-size:10px;">💡 [CTRL + Rueda] Zoom Fino</div>
+    <div id="tacticalHud" class="tacticalHud-right" role="status" aria-label="Escala y coordenadas del mapa">
+        <div id="hudScale">Escala: --m</div>
+        <span class="hud-separator" aria-hidden="true"></span>
+        <div id="hudCoords">Centro: --</div>
+        <span class="hud-separator" aria-hidden="true"></span>
     </div>
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -193,7 +195,7 @@
                 tile.width = size.x;
                 tile.height = size.y;
 
-                ctx.strokeStyle = 'rgba(74, 222, 128, 0.35)'; // Verde táctico #4ADE80
+                ctx.strokeStyle = 'rgba(59, 130, 246, 0.35)';
                 ctx.lineWidth = 1;
                 ctx.setLineDash([4, 4]);
 
@@ -211,7 +213,7 @@
                     ctx.stroke();
                 }
 
-                ctx.fillStyle = '#4ADE80';
+                ctx.fillStyle = '#3B82F6';
                 for (let x = 0; x <= size.x; x += step) {
                     for (let y = 0; y <= size.y; y += step) {
                         ctx.fillRect(x - 2, y - 2, 4, 4);
@@ -238,8 +240,8 @@
             const scaleEl = document.getElementById('hudScale');
             const coordsEl = document.getElementById('hudCoords');
 
-            if (scaleEl) scaleEl.innerText = `📏 Escala: ${gridDistMeters.toLocaleString('es-AR')}m`;
-            if (coordsEl) coordsEl.innerText = `📍 Centro: ${center.lat.toFixed(5)}, ${center.lng.toFixed(5)} (UTM ${utm.zone} ${utm.easting.toLocaleString('es-AR')}m E, ${utm.northing.toLocaleString('es-AR')}m N)`;
+            if (scaleEl) scaleEl.innerText = ` Escala: ${gridDistMeters.toLocaleString('es-AR')}m`;
+            if (coordsEl) coordsEl.innerText = ` Centro: ${center.lat.toFixed(5)}, ${center.lng.toFixed(5)} (UTM ${utm.zone} ${utm.easting.toLocaleString('es-AR')}m E, ${utm.northing.toLocaleString('es-AR')}m N)`;
         }
 
         map.on('move', updateTacticalHud);
@@ -258,11 +260,42 @@
             }
         }
 
+        let isSectorLabelsVisible = true;
+
+        function toggleSectorLabels() {
+            isSectorLabelsVisible = !isSectorLabelsVisible;
+            const btn = document.getElementById('btnToggleSectorLabels');
+            const mapEl = document.getElementById('map');
+            if (!mapEl) return;
+
+            if (isSectorLabelsVisible) {
+                mapEl.classList.remove('hide-zone-labels');
+                if (btn) {
+                    btn.style.background = 'rgba(59, 130, 246, 0.15)';
+                    btn.style.borderColor = '#3B82F6';
+                    btn.style.color = '#60A5FA';
+                }
+            } else {
+                mapEl.classList.add('hide-zone-labels');
+                if (btn) {
+                    btn.style.background = 'transparent';
+                    btn.style.borderColor = '#4B5563';
+                    btn.style.color = '#9CA3AF';
+                }
+            }
+        }
+
         let markers = {};
         let allAlerts = [];
         let selectedAlertId = "global"; // v7.3.3: Global por defecto
+        let currentCategoryFilter = "ALL";
         let currentUsersData = [];
         let AG_TOKEN = localStorage.getItem('ag_token') || '';
+
+        function changeCategoryFilter(val) {
+            currentCategoryFilter = val;
+            updateLoop();
+        }
 
         // --- CORRECCIÓN DE FECHA LOCAL v7.6.9 ---
         // Evitamos el desfase de 1 día que causa .toISOString() al usar UTC
@@ -341,7 +374,11 @@
                 let data, alertsData;
 
                 if (selectedAlertId === "global") {
-                    const url = getApiUrl(`dashboard/global-status?date=${currentTargetDate}`);
+                    let urlStr = `dashboard/global-status?date=${currentTargetDate}`;
+                    if (currentCategoryFilter && currentCategoryFilter !== 'ALL') {
+                        urlStr += `&category=${currentCategoryFilter}`;
+                    }
+                    const url = getApiUrl(urlStr);
                     const resp = await fetch(url, { headers: { 'Authorization': 'Bearer ' + AG_TOKEN } });
                     data = await resp.json();
 
@@ -427,33 +464,72 @@
                 const readDate = new Date(u.read_at);
                 const localTime = isNaN(readDate) ? u.read_at : readDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
-                const roleText = u.is_gatillador ? 'GATILLADOR' : u.role.toUpperCase();
-                const gradeLabel = u.role.toLowerCase() === 'estudiante' ? ` | CURSO: ${u.grade || '-'}` : '';
-                const sectorText = u.sector ? `<br/><span style="color:var(--tactical-yellow)">📍 ${u.sector}</span>` : '';
+                const badge = document.createElement('span');
+                badge.className = `unit-status-badge ${badgeClass}`;
+                badge.textContent = badgeText;
+                item.appendChild(badge);
 
-                // Info de antigüedad (v7.0.8)
-                const ageText = (isGlobal && u.age_minutes !== undefined) ?
-                    ` <span style="font-size:8px; opacity:0.6;">(HACE ${u.age_minutes}m)</span>` : '';
-
-                // --- MEJORA v7.8.8: Batería para TODOS los tipos de alerta ---
-                const batteryText = (u.battery !== undefined && u.battery !== null) ?
-                    `<span style="margin-left:8px; color:${u.battery < 20 ? 'var(--tactical-red)' : (u.battery < 50 ? 'var(--tactical-yellow)' : 'var(--tactical-green)')}">${u.battery}% 🔋</span>` : '';
-
-                // --- MEJORA v7.6.6: Detalle de respuesta condicional ---
-                let statusDetailText = '';
-                if (isCriticalContext && status > 0) {
-                    const statusName = status === 1 ? 'OPERATIVO' : (status === 2 ? 'NECESITA AUXILIO' : 'ESTADO CRÍTICO');
-                    statusDetailText = `<br/><span style="font-weight:800; color:${status === 1 ? 'var(--tactical-green)' : (status === 2 ? 'var(--tactical-yellow)' : 'var(--tactical-red)')}">📝 REPORTE: ${statusName}</span>`;
+                const name = document.createElement('span');
+                name.className = 'unit-name';
+                name.textContent = String(u.name ?? '');
+                if (isGlobal && u.age_minutes !== undefined) {
+                    const age = document.createElement('span');
+                    age.style.fontSize = '8px';
+                    age.style.opacity = '0.6';
+                    age.textContent = ` (HACE ${u.age_minutes}m)`;
+                    name.appendChild(age);
                 }
+                if (u.battery !== undefined && u.battery !== null) {
+                    const battery = document.createElement('span');
+                    const batteryLevel = Number(u.battery);
+                    battery.style.marginLeft = '8px';
+                    battery.style.color = batteryLevel < 20
+                        ? 'var(--tactical-red)'
+                        : batteryLevel < 50
+                            ? 'var(--tactical-yellow)'
+                            : 'var(--tactical-green)';
+                    battery.textContent = `${u.battery}% `;
+                    name.appendChild(battery);
+                }
+                item.appendChild(name);
 
-                item.innerHTML = `
-                    <span class="unit-status-badge ${badgeClass}">${badgeText}</span>
-                    <span class="unit-name">${u.name}${ageText}${batteryText}</span>
-                    <div class="unit-info">
-                        ${roleText}${gradeLabel} | ${localTime}${sectorText}${statusDetailText}<br/>
-                        ${u.location_display}
-                    </div>
-                `;
+                const info = document.createElement('div');
+                info.className = 'unit-info';
+                const roleText = u.is_gatillador
+                    ? 'GATILLADOR'
+                    : String(u.role ?? '').toUpperCase();
+                info.appendChild(document.createTextNode(roleText));
+                if (String(u.role ?? '').toLowerCase() === 'estudiante') {
+                    info.appendChild(document.createTextNode(` | CURSO: ${u.grade ?? '-'}`));
+                }
+                info.appendChild(document.createTextNode(` | ${localTime}`));
+                if (u.sector) {
+                    info.appendChild(document.createElement('br'));
+                    const sector = document.createElement('span');
+                    sector.style.color = 'var(--tactical-yellow)';
+                    sector.textContent = ` ${u.sector}`;
+                    info.appendChild(sector);
+                }
+                if (isCriticalContext && status > 0) {
+                    info.appendChild(document.createElement('br'));
+                    const statusDetail = document.createElement('span');
+                    statusDetail.style.fontWeight = '800';
+                    statusDetail.style.color = status === 1
+                        ? 'var(--tactical-green)'
+                        : status === 2
+                            ? 'var(--tactical-yellow)'
+                            : 'var(--tactical-red)';
+                    const statusName = status === 1
+                        ? 'OPERATIVO'
+                        : status === 2
+                            ? 'NECESITA AUXILIO'
+                            : 'ESTADO CRÍTICO';
+                    statusDetail.textContent = ` REPORTE: ${statusName}`;
+                    info.appendChild(statusDetail);
+                }
+                info.appendChild(document.createElement('br'));
+                info.appendChild(document.createTextNode(String(u.location_display ?? '')));
+                item.appendChild(info);
                 list.appendChild(item);
             });
         }
@@ -487,17 +563,41 @@
             updateLoop();
         }
 
+        let lastRenderedAlertsHash = "";
+
         function updateSelectorUI() {
             const container = document.getElementById('eventList');
             if (!container) return;
 
+            // Evitar destruir el DOM si el usuario tiene el foco abierto en el desplegable
+            const activeEl = document.activeElement;
+            if (activeEl && activeEl.id === 'eventCategoryFilter') return;
+
+            const alertsHash = selectedAlertId + "_" + currentCategoryFilter + "_" + JSON.stringify(allAlerts.map(a => a.message_id));
+            if (alertsHash === lastRenderedAlertsHash && container.children.length > 0) return;
+            lastRenderedAlertsHash = alertsHash;
+
+            const isGlobalSelected = (selectedAlertId === 'global');
+
             let html = `
-                <div class="event-item ${selectedAlertId === 'global' ? 'selected' : ''}" onclick="selectEvent('global')">
-                    <span class="icon">📡</span>
-                    <span>VISTA TÁCTICA GLOBAL</span>
+                <div class="event-item ${isGlobalSelected ? 'selected' : ''}" onclick="selectEvent('global')" style="flex-direction:column; align-items:stretch; gap:6px;">
+                    <div style="display:flex; align-items:center; gap:6px;">
+                        <span class="event-marker" aria-hidden="true"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4v4l3 2"/></svg></span>
+                        <span style="font-weight:800;">VISTA TÁCTICA GLOBAL</span>
+                    </div>
+                    ${isGlobalSelected ? `
+                    <div onclick="event.stopPropagation()" style="margin-top:2px;">
+                        <select id="eventCategoryFilter" onchange="changeCategoryFilter(this.value)" style="width:100%; background:#0F172A; color:#F8FAFC; border:1px solid #334155; padding:4px 6px; border-radius:4px; font-size:10px; font-family:'JetBrains Mono', monospace; cursor:pointer;">
+                            <option value="ALL" ${currentCategoryFilter === 'ALL' ? 'selected' : ''}>Todos los Eventos del Día</option>
+                            <option value="EMERGENCY" ${currentCategoryFilter === 'EMERGENCY' ? 'selected' : ''}>Solo Emergencias Críticas</option>
+                            <option value="SIMULACRO" ${currentCategoryFilter === 'SIMULACRO' ? 'selected' : ''}>Solo Simulacros</option>
+                            <option value="OPERATIONAL" ${currentCategoryFilter === 'OPERATIONAL' ? 'selected' : ''}>Solo Avisos Operativos</option>
+                        </select>
+                    </div>
+                    ` : ''}
                 </div>
                 <div class="event-item ${selectedAlertId === 'latest' ? 'selected' : ''}" onclick="selectEvent('latest')">
-                    <span class="icon">⏱️</span>
+                    <span class="event-marker" aria-hidden="true"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4v4l3 2"/></svg></span>
                     <span>-- ÚLTIMA CAPTURA --</span>
                 </div>
             `;
@@ -506,11 +606,15 @@
                 const dateObj = new Date(a.sent_at);
                 const time = isNaN(dateObj) ? a.sent_at : dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
                 const category = a.category || "EMERGENCY";
-                let icon = (category === "SIMULACRO") ? "🟣" : (category === "OPERATIONAL" ? "🟠" : "🚨");
+                const icon = category === "SIMULACRO"
+                    ? '<svg viewBox="0 0 16 16"><path d="M8 2 14 13H2L8 2Z"/><path d="M8 6v3m0 2v.1"/></svg>'
+                    : category === "OPERATIONAL"
+                        ? '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7v4m0-7v.1"/></svg>'
+                        : '<svg viewBox="0 0 16 16"><path d="M8 2 14 5v4c0 3-2.5 4.5-6 6-3.5-1.5-6-3-6-6V5l6-3Z"/><path d="M8 5v4"/></svg>';
 
                 html += `
                     <div class="event-item ${selectedAlertId === a.message_id ? 'selected' : ''}" onclick="selectEvent('${a.message_id}')">
-                        <span class="icon">${icon}</span>
+                        <span class="event-marker" aria-hidden="true">${icon}</span>
                         <span class="time">[${time}]</span>
                         <span>${a.title.substring(0, 15)}...</span>
                     </div>
@@ -535,6 +639,14 @@
 
             for (let uid in markers) { if (!currentUids.has(uid)) { map.removeLayer(markers[uid]); delete markers[uid]; } }
 
+            const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({
+                '&': '&amp;',
+                '<': '&lt;',
+                '>': '&gt;',
+                '"': '&quot;',
+                "'": '&#39;'
+            })[char]);
+
             users.forEach(user => {
                 if (!user.location || !user.location.includes(',')) return;
 
@@ -554,64 +666,72 @@
                 // Preparar contenido del Popup (v7.0.8: Actualización constante)
                 let tacticalInfo = '';
                 if (user.sector || user.estudiantes_cargo) {
-                    tacticalInfo = `<br/><span style="color:#F59E0B"><b>SECTOR:</b> ${user.sector || 'N/A'}</span><br/><b>ESTUDIANTES:</b> ${user.estudiantes_cargo || '0'}`;
+                    tacticalInfo = `<br/><span style="color:#F59E0B"><b>SECTOR:</b> ${escapeHtml(user.sector || 'N/A')}</span><br/><b>ESTUDIANTES:</b> ${escapeHtml(user.estudiantes_cargo || '0')}`;
                 }
 
                 const ageText = (selectedAlertId === "global" && user.age_minutes !== undefined) ?
-                    `<br/><span style="color:#EF4444; font-weight:800;">ANTIGÜEDAD: ${user.age_minutes} MINUTOS</span>` : '';
+                    `<br/><span style="color:#EF4444; font-weight:800;">ANTIGÜEDAD: ${escapeHtml(user.age_minutes)} MINUTOS</span>` : '';
 
-                const gradeInfo = user.role.toLowerCase() === 'estudiante' ? ` [${user.grade || '?'}]` : '';
+                const gradeInfo = role === 'estudiante' ? ` [${escapeHtml(user.grade || '?')}]` : '';
 
                 // --- MEJORA v7.8.8: Batería para TODOS en Popup ---
-                const batteryLine = (user.battery !== undefined && user.battery !== null) ? `<br/><b>BATERÍA:</b> ${user.battery}%` : '';
+                const batteryLine = (user.battery !== undefined && user.battery !== null) ? `<br/><b>BATERÍA:</b> ${escapeHtml(user.battery)}%` : '';
 
                 // --- MEJORA v7.6.5: Estado en Popup ---
                 const statusName = user.status_code === 1 ? 'OPERATIVO' : (user.status_code === 2 ? 'AUXILIO' : (user.status_code === 3 ? 'CRÍTICO' : 'LEÍDO'));
                 const statusColor = user.status_code === 1 ? '#10B981' : (user.status_code === 2 ? '#F59E0B' : (user.status_code === 3 ? '#EF4444' : '#94A3B8'));
                 const statusLine = `<br/><b style="color:${statusColor}">ESTADO: ${statusName}</b>`;
 
-                const popupContent = `<div style="font-family:'JetBrains Mono'; font-size:10px;"><b>${user.name}${gradeInfo}</b><br/><span style="color:#94A3B8">ÚLT. CAPTURA: ${timeStr}</span>${statusLine}${ageText}${batteryLine}<br/>${user.location_display}${tacticalInfo}</div>`;
+                const popupContent = `<div style="font-family:'JetBrains Mono'; font-size:10px;"><b>${escapeHtml(user.name)}${gradeInfo}</b><br/><span style="color:#94A3B8">ÚLT. CAPTURA: ${escapeHtml(timeStr)}</span>${statusLine}${ageText}${batteryLine}<br/>${escapeHtml(user.location_display)}${tacticalInfo}</div>`;
 
-                // Configuración Visual Táctica (v8.0)
+                // Configuración Visual Táctica de Alta Visibilidad
+                let fillColor = '#10B981'; // Verde OK
                 let borderColor = '#FFFFFF';
-                let weight = 1;
-                let className = '';
-                let opacity = 0.8;
+                let isPulse = false;
 
-                // Si la posición es muy vieja (> 15 min), la ponemos transparente (v7.0.8)
-                if (selectedAlertId === "global" && user.age_minutes > 15) {
-                    opacity = 0.3;
+                if (user.status_code === 2 || user.status_code === 3) {
+                    fillColor = '#DC2626'; // Rojo Auxilio / Riesgo
+                    borderColor = '#FFFFFF';
+                    isPulse = true;
+                } else if (user.status_code === 1) {
+                    fillColor = '#10B981'; // Verde OK
+                    borderColor = '#FFFFFF';
+                } else {
+                    fillColor = '#D97706'; // Ámbar / Leído
+                    borderColor = '#FFFFFF';
                 }
 
                 if (isGatillador) {
                     borderColor = '#F59E0B'; // Dorado Táctico
-                    weight = 4;
-                    className = 'marker-gat';
                 } else if (role === 'personal') {
-                    borderColor = '#2563EB'; // Azul Comando
-                    weight = 2;
-                } else if (role === 'familia') {
-                    borderColor = '#64748B';
-                    weight = 1;
+                    borderColor = '#3B82F6'; // Azul Personal
                 }
 
-                const markerOptions = {
-                    radius: 8,
-                    fillColor: color,
-                    color: borderColor,
-                    weight: weight,
-                    fillOpacity: opacity,
-                    opacity: opacity,
-                    className: className
-                };
+                const callsign = escapeHtml((user.name || 'U').split(' ')[0].substring(0, 10));
+                const roleTag = escapeHtml(isGatillador ? 'GAT' : role.substring(0, 3).toUpperCase());
+                const pingHtml = isPulse ? '<div class="tactical-marker-ping"></div>' : '';
+                const iconHtml = `
+                    <div class="tactical-marker-container">
+                        ${pingHtml}
+                        <div class="tactical-marker-label">[${roleTag}] ${callsign}</div>
+                        <div class="tactical-marker-core" style="color:${fillColor}; border-color:${borderColor};"></div>
+                    </div>
+                `;
+
+                const customIcon = L.divIcon({
+                    html: iconHtml,
+                    className: 'custom-tactical-marker',
+                    iconSize: [24, 24],
+                    iconAnchor: [12, 12]
+                });
 
                 if (markers[user.uid]) {
                     markers[user.uid].setLatLng([lat, lon]);
-                    markers[user.uid].setStyle(markerOptions);
-                    markers[user.uid].setPopupContent(popupContent); // Actualizar información del popup
+                    markers[user.uid].setIcon(customIcon);
+                    markers[user.uid].setPopupContent(popupContent);
                 }
                 else {
-                    const marker = L.circleMarker([lat, lon], markerOptions).addTo(map);
+                    const marker = L.marker([lat, lon], { icon: customIcon }).addTo(map);
                     marker.bindPopup(popupContent);
 
                     // Sincronizar click en mapa con lista lateral
@@ -647,7 +767,7 @@
         }
 
         async function triggerGlobalAllClear() {
-            if (!confirm("🚨 ADVERTENCIA: ¿Desea finalizar el estado de CRISIS GLOBAL?\n\nEsto enviará una señal de 'TODO DESPEJADO' a ESTUDIANTES, PERSONAL y FAMILIAS, cerrando todos los paneles tácticos.")) return;
+            if (!confirm(" ADVERTENCIA: ¿Desea finalizar el estado de CRISIS GLOBAL?\n\nEsto enviará una señal de 'TODO DESPEJADO' a ESTUDIANTES, PERSONAL y FAMILIAS, cerrando todos los paneles tácticos.")) return;
 
             try {
                 const resp = await fetch(getApiUrl(`trigger_global_all_clear`), {
@@ -656,13 +776,13 @@
                 });
                 const result = await resp.json();
                 if (resp.ok) {
-                    alert("✅ Señal de cierre global enviada con éxito.");
+                    alert(" Señal de cierre global enviada con éxito.");
                     updateLoop(); // Refrescar inmediatamente
                 } else {
-                    alert("❌ ERROR: " + result.message);
+                    alert(" ERROR: " + result.message);
                 }
             } catch (e) {
-                alert("❌ FALLO DE COMUNICACIÓN");
+                alert(" FALLO DE COMUNICACIÓN");
             }
         }
 
@@ -677,12 +797,12 @@
                 });
                 const result = await resp.json();
                 if (resp.ok) {
-                    alert("✅ Comando enviado con éxito.");
+                    alert(" Comando enviado con éxito.");
                 } else {
-                    alert("❌ ERROR: " + result.message);
+                    alert(" ERROR: " + result.message);
                 }
             } catch (e) {
-                alert("❌ FALLO DE COMUNICACIÓN");
+                alert(" FALLO DE COMUNICACIÓN");
             }
         }
 

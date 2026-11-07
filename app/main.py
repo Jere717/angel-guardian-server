@@ -1,21 +1,25 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import logging
 import os
 import socket
 import threading
+import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
-from fastapi import Depends, FastAPI, HTTPException, Request, Header
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Header
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse, FileResponse
-from collections.abc import Generator
+from fastapi.responses import JSONResponse, RedirectResponse
 
-from sqlalchemy import create_engine, func, text, or_, select
+from sqlalchemy import create_engine, func, text, or_
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import crud, fcm, lan, models, schemas
@@ -24,12 +28,20 @@ from app.services.sync_service import SyncService
 from app.services.status_sync import sync_user_status_to_hosting, resolve_fcm_state, delete_user_from_hosting
 from app.services.activation_service import ActivationService
 from app.services.location_analysis import LocationAnalysisService
-from app.utils import api_response, get_ip_local, isoformat_z, load_settings, utcnow, validate_topics, verify_password, hash_password
+from app.utils import (
+    api_response,
+    generate_message_id,
+    get_ip_local,
+    isoformat_z,
+    load_settings,
+    utcnow,
+    validate_topics,
+)
 from fastapi.staticfiles import StaticFiles
 
 logger = logging.getLogger(__name__)
 
-OPERATIONAL_DAILY_LIMIT = 9
+OPERATIONAL_DAILY_LIMIT = 20
 OPERATIONAL_LIMIT_MESSAGE = "Límite diario de avisos operativos alcanzado"
 LOCAL_TIMEZONE = ZoneInfo("America/Argentina/Buenos_Aires")
 SERVER_SENDER_NAME = "Servidor Central"
@@ -45,37 +57,123 @@ def _detect_environment():
     python_version = platform.python_version()
     detected_ip = get_ip_local()
     
-    print("\n" + "="*70)
-    print("  Angel Guardian Server - Environment Detection")
-    print("="*70)
-    print(f"Operating System: {os_name} {os_version}")
-    print(f"Python Version: {python_version}")
-    print(f"Detected Server IP: {detected_ip if detected_ip else '127.0.0.1 (LOCALHOST ONLY)'}")
-    
+    lines = [
+        "=" * 70,
+        "  Angel Guardian Server - Environment Detection",
+        "=" * 70,
+        f"Operating System: {os_name} {os_version}",
+        f"Python Version: {python_version}",
+        f"Detected Server IP: {detected_ip if detected_ip else '127.0.0.1 (LOCALHOST ONLY)'}",
+    ]
     if not detected_ip or detected_ip == "127.0.0.1":
-        print("\n⚠️  WARNING: Server IP is 127.0.0.1 (localhost)")
-        print("    - App will NOT be reachable from other devices on the network")
-        print("    - QR codes may be invalid for mobile apps")
-        print("    - Check network configuration if this is not intentional\n")
+        lines.extend(
+            [
+                "",
+                "WARNING: Server IP is 127.0.0.1 (localhost)",
+                "App will not be reachable from other devices on the network.",
+                "Check network configuration if this is not intentional.",
+            ]
+        )
     else:
-        print(f"✓ Server will be accessible at: http://{detected_ip}:8000\n")
-    
-    print("="*70 + "\n")
-    
-    return detected_ip
+        lines.append(f"Server will be accessible at: http://{detected_ip}:8000")
+    lines.append("=" * 70)
+    if sys.stdout is None:
+        logger.info("\n%s", "\n".join(lines))
+    else:
+        print("\n" + "\n".join(lines) + "\n")
 
-# Run environment detection at startup
-_detected_ip = _detect_environment()
+    return detected_ip
 
 settings = load_settings()
 
-try:
-    engine = create_engine(settings.database_url, pool_pre_ping=True)
-    with engine.connect() as _test_conn:
-        pass
-except Exception as _db_err:
-    logger.warning(f"⚠️ Falló conexión a DB configurada ({settings.database_url}): {_db_err}. Usando SQLite local ('sqlite:///./app.db') como respaldo...")
-    engine = create_engine("sqlite:///./app.db", connect_args={"check_same_thread": False})
+
+def _validate_startup_settings(server_settings) -> None:
+    required_secrets = {
+        "TRIGGER_AUTH_TOKEN": server_settings.trigger_auth_token,
+        "WEB_ADMIN_TOKEN": server_settings.web_admin_token,
+    }
+    if server_settings.enable_lan:
+        required_secrets["LAN_SECRET_KEY"] = server_settings.lan_secret_key
+    if server_settings.hosting_sync_enabled:
+        required_secrets["HOSTING_API_KEY"] = server_settings.hosting_api_key
+
+    placeholders = ("reemplazar", "change-me", "changeme", "your-token", "your-key")
+    invalid_secrets = [
+        name
+        for name, value in required_secrets.items()
+        if not value
+        or not value.strip()
+        or value.strip().lower().startswith(placeholders)
+    ]
+    if invalid_secrets:
+        raise RuntimeError(
+            "Faltan secretos operativos o siguen con valores de ejemplo: "
+            + ", ".join(invalid_secrets)
+            + ". Configúralos en config.json o en las variables de entorno documentadas; "
+            "no inicies producción con valores de ejemplo."
+        )
+    short_secrets = [
+        name for name, value in required_secrets.items() if len(value.strip()) < 32
+    ]
+    if short_secrets:
+        raise RuntimeError(
+            "Los siguientes secretos deben tener al menos 32 caracteres: "
+            + ", ".join(short_secrets)
+            + ". Genera credenciales aleatorias nuevas y actualiza ambos extremos."
+        )
+    if server_settings.hosting_sync_enabled and not server_settings.hosting_base_url.strip():
+        raise RuntimeError(
+            "HOSTING_BASE_URL es obligatorio cuando la sincronización está habilitada. "
+            "Configura la URL base de la API PHP."
+        )
+    if server_settings.hosting_sync_enabled:
+        try:
+            hosting_url = urlsplit(server_settings.hosting_base_url.strip())
+            valid_hosting_url = (
+                hosting_url.scheme in {"http", "https"}
+                and bool(hosting_url.hostname)
+                and hosting_url.username is None
+                and hosting_url.password is None
+                and (hosting_url.scheme == "https" or hosting_url.hostname in {"localhost", "127.0.0.1"})
+            )
+            _ = hosting_url.port
+        except ValueError:
+            valid_hosting_url = False
+        if not valid_hosting_url:
+            raise RuntimeError(
+                "HOSTING_BASE_URL no es válida o usa HTTP remoto. Configura una URL HTTPS "
+                "con host y puerto válidos; HTTP solo se admite para pruebas en localhost."
+            )
+
+
+_validate_startup_settings(settings)
+
+
+def _create_database_engine(database_url: str) -> Engine:
+    if not database_url.strip():
+        raise RuntimeError("DATABASE_URL debe apuntar a la base de datos operativa")
+    database_engine: Engine | None = None
+    try:
+        database_engine = create_engine(database_url, pool_pre_ping=True)
+        with database_engine.connect():
+            pass
+    except Exception as exc:
+        if database_engine is not None:
+            database_engine.dispose()
+        logger.critical(
+            "No se pudo inicializar la base de datos configurada (%s)",
+            type(exc).__name__,
+        )
+        raise RuntimeError(
+            "No se pudo conectar a la base de datos configurada; "
+            "el servidor no iniciará con una base de respaldo distinta. Verifica DATABASE_URL, "
+            "que PostgreSQL esté iniciado y accesible, y que usuario/base/permisos sean correctos."
+        ) from None
+    assert database_engine is not None
+    return database_engine
+
+
+engine = _create_database_engine(settings.database_url)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
@@ -90,12 +188,7 @@ def get_db():
 app = FastAPI(title="Angel Guardian API", version="1.0.0")
 
 _auth_debug_env = os.getenv("AUTH_DEBUG_LOG_PATH")
-if _auth_debug_env:
-    AUTH_DEBUG_LOG_PATH = _auth_debug_env.strip()
-elif settings.low_resource_mode:
-    AUTH_DEBUG_LOG_PATH = ""
-else:
-    AUTH_DEBUG_LOG_PATH = "auth_debug.log"
+AUTH_DEBUG_LOG_PATH = _auth_debug_env.strip() if _auth_debug_env else ""
 
 
 def _write_auth_debug(
@@ -114,13 +207,21 @@ def _write_auth_debug(
         reason_part = f" reason={reason}" if reason else ""
         with open(AUTH_DEBUG_LOG_PATH, "a", encoding="utf-8") as handle:
             handle.write(
-                f"{timestamp} token={token} configured={configured} match={match}{reason_part}\n"
+                f"{timestamp} token_present={bool(token)} "
+                f"configured_present={bool(configured)} match={match}{reason_part}\n"
             )
     except Exception as exc:  # pragma: no cover - debug helper
         logger.warning("Auth debug log failed: %s", exc)
 
 
 # Función de autenticación obligatoria
+def _token_matches(candidate: str, configured: str) -> bool:
+    return bool(configured) and hmac.compare_digest(
+        candidate.encode("utf-8"),
+        configured.encode("utf-8"),
+    )
+
+
 def authenticate_request(authorization: str = Header(None, alias="Authorization")) -> str:
     """
     Valida el token de autorización.
@@ -140,8 +241,7 @@ def authenticate_request(authorization: str = Header(None, alias="Authorization"
         token = raw.strip()
 
     configured = (settings.trigger_auth_token or "").strip()
-    match = token == configured
-    # TEMP: log de depuracion (remover luego)
+    match = _token_matches(token, configured)
     _write_auth_debug(token, configured, match)
 
     if not match:
@@ -166,7 +266,10 @@ def authenticate_web_admin(authorization: str = Header(None, alias="Authorizatio
     admin_configured = (settings.web_admin_token or "").strip()
     trigger_configured = (settings.trigger_auth_token or "").strip()
 
-    if token != admin_configured and token != trigger_configured:
+    if not (
+        _token_matches(token, admin_configured)
+        or _token_matches(token, trigger_configured)
+    ):
         raise HTTPException(status_code=403, detail="Token de Administración inválido")
 
     return token
@@ -177,7 +280,7 @@ def authenticate_hosting_or_request(
     x_api_key: str | None = Header(None, alias="X-API-Key"),
 ) -> str:
     configured_hosting_key = (settings.hosting_api_key or "").strip()
-    if configured_hosting_key and x_api_key and x_api_key.strip() == configured_hosting_key:
+    if x_api_key and _token_matches(x_api_key.strip(), configured_hosting_key):
         return "hosting"
     return authenticate_request(authorization)
 
@@ -647,29 +750,6 @@ def _resolve_gateway_channels(
     return topics, ports, send_lan, send_fcm
 
 
-def _extract_auth_token(request: Request, payload: schemas.TriggerAlertRequest) -> str | None:
-    header_token = request.headers.get("x-auth-token") or request.headers.get("x-gatillador-token")
-    auth_header = request.headers.get("authorization")
-    token = payload.auth_token or header_token
-    if not token and auth_header:
-        scheme, _, value = auth_header.partition(" ")
-        if scheme.lower() == "bearer" and value.strip():
-            token = value.strip()
-    return token
-
-
-def _require_trigger_auth(token: str | None) -> str:
-    configured = (settings.trigger_auth_token or "").strip()
-    if not configured:
-        raise HTTPException(
-            status_code=503,
-            detail="Token de autenticacion no configurado",
-        )
-    if not token or token.strip() != configured:
-        raise HTTPException(status_code=401, detail="Credenciales invalidas")
-    return token.strip()
-
-
 def _normalize_alert_metadata_values(
     category_value: str | None,
     sender_name_value: str | None,
@@ -840,17 +920,55 @@ def _send_notification(
     event_id: str | None = None,
     message_id: str | None = None,
     alert_metadata: dict[str, str] | None = None,
+    allow_existing_message: bool = False,
+    persist_message_type: str | None = None,
 ) -> dict:
     if not send_lan and not send_fcm:
         return {"status": "error", "detail": "No hay canales habilitados para el envio"}
 
     clean_topics = _clean_topics(topics)
-    if not clean_topics:
-        clean_topics = [settings.fcm_topic_students]
 
     ports: list[int] = []
     if send_lan:
-        ports = _clean_lan_ports(lan_ports or []) if lan_ports else _lan_ports_for_topics(clean_topics)
+        ports = _clean_lan_ports(lan_ports or [])
+        if not ports and clean_topics:
+            ports = _lan_ports_for_topics(clean_topics)
+
+    lan_can_send = send_lan and settings.enable_lan and bool(ports)
+    fcm_can_send = send_fcm and settings.enable_fcm and bool(clean_topics)
+    if not lan_can_send and not fcm_can_send:
+        lan_detail = (
+            "LAN deshabilitada en el servidor"
+            if not settings.enable_lan
+            else "No hay destinos LAN"
+        )
+        fcm_detail = (
+            "FCM deshabilitado en el servidor"
+            if not settings.enable_fcm
+            else "No hay destinatarios FCM"
+        )
+        lan_result = (
+            {"status": "error", "detail": lan_detail}
+            if send_lan
+            else {"status": "skipped", "detail": "sendLAN false"}
+        )
+        fcm_result = (
+            {"status": "error", "detail": fcm_detail}
+            if send_fcm
+            else {"status": "skipped", "detail": "sendFCM false"}
+        )
+        return {
+            "status": "error",
+            "detail": "; ".join(
+                result["detail"]
+                for result in (lan_result, fcm_result)
+                if result["status"] == "error"
+            ),
+            "message_db_id": None,
+            "message_id": None,
+            "lan": lan_result,
+            "fcm": fcm_result,
+        }
 
     clean_metadata = {
         str(key): str(value)
@@ -860,8 +978,44 @@ def _send_notification(
 
     category = clean_metadata.get("category")
     message_type = clean_metadata.get("type")
+    stored_message_type = persist_message_type or message_type
 
-    message = crud.create_message(db, title, body, settings.default_source, message_id, category=category, message_type=message_type)
+    if allow_existing_message and message_id:
+        message = (
+            db.query(models.Message)
+            .filter(models.Message.message_id == message_id)
+            .first()
+        )
+        if message and message.message_type not in {
+            "ALL_CLEAR_PARTIAL",
+            "ALL_CLEAR_FAILED",
+        }:
+            return {
+                "status": "error",
+                "detail": "El identificador ya pertenece a un mensaje que no admite reintento",
+                "message_db_id": message.id,
+                "message_id": message.message_id,
+                "lan": {"status": "skipped", "detail": "No se realizó el envío"},
+                "fcm": {"status": "skipped", "detail": "No se realizó el envío"},
+                "retry_rejected": True,
+            }
+        if message is not None and persist_message_type:
+            message.message_type = persist_message_type
+            db.add(message)
+            db.commit()
+    else:
+        message = None
+
+    if message is None:
+        message = crud.create_message(
+            db,
+            title,
+            body,
+            settings.default_source,
+            message_id,
+            category=category,
+            message_type=stored_message_type,
+        )
     sent_time = isoformat_z(utcnow())
     alert_wire_payload = {
         "message_id": message.message_id,
@@ -895,6 +1049,33 @@ def _send_notification(
         send_lan,
         send_fcm,
     )
+
+    # Sincronizar respaldo automático hacia tb_alerts en la Nube PHP
+    if settings.hosting_sync_enabled and settings.hosting_base_url:
+        def _async_backup_alert():
+            try:
+                sync_url = f"{settings.hosting_base_url.rstrip('/')}/api/angel_guardian_v2/alerts/sync"
+                headers = {
+                    "Content-Type": "application/json",
+                    "X-API-Key": settings.hosting_api_key
+                }
+                sync_payload = {
+                    "alert": {
+                        "message_id": message.message_id,
+                        "title": title,
+                        "body": body,
+                        "category": clean_metadata.get("category", "OPERATIONAL"),
+                        "type": clean_metadata.get("type"),
+                        "sender_name": clean_metadata.get("sender_name", "Servidor Central"),
+                        "sender_role": clean_metadata.get("sender_role", "Administración")
+                    },
+                    "targets": clean_topics
+                }
+                requests.post(sync_url, json=sync_payload, headers=headers, timeout=5)
+            except Exception as e:
+                logger.debug("Error respaldando alerta en tb_alerts de la Nube PHP: %s", e)
+
+        threading.Thread(target=_async_backup_alert, daemon=True).start()
     log_path = os.getenv("AG_ALERT_DEBUG_FILE", "").strip()
     if log_path:
         try:
@@ -910,7 +1091,14 @@ def _send_notification(
 
     lan_result = {"status": "skipped", "detail": "sendLAN false"}
     if send_lan:
-        if settings.enable_lan:
+        if not settings.enable_lan:
+            lan_result = {
+                "status": "error",
+                "detail": "LAN deshabilitada en el servidor",
+            }
+        elif not ports:
+            lan_result = {"status": "error", "detail": "No hay destinos LAN"}
+        else:
             lan_payload = {
                 **alert_wire_payload,
             }
@@ -929,22 +1117,32 @@ def _send_notification(
             if lan_results:
                 has_error = any(item.get("status") == "error" for item in lan_results)
                 has_success = any(item.get("status") == "success" for item in lan_results)
-                status = "success"
+                status = "error"
                 if has_error and has_success:
                     status = "partial"
-                elif has_error and not has_success:
+                elif has_success:
+                    status = "success"
+                else:
                     status = "error"
                 lan_result = {"status": status, "targets": lan_results}
                 if len(lan_results) == 1:
                     lan_result.update(lan_results[0])
             else:
-                lan_result = {"status": "skipped", "detail": "No LAN ports resolved"}
-        else:
-            lan_result = {"status": "skipped", "detail": "LAN disabled"}
+                lan_result = {
+                    "status": "error",
+                    "detail": "LAN no confirmó ningún destino",
+                }
 
     if not send_fcm:
         fcm_result = {"status": "skipped", "detail": "sendFCM false"}
-    elif settings.enable_fcm:
+    elif not settings.enable_fcm:
+        fcm_result = {
+            "status": "error",
+            "detail": "FCM deshabilitado en el servidor",
+        }
+    elif not clean_topics:
+        fcm_result = {"status": "error", "detail": "No hay destinatarios FCM"}
+    else:
         try:
             fcm_result = fcm.send_notification_to_topics(
                 title,
@@ -957,25 +1155,23 @@ def _send_notification(
             )
         except Exception as exc:  # pragma: no cover - external dependency
             fcm_result = {"status": "error", "detail": str(exc)}
-    else:
-        fcm_result = {"status": "skipped", "detail": "FCM disabled"}
 
     errors = 0
     success = 0
-    lan_status = lan_result.get("status") if lan_result else None
-    if lan_status == "success":
-        success += 1
-    elif lan_status == "partial":
-        success += 1
-        errors += 1
-    elif lan_status == "error":
-        errors += 1
-
-    fcm_status = fcm_result.get("status") if fcm_result else None
-    if fcm_status == "success":
-        success += 1
-    elif fcm_status == "error":
-        errors += 1
+    requested_results = []
+    if send_lan:
+        requested_results.append(lan_result)
+    if send_fcm:
+        requested_results.append(fcm_result)
+    for channel_result in requested_results:
+        channel_status = channel_result.get("status") if channel_result else None
+        if channel_status == "success":
+            success += 1
+        elif channel_status == "partial":
+            success += 1
+            errors += 1
+        else:
+            errors += 1
 
     if errors and success:
         status = "partial"
@@ -1087,19 +1283,41 @@ def _process_scheduled_notification(schedule_id: int) -> None:
                     result.get("detail", "Error al enviar notificacion"),
                     result,
                 )
-            else:
+            elif status in {"success", "partial"}:
                 if credit is not None:
                     crud.update_operational_credit(
                         db,
                         credit,
                         models.OPERATIONAL_CREDIT_STATUS_CONSUMED,
                     )
-                crud.mark_schedule_sent(
+                if status == "partial":
+                    crud.mark_schedule_partial(
+                        db,
+                        schedule,
+                        result["message_id"],
+                        result,
+                        utcnow(),
+                    )
+                else:
+                    crud.mark_schedule_sent(
+                        db,
+                        schedule,
+                        result["message_id"],
+                        result,
+                        utcnow(),
+                    )
+            else:
+                if credit is not None:
+                    crud.update_operational_credit(
+                        db,
+                        credit,
+                        models.OPERATIONAL_CREDIT_STATUS_RELEASED,
+                    )
+                crud.mark_schedule_failed(
                     db,
                     schedule,
-                    result["message_id"],
+                    f"Estado de despacho inesperado: {status or 'sin estado'}",
                     result,
-                    utcnow(),
                 )
         except Exception as exc:  # pragma: no cover - external dependency
             if credit is not None:
@@ -1181,13 +1399,14 @@ def _start_sync_service() -> None:
             api_key=settings.hosting_api_key or "",
             interval_seconds=settings.hosting_sync_interval_seconds,
         )
+        sync_interval_seconds = _sync_service.interval_seconds
         _sync_thread = _sync_service.start(
             db_factory=SessionLocal,
-            interval_seconds=settings.hosting_sync_interval_seconds,
+            interval_seconds=sync_interval_seconds,
         )
         logger.info(
             f"✓ Hosting sync service iniciado (API: {settings.hosting_base_url}, "
-            f"intervalo: {settings.hosting_sync_interval_seconds}s)"
+            f"intervalo: {sync_interval_seconds}s)"
         )
     except Exception as exc:  # pragma: no cover
         logger.error(f"❌ Error al iniciar hosting sync service: {exc}", exc_info=True)
@@ -1208,41 +1427,60 @@ def _stop_sync_service() -> None:
             _sync_thread = None
 
 
-def _sync_all_user_statuses_once() -> None:
-    if not settings.hosting_sync_enabled:
-        return
-    if not settings.hosting_base_url:
-        return
-    db = SessionLocal()
-    ok_count = 0
-    fail_count = 0
+def _sync_all_user_statuses_once() -> tuple[bool, int | None]:
+    if not settings.hosting_sync_enabled or not settings.hosting_base_url:
+        return True, None
+    db = None
     try:
-        users = db.query(models.User).all()
-        session = requests.Session()
-        for user in users:
-            if sync_user_status_to_hosting(user, db, settings, session=session, log_errors=False):
-                ok_count += 1
-            else:
-                fail_count += 1
-        logger.info(
-            "✓ Hosting user status sync completado (ok=%s, error=%s)",
-            ok_count,
-            fail_count,
-        )
+        db = SessionLocal()
+        from app.services.status_sync import sync_all_statuses_bulk
+        success, retry_after = sync_all_statuses_bulk(db, settings)
+        if success:
+            logger.info("✓ Hosting user status sync masivo (1 petición) completado OK")
+        return success, retry_after
     except Exception as exc:  # pragma: no cover
-        logger.warning("⚠️ Error en user status sync: %s", exc)
+        logger.warning("⚠️ Error en user status bulk sync: %s", exc)
+        return False, None
     finally:
-        db.close()
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                logger.exception("No se pudo cerrar la sesión de sincronización masiva")
 
 
 def _user_status_sync_loop(stop_event: threading.Event, interval_seconds: int) -> None:
     logger.info(
-        "✓ User status sync loop iniciado (intervalo: %ss)",
+        "✓ User status sync loop iniciado (intervalo base: %ss)",
         interval_seconds,
     )
+    consecutive_failures = 0
+    current_wait = interval_seconds
+
     while not stop_event.is_set():
-        _sync_all_user_statuses_once()
-        stop_event.wait(interval_seconds)
+        success, retry_after = _sync_all_user_statuses_once()
+        if success:
+            consecutive_failures = 0
+            current_wait = interval_seconds
+        else:
+            consecutive_failures += 1
+            if retry_after is not None:
+                current_wait = min(86_400, max(15, retry_after))
+                logger.warning(
+                    "Nube PHP indicó Retry-After; se respetará una pausa de %ss "
+                    "(HTTP 429/503)",
+                    current_wait,
+                )
+            elif consecutive_failures >= 2:
+                current_wait = min(300, interval_seconds * (2 ** (consecutive_failures - 1)))
+                logger.info(
+                    "Sincronización masiva de estados falló; próximo reintento en %ss "
+                    "(fallos consecutivos: %s)",
+                    current_wait,
+                    consecutive_failures,
+                )
+
+        stop_event.wait(current_wait)
 
 
 def _start_user_status_sync() -> None:
@@ -1338,15 +1576,25 @@ def _ensure_schema_compatibility() -> None:
             for statement in statements:
                 connection.execute(text(statement))
     except Exception as exc:  # pragma: no cover - deployment compatibility
-        logger.warning("No se pudo verificar columnas nuevas de programados: %s", exc)
+        logger.exception(
+            "No se pudo completar la actualización del esquema PostgreSQL (%s).",
+            type(exc).__name__,
+        )
+        raise RuntimeError(
+            "No se pudo actualizar o verificar el esquema de PostgreSQL. "
+            "El servidor no iniciará para evitar operar con tablas incompatibles. "
+            "Comprueba los permisos y el registro de errores; restaura el respaldo "
+            "o corrige el esquema antes de volver a iniciar."
+        ) from None
 
 
 @app.on_event("startup")
 def on_startup() -> None:
-    print("\n" + "!"*70)
-    print("  INICIANDO SERVICIOS DE RADAR NUBE - ÁNGEL GUARDIÁN v5.9.1")
-    print("  Esperando conexiones de internet...")
-    print("!"*70 + "\n")
+    _detect_environment()
+    logger.info(
+        "INICIANDO SERVICIOS DE RADAR NUBE - ÁNGEL GUARDIÁN v5.9.1\n"
+        "Esperando conexiones de internet..."
+    )
 
     models.Base.metadata.create_all(bind=engine)
     _ensure_schema_compatibility()
@@ -1406,10 +1654,22 @@ def read_root():
 
 @app.get("/api/v1/status")
 def gateway_status() -> dict:
+    if not settings.hosting_sync_enabled or not settings.hosting_base_url:
+        hosting_sync_status = {"state": "disabled", "retry_in_seconds": 0}
+    elif _sync_service is not None:
+        hosting_sync_status = _sync_service.get_health_status()
+        if _sync_thread is None or not _sync_thread.is_alive():
+            hosting_sync_status["state"] = "worker_stopped"
+    else:
+        hosting_sync_status = {"state": "starting", "retry_in_seconds": 0}
     return api_response(
         "success",
         "Servidor en linea",
-        {"server_time": isoformat_z(utcnow()), "version": app.version},
+        {
+            "server_time": isoformat_z(utcnow()),
+            "version": app.version,
+            "hosting_sync": hosting_sync_status,
+        },
     )
 
 
@@ -1488,7 +1748,7 @@ def get_user_status_v1(
     fcm_enabled = device.fcm_enabled if device else None
     fcm_updated_at = isoformat_z(device.fcm_updated_at) if device and device.fcm_updated_at else None
     fcm_last_error = device.fcm_last_error if device else None
-    fcm_state = _resolve_fcm_state(user, device)
+    fcm_state = resolve_fcm_state(user, device, settings)
     lock_fcm = (not user.active) or (fcm_state == "blocked")
 
     return api_response(
@@ -1837,10 +2097,11 @@ def delete_user(
     return api_response("success", "Usuario eliminado", {"user_id": user.id})
 
 @app.post("/api/users/{user_id}/activation")
-@app.post("/api/users/{user_id}/activation")
 async def create_activation(
     user_id: int,
-    request: Request,
+    options: schemas.ActivationCodeOptions = Body(
+        default=schemas.ActivationCodeOptions()
+    ),
     db: Session = Depends(get_db),
     token: str = Depends(authenticate_request),
 ) -> dict:
@@ -1852,27 +2113,19 @@ async def create_activation(
     if not user.active:
         raise HTTPException(status_code=409, detail="La cuenta del usuario esta inactiva")
 
-    ttl_minutes = None
-    auto_approve = True
-    try:
-        body_data = await request.json()
-        if isinstance(body_data, dict):
-            if "ttl_minutes" in body_data:
-                ttl_minutes = int(body_data["ttl_minutes"])
-            if "auto_approve" in body_data:
-                auto_approve = bool(body_data["auto_approve"])
-    except Exception:
-        pass
-
     _ensure_activation_fcm_ready()
 
-    activation = crud.create_activation(db, user_id, ttl_minutes=ttl_minutes)
+    activation = crud.create_activation(
+        db,
+        user_id,
+        ttl_minutes=options.ttl_minutes,
+    )
 
     expires_epoch = int(activation.expires_at.timestamp()) if activation.expires_at else None
     qr_data = f"angelguardian://activate?uid={user.uid}&code={activation.code}"
     if expires_epoch:
         qr_data += f"&expires={expires_epoch}"
-    auto_flag = "1" if auto_approve else "0"
+    auto_flag = "1" if options.auto_approve else "0"
     qr_data += f"&auto_approve={auto_flag}"
 
     return api_response(
@@ -1959,7 +2212,7 @@ def delete_device(
                 token=fcm_token,
                 title="Sesión Finalizada",
                 body="Tu dispositivo ha sido desvinculado por el administrador.",
-                message_id="KILL-SWITCH-" + utils.generate_message_id(),
+                message_id="KILL-SWITCH-" + generate_message_id(),
                 source="server",
                 credentials_path=settings.firebase_credentials_path,
                 extra_data={
@@ -2076,7 +2329,7 @@ def authorize_device_gatillador(
                 token=device.fcm_token,
                 title=title,
                 body=body,
-                message_id="GAT-AUTH-" + utils.generate_message_id(),
+                message_id="GAT-AUTH-" + generate_message_id(),
                 source="server",
                 credentials_path=settings.firebase_credentials_path,
                 extra_data={
@@ -2191,6 +2444,11 @@ def create_schedule(
     alert_metadata = _force_server_sender(_normalize_trigger_alert_metadata(payload))
 
     scheduled_for = _ensure_utc(payload.send_at)
+    if scheduled_for <= utcnow():
+        raise HTTPException(
+            status_code=400,
+            detail="La fecha de despacho debe ser futura",
+        )
     grace_seconds = max(
         settings.schedule_grace_seconds,
         settings.schedule_poll_seconds * 2,
@@ -2210,16 +2468,25 @@ def create_schedule(
         ]
     else:
         topics = _clean_topics(payload.topics)
-        if not topics:
-            topics = [settings.fcm_topic_students]
         if send_fcm:
+            if not topics:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Seleccione al menos un destinatario FCM",
+                )
             try:
                 topics = validate_topics(topics)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
         lan_ports = _clean_lan_ports(payload.lan_ports)
         if payload.send_lan and not lan_ports:
-            lan_ports = _lan_ports_for_topics(topics)
+            if topics:
+                lan_ports = _lan_ports_for_topics(topics)
+            if not lan_ports:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Seleccione al menos un destinatario LAN",
+                )
 
     credit = None
     if _is_operational(alert_metadata):
@@ -2314,11 +2581,16 @@ def cancel_schedule(
             status_code=400,
             detail="Solo se pueden cancelar envios en estado scheduled",
         )
-    crud.cancel_schedule(db, schedule, utcnow())
+    cancelled = crud.cancel_schedule(db, schedule, utcnow())
+    if cancelled is None:
+        raise HTTPException(
+            status_code=409,
+            detail="El envío comenzó o cambió de estado antes de poder cancelarlo",
+        )
     return api_response(
         "success",
         "Envio programado cancelado",
-        {"schedule_id": schedule.id},
+        {"schedule_id": cancelled.id},
     )
 
 
@@ -2753,26 +3025,6 @@ def export_geo_config(db: Session = Depends(get_db), token: str = Depends(authen
     return api_response("success", "Configuración exportada", {"zones": data})
 
 @app.post("/api/v1/geo/import")
-def import_geo_config(payload: dict, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
-    # Payload: { "zones": [...] }
-    try:
-        zones_data = payload.get("zones", [])
-        # Limpiar actual
-        db.query(models.SchoolZone).delete()
-        for z_data in zones_data:
-            zone = models.SchoolZone(
-                name=z_data["name"],
-                is_master_perimeter=z_data["is_master"],
-                coordinates=z_data["coordinates"]
-            )
-            db.add(zone)
-        db.commit()
-        return api_response("success", "Mapa importado correctamente")
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=400, detail=f"Error al importar: {str(e)}")
-
-@app.post("/api/v1/geo/import")
 def import_geo_config(
     payload: dict,
     db: Session = Depends(get_db),
@@ -2820,6 +3072,57 @@ def clear_geo_config(db: Session = Depends(get_db), token: str = Depends(authent
 # DASHBOARD - ANÁLISIS DE LECTURAS DEL DÍA
 # ============================================================================
 
+def _all_clear_message_id(source_message_id: str) -> str:
+    digest = hashlib.sha256(source_message_id.encode("utf-8")).hexdigest()
+    return f"CLR-{digest[:32]}"
+
+
+def _all_clear_channels(
+    audience: models.MessageAudience,
+) -> tuple[list[str], list[int], bool, bool]:
+    topics = _clean_topics(audience.topics or [])
+    ports = _clean_lan_ports(audience.lan_ports or [])
+    if topics:
+        try:
+            topics = validate_topics(topics)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="La audiencia FCM de la alerta original no es válida",
+            ) from exc
+    send_fcm = bool(topics)
+    send_lan = bool(ports)
+    if not send_fcm and not send_lan:
+        raise HTTPException(
+            status_code=409,
+            detail="La alerta original no tiene canales o destinatarios verificables",
+        )
+    return topics, ports, send_lan, send_fcm
+
+
+def _finalize_all_clear_message(
+    db: Session, close_message_id: str, result: dict
+) -> None:
+    if result.get("retry_rejected"):
+        return
+    close_message = (
+        db.query(models.Message)
+        .filter(models.Message.message_id == close_message_id)
+        .first()
+    )
+    if close_message is None:
+        return
+    status = result.get("status")
+    if status == "success":
+        close_message.message_type = "ALL_CLEAR"
+    elif status == "partial":
+        close_message.message_type = "ALL_CLEAR_PARTIAL"
+    else:
+        close_message.message_type = "ALL_CLEAR_FAILED"
+    db.add(close_message)
+    db.commit()
+
+
 @app.post("/api/v1/trigger_all_clear/{message_id}")
 def trigger_all_clear(
     message_id: str,
@@ -2834,15 +3137,37 @@ def trigger_all_clear(
     original_msg = db.query(models.Message).filter(models.Message.message_id == message_id).first()
     if not original_msg:
         raise HTTPException(status_code=404, detail="No se encontró la alerta de referencia.")
+    if original_msg.category not in {"EMERGENCY", "SIMULACRO"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Solo se puede cerrar una emergencia o simulacro",
+        )
 
     # 2. Extraemos la audiencia exacta
     audience = db.query(models.MessageAudience).filter(models.MessageAudience.message_id == message_id).first()
     if not audience:
-        raise HTTPException(status_code=404, detail="No se encontró registro de audiencia para esta alerta.")
+        raise HTTPException(
+            status_code=409,
+            detail="No se puede verificar la audiencia de la alerta original",
+        )
 
     targets = audience.targets
-    topics = audience.topics
-    ports = audience.lan_ports
+    topics, ports, send_lan, send_fcm = _all_clear_channels(audience)
+    close_message_id = _all_clear_message_id(message_id)
+    existing_close = (
+        db.query(models.Message)
+        .filter(models.Message.message_id == close_message_id)
+        .first()
+    )
+    allow_existing_close = bool(
+        existing_close
+        and existing_close.message_type in {"ALL_CLEAR_PARTIAL", "ALL_CLEAR_FAILED"}
+    )
+    if existing_close and not allow_existing_close:
+        raise HTTPException(
+            status_code=409,
+            detail="El cierre de esta alerta ya fue procesado; no se emitió otra notificación",
+        )
 
     # 3. Detectamos contexto
     is_simulacro = (original_msg.category == "SIMULACRO") or ("SIMULACRO" in (original_msg.title.upper() + original_msg.body.upper()))
@@ -2865,12 +3190,25 @@ def trigger_all_clear(
 
     # 4. Envío quirúrgico (Exactamente a la misma audiencia)
     result = _send_notification(
-        db, title, body, topics, True, True, ports,
-        event_id="ALL-CLEAR-" + message_id[:8],
-        alert_metadata=alert_metadata
+        db,
+        title,
+        body,
+        topics,
+        send_lan,
+        send_fcm,
+        ports,
+        message_id=close_message_id,
+        alert_metadata=alert_metadata,
+        allow_existing_message=allow_existing_close,
+        persist_message_type="ALL_CLEAR_PENDING",
     )
+    _finalize_all_clear_message(db, close_message_id, result)
 
-    return api_response("success", f"Evento {message_id} finalizado para: {', '.join(targets)}", result)
+    return api_response(
+        result.get("status", "error"),
+        f"Cierre procesado para: {', '.join(targets)}",
+        result,
+    )
 
 
 @app.post("/api/v1/trigger_global_all_clear")
@@ -2882,6 +3220,12 @@ def trigger_global_all_clear(
     CIERRE INTELIGENTE v8.3: Cierra la crisis activa enviando el ALL_CLEAR exactamente
     a los roles involucrados en la alerta (si fue 1, a 1; si fueron 2 o 3, a los involucrados).
     """
+    if not _is_crisis_active_now(db):
+        raise HTTPException(
+            status_code=409,
+            detail="No hay una emergencia o simulacro activo para cerrar",
+        )
+
     now_local = datetime.now(LOCAL_TIMEZONE)
     local_today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
     today_start = local_today_start.astimezone(timezone.utc)
@@ -2890,26 +3234,46 @@ def trigger_global_all_clear(
         db.query(models.Message)
         .filter(models.Message.created_at >= today_start)
         .filter(models.Message.category.in_(["EMERGENCY", "SIMULACRO"]))
-        .order_by(models.Message.created_at.desc())
+        .order_by(models.Message.created_at.desc(), models.Message.id.desc())
         .first()
     )
+    if latest_msg is None:
+        raise HTTPException(
+            status_code=409,
+            detail="No se encontró la alerta activa que se debe cerrar",
+        )
 
-    topics = []
-    ports = []
-    ref_id = None
+    audience = (
+        db.query(models.MessageAudience)
+        .filter(models.MessageAudience.message_id == latest_msg.message_id)
+        .first()
+    )
+    if audience is None:
+        raise HTTPException(
+            status_code=409,
+            detail="No se puede verificar la audiencia de la alerta activa",
+        )
+    topics, ports, send_lan, send_fcm = _all_clear_channels(audience)
+    close_message_id = _all_clear_message_id(latest_msg.message_id)
+    existing_close = (
+        db.query(models.Message)
+        .filter(models.Message.message_id == close_message_id)
+        .first()
+    )
+    allow_existing_close = bool(
+        existing_close
+        and existing_close.message_type in {"ALL_CLEAR_PARTIAL", "ALL_CLEAR_FAILED"}
+    )
+    if existing_close and not allow_existing_close:
+        raise HTTPException(
+            status_code=409,
+            detail="El cierre de esta crisis ya fue procesado; no se emitió otra notificación",
+        )
 
-    if latest_msg:
-        ref_id = latest_msg.message_id
-        audience = db.query(models.MessageAudience).filter(models.MessageAudience.message_id == latest_msg.message_id).first()
-        if audience:
-            topics = audience.topics
-            ports = audience.lan_ports
-
-    if not topics:
-        topics = [settings.fcm_topic_students, settings.fcm_topic_staff, settings.fcm_topic_families]
-        ports = [settings.lan_port_estudiante, settings.lan_port_personal, settings.lan_port_familiar]
-
-    is_simulacro = latest_msg and ((latest_msg.category == "SIMULACRO") or ("SIMULACRO" in (latest_msg.title.upper() + latest_msg.body.upper())))
+    is_simulacro = (
+        latest_msg.category == "SIMULACRO"
+        or "SIMULACRO" in (latest_msg.title.upper() + latest_msg.body.upper())
+    )
 
     if is_simulacro:
         title = "🟣 SIMULACRO FINALIZADO"
@@ -2923,17 +3287,30 @@ def trigger_global_all_clear(
         "sender_name": "Mando Central",
         "sender_role": "Administración",
         "type": "ALL_CLEAR",
-        "reference_id": ref_id,
+        "reference_id": latest_msg.message_id,
         "priority": "normal"
     }
 
     result = _send_notification(
-        db, title, body, topics, True, True, ports,
-        event_id="ALL-CLEAR-GLOBAL-" + datetime.now().strftime("%Y%m%d%H%M"),
-        alert_metadata=alert_metadata
+        db,
+        title,
+        body,
+        topics,
+        send_lan,
+        send_fcm,
+        ports,
+        message_id=close_message_id,
+        alert_metadata=alert_metadata,
+        allow_existing_message=allow_existing_close,
+        persist_message_type="ALL_CLEAR_PENDING",
     )
+    _finalize_all_clear_message(db, close_message_id, result)
 
-    return api_response("success", "Cierre enviado a los sectores involucrados", result)
+    return api_response(
+        result.get("status", "error"),
+        "Cierre procesado para los sectores de la alerta activa",
+        result,
+    )
 
 
 def _is_crisis_active_now(db: Session) -> bool:
@@ -2953,7 +3330,7 @@ def _is_crisis_active_now(db: Session) -> bool:
             models.Message.category.in_(["EMERGENCY", "SIMULACRO"]),
             models.Message.message_type == "ALL_CLEAR"
         ))
-        .order_by(models.Message.created_at.desc())
+        .order_by(models.Message.created_at.desc(), models.Message.id.desc())
         .first()
     )
 
@@ -2970,12 +3347,15 @@ def _is_crisis_active_now(db: Session) -> bool:
 @app.get("/api/v1/dashboard/global-status")
 def get_global_status(
     date: str | None = None,
+    category: str | None = None,
+    message_id: str | None = None,
     db: Session = Depends(get_db),
     token: str = Depends(authenticate_web_admin),
 ) -> dict:
     """
     VISTA TÁCTICA GLOBAL: Retorna la última ubicación y estado conocido de cada usuario hoy.
-    Independiente de la alerta a la que respondieron.
+    Si se especifica categoría (ej: EMERGENCY) o message_id, o si hay una crisis activa,
+    prioriza y aisla las lecturas pertenecientes a la emergencia/simulacro.
     """
     try:
         if date:
@@ -2993,25 +3373,32 @@ def get_global_status(
         today_start = local_today_start.astimezone(timezone.utc)
         today_end = local_today_end.astimezone(timezone.utc)
 
-        # Subconsulta para obtener el ID de la confirmación más reciente por usuario
-        latest_conf_ids = (
+        crisis_active = _is_crisis_active_now(db)
+
+        conf_query = (
             db.query(func.max(models.ReadingConfirmation.id))
             .filter(models.ReadingConfirmation.timestamp >= today_start)
             .filter(models.ReadingConfirmation.timestamp < today_end)
-            .group_by(models.ReadingConfirmation.uid)
-            .scalar_subquery()
         )
 
-        # Consulta principal con JOIN a usuarios
+        if message_id:
+            conf_query = conf_query.filter(models.ReadingConfirmation.message_id == message_id)
+        elif category:
+            conf_query = conf_query.join(models.Message, models.Message.message_id == models.ReadingConfirmation.message_id).filter(models.Message.category == category.upper())
+
+        latest_conf_ids = conf_query.group_by(models.ReadingConfirmation.uid).scalar_subquery()
+
+        # Consulta principal con JOIN a usuarios y mensajes
         confirmations = (
-            db.query(models.ReadingConfirmation, models.User)
+            db.query(models.ReadingConfirmation, models.User, models.Message)
             .join(models.User, models.User.id == models.ReadingConfirmation.user_id)
+            .outerjoin(models.Message, models.Message.message_id == models.ReadingConfirmation.message_id)
             .filter(models.ReadingConfirmation.id.in_(latest_conf_ids))
             .all()
         )
 
         global_users = []
-        for conf, user in confirmations:
+        for conf, user, msg in confirmations:
             location_display = "N/A"
             if conf.location and "," in conf.location:
                 try:
@@ -3019,6 +3406,10 @@ def get_global_status(
                     analysis = LocationAnalysisService.analyze_position(db, lat, lon)
                     location_display = analysis["display"]
                 except: pass
+
+            msg_cat = (msg.category if msg else "OPERATIONAL") or "OPERATIONAL"
+            msg_title = (msg.title if msg else "Alerta General") or "Alerta General"
+            is_crisis_resp = msg_cat.upper() in ["EMERGENCY", "SIMULACRO"]
 
             global_users.append({
                 "dni": user.dni or "N/A",
@@ -3034,6 +3425,9 @@ def get_global_status(
                 "estudiantes_cargo": conf.estudiantes_cargo,
                 "battery": conf.battery, # v7.4
                 "is_gatillador": user.is_gatillador,
+                "alert_title": msg_title,
+                "alert_category": msg_cat.upper(),
+                "is_crisis_response": is_crisis_resp,
                 "age_minutes": int((utcnow() - conf.timestamp).total_seconds() / 60)
             })
 
@@ -3042,13 +3436,13 @@ def get_global_status(
             "Estado global obtenido",
             {
                 "date": local_today_start.date().isoformat(),
-                "crisis_active": _is_crisis_active_now(db),
+                "crisis_active": crisis_active,
                 "users": global_users
             }
         )
     except Exception as e:
         logger.exception("Error en vista global: %s", e)
-        raise HTTPException(status_code=500, detail="Error en vista global")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/v1/dashboard/today-readings")

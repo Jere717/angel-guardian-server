@@ -1,5 +1,9 @@
 import logging
+from logging.handlers import RotatingFileHandler
+import sys
 from typing import Optional
+
+from app.utils import get_user_data_dir
 
 
 class SimpleLogFormatter(logging.Formatter):
@@ -14,11 +18,26 @@ def configure_logging(level: int = logging.INFO, handler: Optional[logging.Handl
     root.setLevel(level)
 
     if handler is None:
-        logging.basicConfig(level=level, format="[%(levelname)s] %(message)s")
-        return
+        if getattr(sys, "frozen", False):
+            log_path = get_user_data_dir() / "logs" / "server.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(
+                log_path,
+                maxBytes=2_000_000,
+                backupCount=4,
+                encoding="utf-8",
+            )
+        else:
+            logging.basicConfig(level=level, format="[%(levelname)s] %(message)s")
+            return
 
     handler.setLevel(level)
-    handler.setFormatter(SimpleLogFormatter())
+    if isinstance(handler, RotatingFileHandler):
+        handler.setFormatter(
+            logging.Formatter("[%(asctime)s] [%(levelname)s] %(name)s: %(message)s")
+        )
+    else:
+        handler.setFormatter(SimpleLogFormatter())
 
-    if not any(isinstance(h, type(handler)) for h in root.handlers):
+    if not any(isinstance(existing, type(handler)) for existing in root.handlers):
         root.addHandler(handler)

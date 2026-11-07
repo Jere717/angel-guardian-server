@@ -4,6 +4,8 @@ import argparse
 import logging
 import os
 import threading
+import tkinter as tk
+from tkinter import messagebox
 from typing import Tuple
 
 import uvicorn
@@ -15,6 +17,25 @@ from app.utils import get_default_config_path, get_ip_local
 
 
 logger = logging.getLogger(__name__)
+
+
+def _load_gui_config_or_report(path: str):
+    try:
+        return load_config(path)
+    except RuntimeError as exc:
+        logger.critical("Configuración inválida: %s", exc)
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror(
+                "No se puede iniciar Ángel Guardián",
+                f"{exc}\n\nNo se iniciaron los servicios. Corrige la configuración y vuelve a abrir el programa.",
+                parent=root,
+            )
+            root.destroy()
+        except tk.TclError:
+            pass
+        raise SystemExit(2) from None
 
 
 def parse_args() -> argparse.Namespace:
@@ -36,13 +57,35 @@ def parse_args() -> argparse.Namespace:
 
 
 def _run_api(host: str, port: int) -> None:
-    uvicorn.run("app.main:app", host=host, port=port, reload=False)
+    uvicorn.run(
+        "app.main:app",
+        host=host,
+        port=port,
+        reload=False,
+        log_config=None,
+    )
 
 
 def _start_api_thread(host: str, port: int) -> Tuple[uvicorn.Server, threading.Thread]:
-    config = uvicorn.Config("app.main:app", host=host, port=port, log_level="info")
+    config = uvicorn.Config(
+        "app.main:app",
+        host=host,
+        port=port,
+        log_level="info",
+        log_config=None,
+    )
     server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
+
+    def run_server() -> None:
+        try:
+            server.run()
+        except Exception:
+            logger.exception(
+                "La API no pudo iniciar. Revisa la configuración, PostgreSQL y el registro "
+                "de errores; el panel no realizará despachos hasta que la API responda."
+            )
+
+    thread = threading.Thread(target=run_server, name="angel-guardian-api", daemon=True)
     thread.start()
     return server, thread
 
@@ -57,26 +100,40 @@ def _resolve_api_base_url(host: str, port: int) -> str:
 
 def main() -> None:
     args = parse_args()
-    configure_logging()
+    try:
+        configure_logging()
+    except OSError as exc:
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror(
+                "No se puede iniciar Ángel Guardián",
+                f"No se pudo crear el registro de diagnóstico ({type(exc).__name__}). "
+                "Comprueba los permisos de la carpeta de datos local del usuario.",
+                parent=root,
+            )
+            root.destroy()
+        except tk.TclError:
+            pass
+        raise SystemExit(2) from None
 
     run_gui_only = args.gui
     run_api_only = args.api
-    run_both = args.both or (not args.gui and not args.api)
 
     if run_api_only:
         _run_api(args.host, args.port)
         return
 
     if run_gui_only:
-        config = load_config(args.config)
+        config = _load_gui_config_or_report(args.config)
         run_gui(config, args.config, api_base_url=_resolve_api_base_url(args.host, args.port))
         return
 
     # GUI + API
+    config = _load_gui_config_or_report(args.config)
     logger.info("Iniciando API en http://%s:%s", args.host, args.port)
     server, thread = _start_api_thread(args.host, args.port)
 
-    config = load_config(args.config)
     run_gui(config, args.config, api_base_url=_resolve_api_base_url(args.host, args.port))
 
     logger.info("Cerrando API...")

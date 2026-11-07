@@ -30,9 +30,17 @@ class ActivationService:
             user = crud.get_user_by_dni(db, identifier)
 
         if not user:
-            return {"status": "error", "message": "Usuario no encontrado"}
+            return {
+                "status": "error",
+                "message": "Usuario no encontrado",
+                "retryable": is_remote_sync,
+            }
         if not user.active:
-            return {"status": "error", "message": "Cuenta inactiva"}
+            return {
+                "status": "error",
+                "message": "Cuenta inactiva",
+                "retryable": is_remote_sync,
+            }
 
         activation = crud.get_activation(db, user.id, code)
         if activation:
@@ -96,4 +104,4 @@ class ActivationService:
         except Exception as e:
             db.rollback()
             logger.exception("Error persistiendo dispositivo en local")
-            return {"status": "error", "message": str(e)}
+            return {"status": "error", "message": str(e), "retryable": True}

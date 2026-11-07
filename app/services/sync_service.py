@@ -10,16 +10,90 @@ La API expone 3 endpoints:
 """
 
 import logging
+import math
 import requests
 import time
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Optional
+from zoneinfo import ZoneInfo
 from sqlalchemy.orm import Session
 
 from app import crud, models
+from app.utils import parse_retry_after_seconds
 
 logger = logging.getLogger(__name__)
+ARGENTINA_TIMEZONE = ZoneInfo("America/Argentina/Buenos_Aires")
+MAX_SYNC_BACKOFF_SECONDS = 60
+MAX_SERVER_RETRY_AFTER_SECONDS = 86_400
+MAX_CONFIG_ERROR_BACKOFF_SECONDS = 300
+MIN_SYNC_POLL_INTERVAL_SECONDS = 15
+
+
+def _parse_confirmation_timestamp(value: str) -> datetime:
+    """Interpreta los DATETIME sin zona del hosting como hora argentina."""
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    timestamp = datetime.fromisoformat(raw)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=ARGENTINA_TIMEZONE)
+    return timestamp.astimezone(timezone.utc)
+
+
+def _retry_after_seconds(error: Exception) -> int | None:
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", {}) or {}
+    return parse_retry_after_seconds(headers.get("Retry-After"))
+
+
+def _retry_policy(
+    error: Exception,
+    failures: int,
+    interval_seconds: int,
+) -> tuple[int, str, str, int | None]:
+    response = getattr(error, "response", None)
+    status_code = getattr(response, "status_code", None)
+    retry_after = _retry_after_seconds(error)
+
+    if status_code == 429:
+        delay = min(
+            MAX_SERVER_RETRY_AFTER_SECONDS,
+            max(
+                MIN_SYNC_POLL_INTERVAL_SECONDS,
+                retry_after if retry_after is not None else MAX_CONFIG_ERROR_BACKOFF_SECONDS,
+            ),
+        )
+        return delay, "rate_limited", "rate_limited", status_code
+    if status_code == 503 and retry_after is not None:
+        delay = min(
+            MAX_SERVER_RETRY_AFTER_SECONDS,
+            max(MIN_SYNC_POLL_INTERVAL_SECONDS, retry_after),
+        )
+        return delay, "rate_limited", "temporarily_unavailable", status_code
+    if status_code in (401, 403, 404):
+        delay = min(
+            MAX_CONFIG_ERROR_BACKOFF_SECONDS,
+            interval_seconds * (2 ** min(failures, 10)),
+        )
+        return delay, "configuration_error", "authentication_or_endpoint", status_code
+    if isinstance(error, ValueError):
+        delay = min(
+            MAX_CONFIG_ERROR_BACKOFF_SECONDS,
+            interval_seconds * (2 ** min(failures, 10)),
+        )
+        return delay, "response_error", "invalid_response", status_code
+    if isinstance(error, requests.exceptions.RequestException):
+        delay = min(
+            MAX_SYNC_BACKOFF_SECONDS,
+            interval_seconds * (2 ** max(0, failures - 1)),
+        )
+        return delay, "degraded", "network_or_http", status_code
+    delay = min(
+        MAX_CONFIG_ERROR_BACKOFF_SECONDS,
+        interval_seconds * (2 ** min(failures, 10)),
+    )
+    return delay, "response_error", "invalid_response", status_code
 
 
 class SyncService:
@@ -34,9 +108,22 @@ class SyncService:
         """
         self.api_base_url = api_base_url.rstrip('/')
         self.api_key = api_key
-        self.interval_seconds = interval_seconds
+        self.interval_seconds = max(MIN_SYNC_POLL_INTERVAL_SECONDS, int(interval_seconds))
         self.session = requests.Session()
         self.running = False
+        self._stop_event = threading.Event()
+        self._health_lock = threading.Lock()
+        self._health = {
+            "state": "starting",
+            "last_attempt_at": None,
+            "last_success_at": None,
+            "consecutive_failures": 0,
+            "consecutive_local_failures": 0,
+            "retry_at_monotonic": None,
+            "last_error_category": None,
+            "last_error_code": None,
+        }
+        self._last_request_error: Exception | None = None
         
         # Headers con autenticación y User-Agent real para evitar bloqueos de hosting
         self.headers = {
@@ -62,6 +149,19 @@ class SyncService:
         self.endpoint_activations_acknowledge = f"{base}/activations/acknowledge"
         self.endpoint_alerts_pending = f"{base}/alerts/pending"
         self.endpoint_alerts_acknowledge = f"{base}/alerts/acknowledge"
+
+    def get_health_status(self) -> dict:
+        with self._health_lock:
+            health = dict(self._health)
+        retry_at = health.pop("retry_at_monotonic")
+        health["retry_in_seconds"] = (
+            max(0, math.ceil(retry_at - time.monotonic())) if retry_at is not None else 0
+        )
+        return health
+
+    def _update_health(self, **updates) -> None:
+        with self._health_lock:
+            self._health.update(updates)
 
     def _has_messages_today(self, db: Session) -> bool:
         db.expire_all()
@@ -93,82 +193,86 @@ class SyncService:
             if self._has_messages_today(db):
                 return
     
-    def get_pending_confirmations(self) -> List[Dict]:
-        """
-        GET /api/angel_guardian_v2/confirmations/pending
-        
-        Obtiene confirmaciones sin procesar.
-        
-        Returns:
-            Lista de confirmaciones:
-            [
-                {"id": "uuid", "dni": "44123456", "id_alerta": "ALERTA_001", 
-                 "timestamp": "2026-02-17T10:30:00Z", "metodo": "FCM"},
-                ...
-            ]
-        """
+    def get_pending_confirmations(self) -> Optional[List[Dict]]:
+        """Consulta confirmaciones de lectura pendientes en el hosting."""
         try:
-            logger.debug(f"[GET] {self.endpoint_pending}")
             response = requests.get(
                 self.endpoint_pending,
                 headers=self.headers,
-                timeout=(5.0, 15.0),
+                timeout=(2.0, 4.0),
                 verify=True
             )
             response.raise_for_status()
             data = response.json()
-            
             if not isinstance(data, list):
-                logger.warning("API retornó formato inválido (no es lista)")
-                return []
-            
-            logger.info(f"✅ Obtenidas {len(data)} confirmaciones pendientes")
+                raise ValueError("Formato inesperado en confirmaciones pendientes")
             return data
-            
-        except requests.exceptions.Timeout:
-            logger.warning("❌ Timeout conectando a API")
-            return []
-        except requests.exceptions.ConnectionError:
-            logger.warning("❌ No se puede conectar a API")
-            return []
+        except requests.exceptions.RequestException as e:
+            self._last_request_error = e
+            logger.warning(f"Consulta de confirmaciones a Nube PHP falló: {e}")
+            return None
         except Exception as e:
-            logger.warning(f"❌ Error GET pending: {str(e)}")
-            return []
+            self._last_request_error = e
+            logger.warning(f"Error GET pending confirmations: {e}")
+            return None
 
-    def get_pending_activations(self) -> List[Dict]:
+    def get_pending_activations(self) -> Optional[List[Dict]]:
         """Consulta activaciones híbridas pendientes en el hosting."""
         try:
             response = requests.get(
                 self.endpoint_activations_pending,
                 headers=self.headers,
-                timeout=(5.0, 15.0),
+                timeout=(2.0, 4.0),
                 verify=True
             )
             response.raise_for_status()
-            return response.json()
-        except requests.exceptions.RequestException:
-            logger.info("📡 Radar Nube: Sin conexión a Internet temporal (reintentando en el próximo ciclo...)")
-            return []
+            data = response.json()
+            if not isinstance(data, list):
+                raise ValueError("Formato inesperado en activaciones pendientes")
+            return data
+        except requests.exceptions.RequestException as e:
+            self._last_request_error = e
+            logger.warning(f"Consulta de activaciones a Nube PHP falló: {e}")
+            return None
         except Exception as e:
-            logger.warning(f"❌ Error GET activations: {str(e)}")
-            return []
+            self._last_request_error = e
+            logger.warning(f"Error GET activations: {e}")
+            return None
 
-    def get_pending_alerts(self) -> List[Dict]:
+    def get_pending_alerts(self) -> Optional[List[Dict]]:
         """Consulta alertas disparadas remotamente en el hosting."""
         try:
             response = requests.get(
                 self.endpoint_alerts_pending,
                 headers=self.headers,
-                timeout=(5.0, 15.0),
+                timeout=(2.0, 4.0),
                 verify=True
             )
             response.raise_for_status()
-            return response.json()
-        except requests.exceptions.RequestException:
-            return []
+            data = response.json()
+            if not isinstance(data, list):
+                raise ValueError("Formato inesperado en alertas pendientes")
+            return data
+        except requests.exceptions.RequestException as e:
+            self._last_request_error = e
+            logger.warning(f"Consulta de alertas a Nube PHP falló: {e}")
+            return None
         except Exception as e:
-            logger.warning(f"❌ Error GET alerts: {str(e)}")
-            return []
+            self._last_request_error = e
+            logger.warning(f"Error GET alerts: {e}")
+            return None
+
+    def get_remote_alert_by_id(self, message_id: str) -> Optional[Dict]:
+        """Consulta el título, cuerpo y categoría exactos de una alerta en la Nube PHP."""
+        try:
+            url = f"{self.endpoint_alerts_pending.replace('/pending', '/get')}?message_id={message_id}"
+            response = requests.get(url, headers=self.headers, timeout=(5.0, 10.0), verify=True)
+            if response.status_code == 200:
+                data = response.json()
+                return data.get("alert")
+        except Exception as e:
+            logger.warning(f"Error consultando detalle de alerta remota {message_id}: {e}")
+        return None
 
     def acknowledge_activations(self, activation_ids: List[str]) -> bool:
         """Marca activaciones como procesadas en el hosting."""
@@ -185,6 +289,7 @@ class SyncService:
             logger.info(f"✅ Acknowledge activaciones OK para IDs: {activation_ids}")
             return True
         except Exception as e:
+            self._last_request_error = e
             logger.warning(f"❌ Error acknowledge activations ({self.endpoint_activations_acknowledge}): {str(e)}")
             return False
 
@@ -192,9 +297,17 @@ class SyncService:
         """Marca alertas como sincronizadas en el hosting."""
         if not message_ids: return False
         try:
-            self.session.post(self.endpoint_alerts_acknowledge, json={"message_ids": message_ids}, headers=self.headers, timeout=15)
+            response = self.session.post(
+                self.endpoint_alerts_acknowledge,
+                json={"message_ids": message_ids},
+                headers=self.headers,
+                timeout=(2.0, 4.0),
+                verify=True,
+            )
+            response.raise_for_status()
             return True
         except Exception as e:
+            self._last_request_error = e
             logger.warning(f"❌ Error acknowledge alerts: {str(e)}")
             return False
 
@@ -234,6 +347,7 @@ class SyncService:
             return True
             
         except Exception as e:
+            self._last_request_error = e
             logger.warning(f"❌ Error acknowledge: {str(e)}")
             return False
     
@@ -330,12 +444,7 @@ class SyncService:
         try:
             # Parsear timestamp
             try:
-                if timestamp_str.endswith("Z"):
-                    timestamp = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
-                else:
-                    timestamp = datetime.fromisoformat(timestamp_str)
-                if timestamp.tzinfo is None:
-                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+                timestamp = _parse_confirmation_timestamp(timestamp_str)
             except ValueError as e:
                 logger.warning(f"Timestamp inválido '{timestamp_str}': {e}")
                 timestamp = datetime.now(timezone.utc)
@@ -348,7 +457,29 @@ class SyncService:
                 user = crud.get_user_by_dni(db, dni)
 
             user_id = user.id if user else None
-            
+
+            # Auto-recuperar el mensaje local consultando a la Nube PHP para que tenga título y mensaje exactos
+            msg_existing = db.query(models.Message).filter(models.Message.message_id == message_id).first()
+            if not msg_existing:
+                remote_info = self.get_remote_alert_by_id(message_id)
+                title_val = (remote_info.get("title") if remote_info else None) or "🔴 Alerta de Gatillador Móvil"
+                body_val = (remote_info.get("body") if remote_info else None) or "Alerta emitida externamente desde dispositivo Gatillador Móvil."
+                category_val = (remote_info.get("category") if remote_info else None) or "EMERGENCY"
+                type_val = remote_info.get("type") if remote_info else None
+
+                stub_msg = models.Message(
+                    message_id=message_id,
+                    title=title_val,
+                    body=body_val,
+                    category=category_val,
+                    message_type=type_val,
+                    source="GATILLADOR_MOBILE",
+                    created_at=timestamp
+                )
+                db.add(stub_msg)
+                db.commit()
+                logger.info(f"📥 Auto-recuperada alerta remota de gatillador '{title_val}' para vincular lecturas: {message_id}")
+
             # Crear confirmación
             confirmation = crud.create_reading_confirmation(
                 db=db,
@@ -399,34 +530,126 @@ class SyncService:
         """Retorna timestamp actual en ISO 8601"""
         return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
     
-    def sync_loop(self, db_factory: callable, poll_interval_seconds: int = 30, max_iterations: Optional[int] = None) -> None:
+    def sync_loop(
+        self,
+        db_factory: callable,
+        poll_interval_seconds: int = 30,
+        max_iterations: Optional[int] = None,
+    ) -> None:
         """
-        Bucle de sincronización.
-        Cada ciclo abre y cierra su propia sesión de BD para evitar conexiones muertas.
+        Sincroniza prioritariamente lecturas y aplica reintentos adaptativos.
         """
+        poll_interval_seconds = max(
+            MIN_SYNC_POLL_INTERVAL_SECONDS,
+            int(poll_interval_seconds),
+        )
         iteration = 0
-        idle_poll_interval_seconds = 3600
+        consecutive_failures = 0
+        consecutive_local_failures = 0
+        current_sleep = poll_interval_seconds
+
         while self.running:
             if max_iterations is not None and iteration >= max_iterations:
                 break
             
             iteration += 1
-            logger.info(f"📡 [Radar Nube] Ciclo #{iteration} - Buscando actividad en internet...")
+            self._last_request_error = None
+            self._update_health(
+                state="checking",
+                last_attempt_at=datetime.now(timezone.utc).isoformat(),
+                retry_at_monotonic=None,
+                last_error_category=None,
+                last_error_code=None,
+            )
 
-            # Abrimos sesión para esta iteración
-            db: Session = db_factory()
+            db: Session | None = None
             try:
+                # La sesión puede fallar antes de iniciar cualquier solicitud de red.
+                db = db_factory()
+                local_processing_failures = 0
+                # Las lecturas son prioritarias: se procesan antes que tareas administrativas.
+                confirmations = self.get_pending_confirmations()
+                if confirmations is None:
+                    raise requests.exceptions.ConnectionError(
+                        "Sin acceso a Nube PHP (confirmations)"
+                    )
+                elif confirmations:
+                    logger.info(
+                        "Recibidas %s confirmaciones de lectura desde la Nube PHP",
+                        len(confirmations),
+                    )
+                    processed_ids = []
+                    for conf in confirmations:
+                        dni = conf.get("dni")
+                        uid = conf.get("uid")
+                        message_id = conf.get("id_alerta")
+                        timestamp_str = conf.get("timestamp")
+                        method = conf.get("metodo", "HOSTING")
+                        status = conf.get("status")
+                        location = conf.get("location")
+                        sector = conf.get("sector")
+                        cargo = conf.get("estudiantes_cargo")
+                        battery = conf.get("battery")
+                        conf_id = conf.get("id")
+
+                        if not (dni or uid) or not message_id or not timestamp_str:
+                            logger.warning(
+                                "Confirmación de Nube PHP ignorada: faltan identificador, alerta o timestamp"
+                            )
+                            local_processing_failures += 1
+                            continue
+
+                        success, error = self.process_confirmation(
+                            db=db,
+                            dni=dni,
+                            message_id=message_id,
+                            timestamp_str=timestamp_str,
+                            communication_method=method,
+                            status=status,
+                            location=location,
+                            uid=uid,
+                            sector=sector,
+                            estudiantes_cargo=cargo,
+                            battery=battery,
+                        )
+                        if success and conf_id:
+                            processed_ids.append(conf_id)
+                        elif not success:
+                            local_processing_failures += 1
+
+                    if processed_ids and not self.acknowledge_confirmations(processed_ids):
+                        raise requests.exceptions.ConnectionError(
+                            "No se pudieron reconocer confirmaciones procesadas en Nube PHP"
+                        )
+                if local_processing_failures:
+                    raise RuntimeError(
+                        f"{local_processing_failures} confirmaciones no pudieron procesarse localmente"
+                    )
+
                 # --- 1. PROCESAR ACTIVACIONES HÍBRIDAS (Radar Siempre Activo) ---
                 activations = self.get_pending_activations()
-                if activations:
+                activation_retry_needed = False
+                if activations is None:
+                    raise requests.exceptions.ConnectionError("Sin acceso a Nube PHP (activations)")
+                elif activations:
                     logger.info(f"📡 Radar Nube: Detectadas {len(activations)} solicitudes de activación pendientes.")
                     from app.services.activation_service import ActivationService
                     processed_act_ids = []
                     for act in activations:
                         identifier = act.get('uid') or act.get('dni')
+                        activation_id = act.get("id")
                         if not identifier:
                             logger.warning("❌ Activación ignorada: falta UID y DNI en la solicitud.")
-                            processed_act_ids.append(act['id'])
+                            if activation_id:
+                                processed_act_ids.append(activation_id)
+                            else:
+                                activation_retry_needed = True
+                            continue
+                        if not activation_id:
+                            logger.warning(
+                                "Activación remota ignorada: falta identificador de solicitud."
+                            )
+                            activation_retry_needed = True
                             continue
 
                         logger.info(f"⏳ Procesando activación local para ID: {identifier}...")
@@ -434,22 +657,32 @@ class SyncService:
                             db, identifier, act['code'], act['device_uuid'], act['fcm_token'], act['role'], is_remote_sync=True
                         )
 
-                        if res['status'] == 'success':
-                            processed_act_ids.append(act['id'])
+                        if res.get("status") == "success":
+                            processed_act_ids.append(activation_id)
                             logger.info(f"✅ ÉXITO: Dispositivo vinculado localmente para {identifier}.")
+                        elif res.get("retryable"):
+                            activation_retry_needed = True
+                            logger.warning(
+                                "Activación remota %s queda pendiente para reintento: %s",
+                                activation_id,
+                                res.get("message", "error local"),
+                            )
                         else:
                             logger.warning(f"❌ FALLO local para {identifier}: {res.get('message')}")
-                            # Si el error es 'Código ya utilizado' o 'Usuario no encontrado',
-                            # lo marcamos como procesado para no trabar el radar.
-                            processed_act_ids.append(act['id'])
+                            processed_act_ids.append(activation_id)
 
                     if processed_act_ids:
                         logger.info(f"📤 Notificando a la nube el procesamiento de {len(processed_act_ids)} registros...")
-                        self.acknowledge_activations(processed_act_ids)
+                        if not self.acknowledge_activations(processed_act_ids):
+                            raise requests.exceptions.ConnectionError(
+                                "No se pudieron reconocer activaciones procesadas en Nube PHP"
+                            )
 
-                # --- 1.5 PROCESAR ALERTAS REMOTAS (Sincronización Bidireccional) ---
+                # --- 1.5 PROCESAR ALERTAS REMOTAS (Sincronización Bidireccional de Gatilladores) ---
                 remote_alerts = self.get_pending_alerts()
-                if remote_alerts:
+                if remote_alerts is None:
+                    raise requests.exceptions.ConnectionError("Sin acceso a Nube PHP (alerts)")
+                elif remote_alerts:
                     synced_alert_ids = []
                     for ra in remote_alerts:
                         msg_id = ra.get('message_id')
@@ -465,47 +698,20 @@ class SyncService:
                                 body=ra.get('body', ''),
                                 category=ra.get('category', 'EMERGENCY'),
                                 message_type=ra.get('type'),
-                                source='CLOUD_RELAY',
+                                source='GATILLADOR_MOBILE',
                                 created_at=datetime.fromisoformat(ra.get('created_at').replace('Z', '+00:00')) if ra.get('created_at') else datetime.now(timezone.utc)
                             )
                             db.add(new_msg)
-                            logger.info(f"📥 Sincronizada alerta remota: {msg_id}")
+                            logger.info(f"📥 Sincronizada alerta remota de gatillador: {msg_id}")
 
                         synced_alert_ids.append(msg_id)
 
                     if synced_alert_ids:
                         db.commit()
-                        self.acknowledge_alerts(synced_alert_ids)
-
-                # --- 2. PROCESAR CONFIRMACIONES DE LECTURA (Aquí sí ahorramos energía) ---
-                if self._has_messages_today(db):
-                    # Solo preguntamos por confirmaciones si hay alertas reales hoy
-                    confirmations = self.get_pending_confirmations()
-                    if confirmations:
-                        logger.info(f"Recibidas {len(confirmations)} confirmaciones")
-                        processed_ids = []
-                        for conf in confirmations:
-                            dni = conf.get("dni"); uid = conf.get("uid"); message_id = conf.get("id_alerta")
-                            timestamp_str = conf.get("timestamp"); method = conf.get("metodo", "HOSTING")
-                            status = conf.get("status"); location = conf.get("location")
-                            sector = conf.get("sector"); cargo = conf.get("estudiantes_cargo")
-                            battery = conf.get("battery") # v7.4
-                            conf_id = conf.get("id")
-
-                            if not (dni or uid) or not message_id or not timestamp_str: continue
-
-                            success, error = self.process_confirmation(
-                                db=db, dni=dni, message_id=message_id,
-                                timestamp_str=timestamp_str, communication_method=method,
-                                status=status, location=location, uid=uid,
-                                sector=sector, estudiantes_cargo=cargo,
-                                battery=battery # v7.4
+                        if not self.acknowledge_alerts(synced_alert_ids):
+                            raise requests.exceptions.ConnectionError(
+                                "No se pudieron reconocer alertas sincronizadas en Nube PHP"
                             )
-                            if success and conf_id: processed_ids.append(conf_id)
-                        
-                        if processed_ids: self.acknowledge_confirmations(processed_ids)
-                else:
-                    logger.debug("Sin alertas hoy; saltando radar de confirmaciones para ahorrar.")
 
                 # Limpiar confirmaciones antiguas (cada 100 iteraciones)
                 if iteration % 100 == 0:
@@ -516,21 +722,88 @@ class SyncService:
                     except Exception as e:
                         logger.warning(f"Error limpiando confirmaciones: {e}")
 
+                if activation_retry_needed:
+                    raise RuntimeError(
+                        "Hay activaciones remotas pendientes de procesamiento local"
+                    )
+
             except KeyboardInterrupt:
                 logger.info("Sync loop interrumpido")
                 break
-            except Exception as e:
-                logger.exception(f"Error en sync loop: {e}")
+            except requests.exceptions.RequestException as loop_error:
+                e = self._last_request_error or loop_error
+                consecutive_failures += 1
+                current_sleep, state, category, status_code = _retry_policy(
+                    e,
+                    consecutive_failures,
+                    poll_interval_seconds,
+                )
+                retry_at = time.monotonic() + current_sleep
+                self._update_health(
+                    state=state,
+                    consecutive_failures=consecutive_failures,
+                    retry_at_monotonic=retry_at,
+                    last_error_category=category,
+                    last_error_code=status_code,
+                )
+                logger.warning(
+                    "Sincronización Nube PHP en estado %s (%s%s); reintento en %ss "
+                    "(fallos consecutivos: %s)",
+                    state,
+                    type(e).__name__,
+                    f", HTTP {status_code}" if status_code else "",
+                    current_sleep,
+                    consecutive_failures,
+                )
+            except Exception:
+                consecutive_local_failures += 1
+                current_sleep = min(
+                    MAX_CONFIG_ERROR_BACKOFF_SECONDS,
+                    poll_interval_seconds
+                    * (2 ** min(consecutive_local_failures - 1, 10)),
+                )
+                self._update_health(
+                    state="local_error",
+                    consecutive_local_failures=consecutive_local_failures,
+                    retry_at_monotonic=time.monotonic() + current_sleep,
+                    last_error_category="local_processing",
+                )
+                logger.exception(
+                    "Error local en el ciclo de sincronización; "
+                    "se reintentará en %ss (fallos locales consecutivos: %s)",
+                    current_sleep,
+                    consecutive_local_failures,
+                )
+            else:
+                consecutive_failures = 0
+                consecutive_local_failures = 0
+                current_sleep = poll_interval_seconds
+                self._update_health(
+                    state="connected",
+                    last_success_at=datetime.now(timezone.utc).isoformat(),
+                    consecutive_failures=0,
+                    consecutive_local_failures=0,
+                    retry_at_monotonic=None,
+                    last_error_category=None,
+                    last_error_code=None,
+                )
             finally:
-                db.close() # Cerramos sesión siempre al final del ciclo
+                if db is not None:
+                    try:
+                        db.close()
+                    except Exception:
+                        logger.exception("No se pudo cerrar la sesión de sincronización")
 
-            time.sleep(poll_interval_seconds)
+            if self._stop_event.wait(current_sleep):
+                break
     
     def start(self, db_factory: callable, interval_seconds: int = 30):
         """
         Inicia el servicio en un thread daemon.
         """
         self.running = True
+        self._stop_event.clear()
+        interval_seconds = max(MIN_SYNC_POLL_INTERVAL_SECONDS, int(interval_seconds))
         thread = threading.Thread(
             target=self.sync_loop,
             args=(db_factory, interval_seconds),
@@ -543,4 +816,6 @@ class SyncService:
     def stop(self):
         """Detiene el servicio"""
         self.running = False
+        self._stop_event.set()
+        self._update_health(state="stopped", retry_at_monotonic=None)
         logger.info("⏹️  Servicio detenido")

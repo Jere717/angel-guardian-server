@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import logging
 import queue
-import shutil
 import socket
 import threading
 import tkinter as tk
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -18,41 +19,187 @@ from app.dispatcher import dispatch_alert
 from app.logging_utils import configure_logging
 from app.models import AlertPayload, generate_event_id
 from app.services.fcm import FcmSender
+from app.ui.icons import create_icon, set_icon_color
+from app.ui.system_tray import SystemTray
 from app.ui.theme import apply_theme
 from app.utils import resolve_broadcast_address_with_source, get_ip_local
 
 TITLE_LIMIT = 38
 MESSAGE_BODY_LIMIT = 500
 SCHEDULE_MAX_ITEMS = 30
-SCHEDULE_AUTO_REFRESH_SECONDS = 20
+SCHEDULE_AUTO_REFRESH_SECONDS = 10
 READINGS_REFRESH_ACTIVE_SECONDS = 20
 READINGS_REFRESH_IDLE_SECONDS = 300
-OPERATIONAL_DAILY_LIMIT = 9
+OPERATIONAL_DAILY_LIMIT = 20
 OPERATIONAL_LIMIT_MESSAGE = "Límite diario de avisos operativos alcanzado"
 OPERATIONAL_LIMIT_PREFIX = "Límite alcanzado para"
+ARGENTINA_TIMEZONE = ZoneInfo("America/Argentina/Buenos_Aires")
+
+logger = logging.getLogger(__name__)
+
+
+def _normalize_dispatch_outcome(
+    result: object, *, send_lan: bool, send_fcm: bool
+) -> dict[str, Any]:
+    if not isinstance(result, dict):
+        return {
+            "status": "error",
+            "channels": {},
+            "detail": "La respuesta del despacho no tiene un formato válido.",
+        }
+
+    data = result.get("data")
+    if not isinstance(data, dict):
+        data = result
+
+    channel_results: dict[str, object] = {}
+    if send_lan:
+        channel_results["LAN"] = data.get("lan")
+    if send_fcm:
+        channel_results["FCM"] = data.get("fcm")
+
+    channels: dict[str, dict[str, str]] = {}
+    for channel, channel_result in channel_results.items():
+        if isinstance(channel_result, dict):
+            raw_status = str(channel_result.get("status") or "").lower()
+            detail = str(channel_result.get("detail") or "")
+        elif isinstance(channel_result, str):
+            normalized = channel_result.strip().lower()
+            raw_status = (
+                "success"
+                if normalized == "success"
+                else "error"
+                if normalized.startswith("error") or normalized == "no disponible"
+                else "skipped"
+            )
+            detail = channel_result
+        else:
+            raw_status = "error"
+            detail = "El canal no devolvió un resultado."
+
+        if raw_status not in {"success", "partial", "error"}:
+            raw_status = "error"
+            detail = detail or "El canal solicitado no confirmó el despacho."
+        channels[channel] = {"status": raw_status, "detail": detail}
+
+    api_status = str(result.get("status") or "").lower()
+    statuses = [channel["status"] for channel in channels.values()]
+    has_success = any(status in {"success", "partial"} for status in statuses)
+    has_error = any(status in {"error", "partial"} for status in statuses)
+    if api_status == "error" or not statuses or not has_success:
+        status = "error"
+    elif api_status == "partial" or has_error:
+        status = "partial"
+    else:
+        status = "success"
+
+    detail = str(result.get("message") or result.get("detail") or "")
+    return {
+        "status": status,
+        "channels": channels,
+        "message_id": data.get("message_id") or result.get("message_id"),
+        "detail": detail,
+    }
+
+
+def _dashboard_error_action(resource: str, error_type: str) -> str:
+    if error_type in {"ConnectionRefusedError", "NewConnectionError"}:
+        return (
+            f"{resource}: conexión rechazada. Confirma que la API esté iniciada, "
+            "que host/puerto configurados coincidan y que el Firewall permita el acceso."
+        )
+    if error_type in {"TimeoutError", "ConnectTimeout", "ReadTimeout", "Timeout"}:
+        return (
+            f"{resource}: tiempo de espera agotado. Comprueba red, carga del servidor "
+            "y reglas de Firewall; vuelve a consultar antes de repetir una escritura."
+        )
+    if error_type in {"HTTPError", "HTTPException"}:
+        return (
+            f"{resource}: la API rechazó la consulta. Revisa credenciales, permisos "
+            "y compatibilidad de rutas entre versiones."
+        )
+    if error_type in {"URLError", "ConnectionError", "NameResolutionError"}:
+        return (
+            f"{resource}: no se pudo resolver o alcanzar el servidor. Revisa URL, DNS, "
+            "conectividad y Firewall."
+        )
+    if "Formato" in error_type or "respuesta" in error_type.lower():
+        return (
+            f"{resource}: respuesta inesperada. Confirma que la URL apunta a la API Ángel "
+            "Guardián y que cliente y servidor sean compatibles."
+        )
+    return (
+        f"{resource}: consulta no disponible ({error_type}). Revisa el registro del servidor "
+        "y vuelve a comprobar el estado."
+    )
+
+
+def _hosting_sync_action(health: dict) -> str:
+    state = health.get("state")
+    status_code = health.get("last_error_code")
+    category = health.get("last_error_category")
+    if state == "configuration_error" or status_code in {401, 403, 404}:
+        return (
+            "Solución: verificar HOSTING_BASE_URL, la ruta /api/angel_guardian_v2 "
+            "y que HOSTING_API_KEY coincida con la clave del hosting."
+        )
+    if state == "rate_limited" or status_code == 429:
+        return (
+            "Solución: no fuerces reintentos; respeta la espera indicada y revisa "
+            "los límites del hosting."
+        )
+    if state == "degraded":
+        return (
+            "Solución: comprobar Internet, DNS, certificado HTTPS y Firewall. "
+            "Las tareas no confirmadas se conservan para reintento automático."
+        )
+    if state == "response_error" or category == "invalid_response":
+        return (
+            "Solución: comprobar que la URL responda JSON con el contrato esperado "
+            "y que la API PHP esté actualizada."
+        )
+    if state == "local_error" or category == "local_processing":
+        return (
+            "Solución: revisar el registro local y PostgreSQL. Los elementos no "
+            "procesados no deben marcarse como confirmados."
+        )
+    if state in {"worker_stopped", "stopped"}:
+        return "Solución: revisar el registro de inicio y reiniciar el servidor de forma controlada."
+    if state == "disabled":
+        return "La sincronización está desactivada en configuración; habilítala si es necesaria."
+    return ""
 
 
 class TkLogHandler(logging.Handler):
     def __init__(self, text_widget: tk.Text) -> None:
         super().__init__()
         self.text_widget = text_widget
-        self._queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._queue: queue.Queue[str] = queue.Queue(maxsize=5000)
         self._closed = False
         self._poll_ms = 100
+        self._after_id: str | None = None
+        self._dropped_count = 0
+        self._drop_lock = threading.Lock()
         self._schedule_drain()
 
     def emit(self, record: logging.LogRecord) -> None:
-        msg = self.format(record)
         if self._closed:
             return
-        self._queue.put(msg)
+        try:
+            self._queue.put_nowait(self.format(record))
+        except queue.Full:
+            with self._drop_lock:
+                self._dropped_count += 1
 
-    def _append(self, msg: str) -> None:
+    def _append_batch(self, messages: list[str]) -> None:
         try:
             if not self.text_widget.winfo_exists():
                 return
             self.text_widget.configure(state="normal")
-            self.text_widget.insert("end", msg + "\n")
+            self.text_widget.insert("end", "\n".join(messages) + "\n")
+            line_count = int(self.text_widget.index("end-1c").split(".")[0])
+            if line_count > 5000:
+                self.text_widget.delete("1.0", f"{line_count - 5000}.0")
             self.text_widget.configure(state="disabled")
             self.text_widget.see("end")
         except tk.TclError:
@@ -62,11 +209,12 @@ class TkLogHandler(logging.Handler):
         if self._closed:
             return
         try:
-            self.text_widget.after(self._poll_ms, self._drain)
+            self._after_id = self.text_widget.after(self._poll_ms, self._drain)
         except (tk.TclError, RuntimeError):
             self._closed = True
 
     def _drain(self) -> None:
+        self._after_id = None
         if self._closed:
             return
         try:
@@ -76,13 +224,30 @@ class TkLogHandler(logging.Handler):
         except tk.TclError:
             self._closed = True
             return
-        while True:
+        messages = []
+        for _ in range(300):
             try:
-                msg = self._queue.get_nowait()
+                messages.append(self._queue.get_nowait())
             except queue.Empty:
                 break
-            self._append(msg)
+        with self._drop_lock:
+            dropped = self._dropped_count
+            self._dropped_count = 0
+        if dropped:
+            messages.insert(0, f"[WARNING] Se descartaron {dropped} registros por saturación de la cola de interfaz.")
+        if messages:
+            self._append_batch(messages)
         self._schedule_drain()
+
+    def close(self) -> None:
+        self._closed = True
+        if self._after_id:
+            try:
+                self.text_widget.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+        super().close()
 
 
 class AlertGui:
@@ -101,8 +266,18 @@ class AlertGui:
         self._init_vars()
         self._build_styles()
         self._build_layout()
+        self._start_ui_result_pump()
         self._apply_initial_config()
         self._configure_logging()
+        self._dashboard_ready = True
+        self._refresh_readings_data()
+        self._system_tray = SystemTray(
+            self.root,
+            on_open=self._restore_from_tray,
+            on_compose_alert=self._open_alert_composer_from_tray,
+            on_exit=self._confirm_exit_from_tray,
+        )
+        self.root.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
 
     def _apply_initial_config(self) -> None:
         self._set_event_id(generate_event_id(), auto=True)
@@ -121,7 +296,8 @@ class AlertGui:
         self.sender_role_var.set("Administración")
         self.enable_lan_var.set(self.config.enable_lan)
         self.enable_fcm_var.set(self.config.enable_fcm)
-        self.use_default_title_var.set(True)
+        use_def = getattr(self.config, "use_default_title", True)
+        self.use_default_title_var.set(use_def)
 
         self.message_text.delete("1.0", "end")
         self.message_text.insert("1.0", self.config.default_message)
@@ -163,15 +339,17 @@ class AlertGui:
         self.show_test_messages_var = tk.BooleanVar(value=False)
         self.low_resource_var = tk.BooleanVar(value=bool(getattr(self.config, "low_resource_mode", False)))
         self.use_default_title_var = tk.BooleanVar(value=True)
-        self.cloud_schedule_var = tk.BooleanVar(value=True)
+        self.schedule_dispatch_mode_var = tk.StringVar(value="local")
         self.schedule_date_var = tk.StringVar()
         self.schedule_time_var = tk.StringVar()
         self.schedule_filter_var = tk.StringVar(value="todos")
+        self._alert_mode = "immediate"
         self._title_updating = False
         self._event_id_auto = True
         self._event_id_updating = False
         self._topic_entries = []
         self._lan_port_entries = []
+        self._role_send_controls = []
         self._payload_bytes_label = None
         self._limit_hint_label = None
         self._suppress_text_events = False
@@ -179,10 +357,18 @@ class AlertGui:
         self._last_message = ""
         self._schedule_tree = None
         self._schedule_scrollbar = None
+        self._schedule_trees: list[ttk.Treeview] = []
+        self._schedule_scrollbars: list[ttk.Scrollbar] = []
+        self._schedule_summary_vars: list[tk.StringVar] = []
+        self._schedule_future_texts: list[tk.Text] = []
         self._schedule_refresh_job = None
+        self._dashboard_refresh_job = None
+        self._dashboard_request_in_flight = False
+        self._dashboard_ready = False
         self._category_buttons = {}
         self._operational_credits_label = None
         self._operational_credits_remaining: int | None = None
+        self._operational_credits_limit = OPERATIONAL_DAILY_LIMIT
         self._action_buttons: list[ttk.Button] = []
         self._action_in_progress = False
         self._mouse_down = False
@@ -200,13 +386,158 @@ class AlertGui:
         self._fcm_available = True
         self._user_totals_cache: dict[str, int] | None = None
         self._user_totals_cache_at: float | None = None
+        self._ui_result_queue: queue.Queue[tuple[str, Any, Exception | None, Callable[[Any], None] | None, Callable[[Exception], None] | None]] = queue.Queue()
+        self._ui_result_job: str | None = None
+        self._closing = False
+        self._readings_request_in_flight = False
+        self._readings_request_generation = 0
+        self._forensic_request_in_flight = False
+        self._forensic_request_generation = 0
+        self._schedules_request_in_flight = False
+        self._schedules_refresh_pending = False
+        self._credits_request_in_flight = False
+        self._credits_request_generation = 0
+        self._log_handler: TkLogHandler | None = None
+
+    def _start_ui_result_pump(self) -> None:
+        self._schedule_ui_result_drain()
+
+    def _schedule_ui_result_drain(self) -> None:
+        if self._closing:
+            return
+        try:
+            self._ui_result_job = self.root.after(50, self._drain_ui_results)
+        except tk.TclError:
+            self._ui_result_job = None
+
+    def _drain_ui_results(self) -> None:
+        self._ui_result_job = None
+        if self._closing:
+            return
+
+        for _ in range(100):
+            try:
+                label, result, error, on_success, on_error = self._ui_result_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            try:
+                if error is not None:
+                    if on_error is not None:
+                        on_error(error)
+                    else:
+                        logging.getLogger(__name__).error(
+                            "%s fallo (%s)", label, type(error).__name__
+                        )
+                elif on_success is not None:
+                    on_success(result)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Error aplicando resultado de tarea: %s", label
+                )
+
+        self._schedule_ui_result_drain()
+
+    def _submit_ui_task(
+        self,
+        label: str,
+        worker: Callable[[], Any],
+        *,
+        on_success: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> bool:
+        if self._closing:
+            return False
+
+        def run() -> None:
+            try:
+                result = worker()
+            except Exception as exc:
+                error = exc
+                result = None
+            else:
+                error = None
+            if not self._closing:
+                self._ui_result_queue.put((label, result, error, on_success, on_error))
+
+        threading.Thread(target=run, name=f"gui-{label[:24]}", daemon=True).start()
+        return True
+
+    def _on_close(self) -> None:
+        self._closing = True
+        self._system_tray.stop()
+        self._stop_schedule_auto_refresh()
+        self._stop_dashboard_auto_refresh()
+        self._stop_readings_auto_refresh()
+        if self._ui_result_job:
+            try:
+                self.root.after_cancel(self._ui_result_job)
+            except tk.TclError:
+                pass
+            self._ui_result_job = None
+        if self._log_handler is not None:
+            logging.getLogger().removeHandler(self._log_handler)
+            self._log_handler.close()
+            self._log_handler = None
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def _restore_from_tray(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            logger.debug("No se pudo restaurar la ventana desde la bandeja.")
+
+    def _hide_to_tray(self) -> None:
+        if self._system_tray.available:
+            try:
+                self.root.withdraw()
+            except tk.TclError:
+                self._on_close()
+            return
+        self._on_close()
+
+    def _open_alert_composer_from_tray(self) -> None:
+        self._restore_from_tray()
+        if not self._closing:
+            self.root.after(100, lambda: self._show_view("send"))
+
+    def _confirm_exit_from_tray(self) -> None:
+        if self._closing:
+            return
+        confirmed = messagebox.askyesno(
+            "Cerrar servidor",
+            "¿Salir y detener la API y sus tareas programadas?\n\n"
+            "No se enviarán alertas después de cerrar el servidor.",
+            parent=self.root,
+        )
+        if confirmed:
+            self._on_close()
 
     def _build_styles(self) -> None:
-        self.root.title("Angel Guardian - Servidor de Alertas")
-        try:
-            self.root.minsize(420, 580)
-        except Exception:
-            pass
+        self.root.title("Ángel Guardián · Centro de Operaciones")
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        available_width = max(1, screen_width - 40)
+        available_height = max(1, screen_height - 80)
+        window_width = min(
+            available_width,
+            max(min(1180, available_width), int(screen_width * 0.92)),
+        )
+        window_height = min(
+            available_height,
+            max(min(760, available_height), int(screen_height * 0.88)),
+        )
+        x = max(0, (screen_width - window_width) // 2)
+        y = max(0, (screen_height - window_height) // 2)
+        self.root.minsize(min(900, window_width), min(650, window_height))
+        self.root.geometry(f"{window_width}x{window_height}+{x}+{y}")
         style = ttk.Style()
         self.colors, self.fonts = apply_theme(style, self.root)
         self.root.configure(background=self.colors["bg"])
@@ -215,7 +546,13 @@ class AlertGui:
         main_container = ttk.Frame(self.root, style="Main.TFrame")
         main_container.pack(fill="both", expand=True)
 
-        header = tk.Canvas(main_container, height=70, highlightthickness=0, bg=self.colors["bg"])
+        header = tk.Canvas(
+            main_container,
+            height=82,
+            highlightthickness=0,
+            bg=self.colors["header_start"],
+            bd=0,
+        )
         header.pack(fill="x")
         header.bind("<Configure>", self._draw_header)
         self.header = header
@@ -227,12 +564,13 @@ class AlertGui:
         self._views = {}
         self._view_canvases = {} # v8.2.1 Fix: Inicialización faltante
         self._nav_buttons = {}
+        self._nav_icons = {}
         self._current_view = None
 
-        # BARRA LATERAL (v8.2)
-        nav = ttk.Frame(body_container, width=200, padding=(10, 20), style="Nav.TFrame")
+        nav = ttk.Frame(body_container, width=218, padding=(8, 12), style="Nav.TFrame")
         nav.pack(side="left", fill="y")
         nav.pack_propagate(False)
+        self._nav_frame = nav
         self._build_navbar(nav)
 
         # ÁREA DE CONTENIDO
@@ -243,17 +581,13 @@ class AlertGui:
         self._view_stack = view_stack
 
         # --- INICIALIZACIÓN DE VISTAS ---
-        home_view = self._create_view("home", scrollable=False, padding=18)
+        home_view = self._create_view("home", scrollable=True, padding=18)
         self._build_home_view(home_view)
-
-        send_view = self._create_view("send", scrollable=True, padding=18)
-        self._build_send_view(send_view)
+        self._views["send"] = self._views["home"]
+        self._views["readings"] = self._views["home"]
 
         schedule_view = self._create_view("schedule", scrollable=True, padding=18)
         self._build_schedule_view(schedule_view)
-
-        readings_view = self._create_view("readings", scrollable=True, padding=18)
-        self._build_readings_view(readings_view)
 
         config_view = self._create_view("config", scrollable=True, padding=18)
         self._build_config_view(config_view)
@@ -271,51 +605,122 @@ class AlertGui:
         self._bind_mousewheel()
 
         # Barra de estado inferior
-        status = ttk.Frame(main_container, padding=(18, 8), style="Main.TFrame")
+        status = ttk.Frame(main_container, padding=(18, 7), style="Main.TFrame")
         status.pack(fill="x")
-        ttk.Label(status, text="SERVIDOR ÁNGEL: OPERATIVO", style="Status.TLabel").pack(side="left")
+        ttk.Label(status, text="ÁNGEL GUARDIÁN · CENTRO DE OPERACIONES", style="Status.TLabel").pack(side="left")
         ttk.Label(status, text=f"v{self.config.version or '8.2'}", style="Status.TLabel").pack(side="right")
+        self._draw_header()
+
+    def _build_page_heading(
+        self, frame: ttk.Frame, eyebrow: str, title: str, subtitle: str
+    ) -> None:
+        heading = ttk.Frame(frame, style="Main.TFrame")
+        heading.pack(fill="x", pady=(0, 14))
+        ttk.Label(heading, text=eyebrow.upper(), style="PageEyebrow.TLabel").pack(anchor="w")
+        ttk.Label(heading, text=title, style="PageTitle.TLabel").pack(anchor="w", pady=(2, 1))
+        ttk.Label(heading, text=subtitle, style="PageMuted.TLabel").pack(anchor="w")
 
     def _build_navbar(self, frame: ttk.Frame) -> None:
-        nav_items = [
-            ("home", "Inicio"),
-            ("send", "Alertas"),
-            ("schedule", "Programados"),
-            ("readings", "Lecturas"),
-            ("audit", "Peritaje"),
-            ("maps", "Mapas"),
-            ("config", "Configuración"),
-            ("activity", "Actividad"),
+        nav_groups = [
+            (
+                "OPERACIONES",
+                [
+                    ("home", "home", "Centro de operaciones"),
+                    ("send", "alert", "Centro de despacho"),
+                    ("schedule_create", "calendar", "Programar alerta"),
+                    ("schedule", "schedule", "Programaciones y seguimiento"),
+                ],
+            ),
+            (
+                "SUPERVISIÓN",
+                [
+                    ("readings", "check", "Confirmaciones"),
+                    ("audit", "audit", "Auditoría"),
+                    ("maps", "map", "Situación geográfica"),
+                ],
+            ),
+            (
+                "ADMINISTRACIÓN",
+                [
+                    ("config", "settings", "Configuración"),
+                    ("activity", "activity", "Actividad e incidencias"),
+                ],
+            ),
         ]
-        for idx, (key, label) in enumerate(nav_items):
-            btn = ttk.Button(
-                frame,
-                text=label,
-                style="Nav.TButton",
-                command=lambda k=key: self._show_view(k),
+        for group, items in nav_groups:
+            ttk.Label(frame, text=group, style="NavSection.TLabel").pack(
+                side="top", anchor="w", fill="x", padx=8, pady=(10, 4)
             )
-            btn.pack(side="top", fill="x", pady=2)
-            self._nav_buttons[key] = btn
+            for key, icon_name, label in items:
+                row = ttk.Frame(frame, style="Nav.TFrame")
+                row.pack(side="top", fill="x", pady=2)
+                icon = create_icon(
+                    row,
+                    icon_name,
+                    self.colors["nav_inactive_fg"],
+                    size=18,
+                    background=self.colors["nav_bg"],
+                )
+                icon.pack(side="left", padx=(8, 3))
+                btn = ttk.Button(
+                    row,
+                    text=label,
+                    style="Nav.TButton",
+                    command=lambda k=key: self._show_view(k),
+                )
+                btn.pack(side="left", fill="x", expand=True)
+                icon.bind("<Button-1>", lambda _event, k=key: self._show_view(k))
+                self._nav_buttons[key] = btn
+                self._nav_icons[key] = icon
 
     def _show_view(self, key: str) -> None:
-        view = self._views.get(key)
+        view_key = "home" if key in {"send", "schedule_create", "readings"} else key
+        view = self._views.get(view_key)
         if not view:
             return
         view.tkraise()
-        self._current_view = key
-        self._scroll_canvas = self._view_canvases.get(key)
-        for view_key, button in self._nav_buttons.items():
-            style = "NavActive.TButton" if view_key == key else "Nav.TButton"
+        self._current_view = view_key
+        self._active_nav_key = key
+        self._scroll_canvas = self._view_canvases.get(view_key)
+        for nav_key, button in self._nav_buttons.items():
+            style = "NavActive.TButton" if nav_key == key else "Nav.TButton"
             button.configure(style=style)
-        if key == "schedule":
+            icon_color = self.colors["nav_active_fg"] if nav_key == key else self.colors["nav_inactive_fg"]
+            set_icon_color(self._nav_icons[nav_key], icon_color)
+        if key in {"send", "schedule_create"}:
+            if self._dashboard_ready:
+                self.root.after(50, self._refresh_operational_credits)
+                self._refresh_readings_data()
+                self._refresh_schedules(silent=True)
+                if key == "send":
+                    self.root.after(100, lambda: self._scroll_home_to(self._home_compose_panel))
+                elif key == "schedule_create":
+                    self.root.after(100, lambda: self._scroll_home_to(self._home_schedule_panel))
+        elif view_key == "schedule":
             self._refresh_schedules(silent=True)
-        elif key == "readings":
-            self._refresh_readings_data()
-        elif key == "send":
-            self.root.after(50, self._refresh_operational_credits)
             self._stop_readings_auto_refresh()
+        elif view_key in {"readings", "home"}:
+            if self._dashboard_ready:
+                self._refresh_readings_data()
+                self._refresh_schedules(silent=True)
+                if key == "readings":
+                    self.root.after(100, lambda: self._scroll_home_to(self._home_readings_panel))
+        elif view_key == "audit":
+            self._stop_readings_auto_refresh()
+            self._refresh_forensic_data()
         else:
             self._stop_readings_auto_refresh()
+    def _scroll_home_to(self, widget: ttk.Widget) -> None:
+        canvas = self._view_canvases.get("home")
+        if canvas is None or not widget.winfo_exists():
+            return
+        canvas.update_idletasks()
+        bounds = canvas.bbox("all")
+        if not bounds:
+            return
+        total_height = max(bounds[3] - bounds[1], 1)
+        fraction = (widget.winfo_y() - bounds[1]) / total_height
+        canvas.yview_moveto(max(0.0, min(fraction, 1.0)))
 
     def _create_scrollable_view(
         self, parent: ttk.Frame
@@ -355,168 +760,806 @@ class AlertGui:
         return frame
 
     def _build_home_view(self, frame: ttk.Frame) -> None:
-        inst_title = getattr(self.config, "institution_name", "Escuela de Agrotécnica N° 717")
-        inst_subtitle = getattr(self.config, "institution_subtitle", "Sistema Táctico de Respuesta Táctica")
-        ttk.Label(frame, text=inst_title, style="PageTitle.TLabel").pack(anchor="w")
-        ttk.Label(
-            frame,
-            text=inst_subtitle,
-            style="PageMuted.TLabel",
-        ).pack(anchor="w", pady=(0, 12))
+        inst_title = getattr(self.config, "institution_name", "Escuela de Agrotécnica Nro. 717")
+        inst_subtitle = getattr(self.config, "institution_subtitle", "Centro de operaciones institucional")
 
-        cards = ttk.Frame(frame, style="Main.TFrame")
-        cards.pack(fill="x")
-        for col in range(3):
-            cards.columnconfigure(col, weight=1, uniform="home")
+        header = ttk.Frame(frame, style="Main.TFrame")
+        header.pack(fill="x", pady=(0, 12))
+        heading = ttk.Frame(header, style="Main.TFrame")
+        heading.pack(side="left", fill="x", expand=True)
+        ttk.Label(heading, text="SITUACIÓN OPERATIVA", style="PageEyebrow.TLabel").pack(anchor="w")
+        ttk.Label(heading, text=inst_title, style="PageTitle.TLabel").pack(anchor="w")
+        ttk.Label(heading, text=inst_subtitle, style="PageMuted.TLabel").pack(anchor="w")
 
-        card_defs = [
-            ("Enviar alertas", "Crea y envia alertas LAN/FCM.", "send"),
-            ("Programados", "Revisa y gestiona envios programados.", "schedule"),
-            ("Lecturas", "Monitorea lecturas de alertas del dia.", "readings"),
-            ("Mapas y Geofencing", "Edita el predio y mira el mapa en vivo.", "maps"),
-            ("Configuracion", "Ajusta LAN, FCM y API interna.", "config"),
-            ("Actividad", "Consulta el log reciente.", "activity"),
-        ]
-        for idx, (title, subtitle, key) in enumerate(card_defs):
-            row = idx // 3
-            col = idx % 3
-            self._build_home_card(cards, row, col, title, subtitle, key)
+        workspace = ttk.Frame(frame, style="Main.TFrame")
+        workspace.pack(fill="x", pady=(0, 12))
+        workspace.columnconfigure(0, weight=1, uniform="operations")
+        workspace.columnconfigure(1, weight=1, uniform="operations")
 
-        # --- BOTONERA DE PÁNICO TÁCTICO (1-CLIC) EN INICIO ---
-        panic_card = ttk.Frame(frame, padding=16, style="Panel.TFrame")
-        panic_card.pack(fill="x", pady=(16, 0))
-
-        ttk.Label(panic_card, text="⚡ Botonera de Pánico Táctico (Disparo Rápido de 1-Clic)", style="Section.TLabel").pack(anchor="w")
-        ttk.Label(
-            panic_card,
-            text="Acceso directo instantáneo para emitir avisos o emergencias a toda la institución sin cambiar de pantalla.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(0, 10))
-
-        panic_box = ttk.Frame(panic_card)
-        panic_box.pack(fill="x")
-        panic_box.columnconfigure(0, weight=1, uniform="panic")
-        panic_box.columnconfigure(1, weight=1, uniform="panic")
-        panic_box.columnconfigure(2, weight=1, uniform="panic")
-
-        ttk.Button(
-            panic_box,
-            text="🔴 DISPARAR EMERGENCIA GLOBAL",
-            style="EmergencyActive.TButton",
-            command=lambda: self._trigger_quick_panic_alert("EMERGENCY")
-        ).grid(row=0, column=0, sticky="ew", padx=(0, 6), ipady=8)
-
-        ttk.Button(
-            panic_box,
-            text="🟣 INICIAR SIMULACRO INSTITUCIONAL",
-            style="SimulacroActive.TButton",
-            command=lambda: self._trigger_quick_panic_alert("SIMULACRO")
-        ).grid(row=0, column=1, sticky="ew", padx=3, ipady=8)
-
-        ttk.Button(
-            panic_box,
-            text="🟠 EMITIR AVISO URGENTE",
-            style="OperationalActive.TButton",
-            command=lambda: self._trigger_quick_panic_alert("OPERATIONAL")
-        ).grid(row=0, column=2, sticky="ew", padx=(6, 0), ipady=8)
-
-    def _build_home_card(
-        self,
-        parent: ttk.Frame,
-        row: int,
-        column: int,
-        title: str,
-        subtitle: str,
-        key: str,
-    ) -> None:
-        card = ttk.Frame(parent, padding=14, style="HomeCard.TFrame")
-        card.grid(row=row, column=column, sticky="nsew", padx=6, pady=6)
-        title_label = ttk.Label(card, text=title, style="HomeTitle.TLabel")
-        title_label.pack(anchor="w")
-        body_label = ttk.Label(
-            card,
-            text=subtitle,
-            style="HomeBody.TLabel",
-            wraplength=260,
-            justify="left",
+        compose_panel = ttk.Frame(workspace, padding=14, style="Panel.TFrame")
+        self._home_compose_panel = compose_panel
+        ttk.Label(compose_panel, text="DESPACHO INMEDIATO", style="PageSection.TLabel").pack(
+            anchor="w"
         )
-        body_label.pack(anchor="w", pady=(6, 0))
+        ttk.Label(
+            compose_panel,
+            text="Redacta el aviso, revisa canales y destinatarios antes de emitirlo.",
+            style="Muted.TLabel",
+            wraplength=520,
+            justify="left",
+        ).pack(anchor="w", pady=(3, 10))
+        quick_actions = ttk.Frame(compose_panel, style="Panel.TFrame")
+        quick_actions.pack(fill="x", pady=(0, 10))
+        quick_action_defs = (
+            ("EMITIR EMERGENCIA", "EmergencyActive.TButton", "EMERGENCY"),
+            ("INICIAR SIMULACRO", "SimulacroActive.TButton", "SIMULACRO"),
+            ("AVISO URGENTE", "OperationalActive.TButton", "OPERATIONAL"),
+        )
+        quick_action_buttons = []
+        for label, style, category in quick_action_defs:
+            button = ttk.Button(
+                quick_actions,
+                text=label,
+                style=style,
+                command=lambda value=category: self._trigger_quick_panic_alert(value),
+            )
+            quick_action_buttons.append(button)
 
-        def _on_click(_event=None) -> None:
-            self._show_view(key)
+        quick_action_layout = {"columns": None}
 
-        for widget in (card, title_label, body_label):
-            widget.bind("<Button-1>", _on_click)
-            widget.configure(cursor="hand2")
+        def reflow_quick_actions(event: tk.Event) -> None:
+            columns = 1 if event.width < 520 else 3
+            if quick_action_layout["columns"] == columns:
+                return
+            quick_action_layout["columns"] = columns
+            for column in range(3):
+                quick_actions.columnconfigure(column, weight=1 if column < columns else 0)
+            for index, button in enumerate(quick_action_buttons):
+                button.grid(
+                    row=index // columns,
+                    column=index % columns,
+                    sticky="ew",
+                    padx=3,
+                    pady=3,
+                )
+
+        quick_actions.bind("<Configure>", reflow_quick_actions)
+        compose_content = ttk.Frame(compose_panel, style="Panel.TFrame")
+        compose_content.pack(fill="x", expand=True)
+        details = ttk.Frame(compose_content, padding=10, style="Card.TFrame")
+        details.pack(fill="x", pady=(0, 8))
+        self._build_left(details)
+        targets = ttk.Frame(compose_content, padding=10, style="Card.TFrame")
+        targets.pack(fill="x")
+        self._build_targets(targets, include_schedule_controls=False)
+
+        operations_readings_panel = ttk.Frame(workspace, padding=14, style="Panel.TFrame")
+        self._home_readings_panel = operations_readings_panel
+        ttk.Label(
+            operations_readings_panel,
+            text="LECTURAS DEL DÍA",
+            style="PageSection.TLabel",
+        ).pack(
+            anchor="w"
+        )
+        ttk.Label(
+            operations_readings_panel,
+            text="Seguimiento por rol y alerta. Una confirmación no acredita por sí sola la entrega.",
+            style="Muted.TLabel",
+            wraplength=520,
+            justify="left",
+        ).pack(anchor="w", pady=(3, 10))
+        readings_content = ttk.Frame(operations_readings_panel, style="Panel.TFrame")
+        readings_content.pack(fill="both", expand=True)
+        self._build_readings_dashboard(readings_content)
+
+        workspace_layout = {"compact": None}
+
+        def apply_workspace_layout(width: int) -> None:
+            compact = width < 1050
+            if workspace_layout["compact"] == compact:
+                return
+            workspace_layout["compact"] = compact
+            workspace.columnconfigure(0, weight=1, uniform="" if compact else "operations")
+            workspace.columnconfigure(1, weight=0 if compact else 1, uniform="" if compact else "operations")
+            compose_panel.grid_configure(
+                row=0, column=0, sticky="nsew", padx=0 if compact else (0, 6),
+                pady=(0, 10) if compact else 0,
+            )
+            operations_readings_panel.grid_configure(
+                row=1 if compact else 0, column=0 if compact else 1, sticky="nsew",
+                padx=0 if compact else (6, 0), pady=0,
+            )
+
+        def reflow_workspace(event: tk.Event) -> None:
+            apply_workspace_layout(event.width)
+
+        compose_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        operations_readings_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        workspace.bind("<Configure>", reflow_workspace)
+        workspace.after_idle(lambda: apply_workspace_layout(workspace.winfo_width()))
+
+        self._home_schedule_panel = ttk.Frame(frame, padding=14, style="Panel.TFrame")
+        self._home_schedule_panel.pack(fill="x", pady=(0, 12))
+        ttk.Label(
+            self._home_schedule_panel,
+            text="AJUSTES DE ENVÍO PROGRAMADO",
+            style="PageSection.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            self._home_schedule_panel,
+            text=(
+                "La alerta usa el texto y los destinatarios/topics definidos en Envío inmediato. "
+                "Aquí solo ajustas cuándo y por qué servicio se despacha."
+            ),
+            style="Muted.TLabel",
+            wraplength=1000,
+            justify="left",
+        ).pack(anchor="w", pady=(3, 10))
+        self.schedule_controls_frame = ttk.Frame(
+            self._home_schedule_panel, padding=10, style="Card.TFrame"
+        )
+        self.schedule_controls_frame.pack(fill="x", pady=(0, 10))
+        self._build_schedule_controls(self.schedule_controls_frame)
+        schedule_actions = ttk.Frame(self._home_schedule_panel, style="Panel.TFrame")
+        schedule_actions.pack(fill="x", pady=(0, 10))
+        self.schedule_submit_button = ttk.Button(
+            schedule_actions,
+            text="PROGRAMAR ALERTA",
+            style="Accent.TButton",
+            command=self._schedule_smart_alert,
+        )
+        self.schedule_submit_button.pack(side="left")
+        self._register_action_button(self.schedule_submit_button)
+        self._home_schedule_history_panel = ttk.Frame(frame, padding=14, style="Panel.TFrame")
+        self._home_schedule_history_panel.pack(fill="both", pady=(0, 12))
+        self._build_schedule_list(
+            self._home_schedule_history_panel,
+            show_future_radar=False,
+        )
+
+    def _start_dashboard_auto_refresh(self) -> None:
+        self._stop_dashboard_auto_refresh()
+        if self._closing or self._current_view != "home":
+            return
+        try:
+            self._dashboard_refresh_job = self.root.after(60_000, self._dashboard_auto_refresh)
+        except tk.TclError:
+            self._dashboard_refresh_job = None
+
+    def _stop_dashboard_auto_refresh(self) -> None:
+        if self._dashboard_refresh_job is None:
+            return
+        try:
+            self.root.after_cancel(self._dashboard_refresh_job)
+        except tk.TclError:
+            pass
+        self._dashboard_refresh_job = None
+
+    def _dashboard_auto_refresh(self) -> None:
+        self._dashboard_refresh_job = None
+        if self._current_view == "home" and not self._closing:
+            self._refresh_operational_dashboard()
+            self._start_dashboard_auto_refresh()
+
+    def _refresh_operational_dashboard(self) -> None:
+        if self._closing or self._dashboard_request_in_flight:
+            return
+        self._dashboard_request_in_flight = True
+        base_url = self._get_api_base_url()
+        local_status = {
+            "lan_enabled": bool(self.config.enable_lan),
+            "fcm_enabled": bool(self.config.enable_fcm),
+            "firebase_configured": bool((self.config.firebase_credentials_path or "").strip()),
+        }
+        credential_path = Path(self.config.firebase_credentials_path or "")
+        if not credential_path.is_absolute():
+            credential_path = Path(self.config_path).resolve().parent / credential_path
+        local_status["firebase_credentials_exists"] = credential_path.is_file()
+        log_text = ""
+        if self._log_handler is not None:
+            try:
+                log_text = self._log_handler.text_widget.get("1.0", "end-1c")
+            except tk.TclError:
+                log_text = ""
+
+        def worker() -> dict:
+            errors = {}
+
+            def get_resource(name: str, path: str) -> dict | None:
+                try:
+                    response = self._api_request(
+                        "GET",
+                        path,
+                        base_url=base_url,
+                        update_base_url=False,
+                    )
+                    if not isinstance(response, dict) or response.get("status") != "success":
+                        raise RuntimeError("Respuesta no satisfactoria")
+                    result = response.get("data")
+                    if not isinstance(result, dict):
+                        raise RuntimeError("Formato de respuesta inesperado")
+                    return result
+                except Exception as exc:
+                    errors[name] = type(exc).__name__
+                    logging.getLogger(__name__).warning(
+                        "Dashboard: consulta %s no disponible (%s)", name, type(exc).__name__
+                    )
+                    return None
+
+            status_data = get_resource("servidor", "/api/v1/status")
+            readings_data = get_resource("lecturas", "/api/v1/dashboard/today-readings")
+            schedules_data = get_resource("programaciones", "/api/schedules?limit=100")
+
+            if status_data is not None and not status_data:
+                status_data = None
+                errors["servidor"] = "Respuesta incompleta"
+            if readings_data is not None and not isinstance(readings_data.get("alerts"), list):
+                readings_data = None
+                errors["lecturas"] = "Formato inesperado"
+            if schedules_data is not None and not isinstance(schedules_data.get("items"), list):
+                schedules_data = None
+                errors["programaciones"] = "Formato inesperado"
+
+            alerts = readings_data.get("alerts", []) if readings_data else []
+
+            recent_alerts = []
+            alert_count = 0
+            geolocated_confirmations = 0
+            geolocated_alerts = 0
+            total_reads = 0
+            for alert in alerts:
+                if not isinstance(alert, dict):
+                    continue
+                alert_count += 1
+                statistics = alert.get("statistics")
+                statistics = statistics if isinstance(statistics, dict) else {}
+                read_count = statistics.get("read_count", 0)
+                if isinstance(read_count, int) and not isinstance(read_count, bool):
+                    read_count = max(0, read_count)
+                    total_reads += read_count
+                else:
+                    read_count = 0
+
+                alert_locations = 0
+                users = alert.get("users", [])
+                if isinstance(users, list):
+                    for user in users:
+                        if not isinstance(user, dict):
+                            continue
+                        location = user.get("location")
+                        if isinstance(location, str) and self._is_valid_dashboard_location(location):
+                            alert_locations += 1
+                geolocated_confirmations += alert_locations
+                geolocated_alerts += int(alert_locations > 0)
+
+                title = " ".join(str(alert.get("title") or "Alerta").split())[:100]
+                category = " ".join(str(alert.get("category") or "Sin categoría").split())[:40]
+                recent_alerts.append(
+                    {
+                        "title": title,
+                        "category": category,
+                        "sent_at": self._format_dashboard_timestamp(alert.get("sent_at")),
+                        "read_count": read_count,
+                    }
+                )
+
+            schedule_items = schedules_data.get("items", []) if schedules_data else []
+            if not isinstance(schedule_items, list):
+                schedule_items = []
+                errors["programaciones"] = "Formato inesperado"
+            schedules = [
+                item for item in schedule_items if isinstance(item, dict)
+            ]
+            now = datetime.now().astimezone()
+            upcoming = []
+            status_counts = {
+                "scheduled": 0,
+                "sending": 0,
+                "sent": 0,
+                "partial": 0,
+                "processed": 0,
+                "failed": 0,
+                "cancelled": 0,
+                "expired": 0,
+            }
+            for item in schedules:
+                schedule_status = str(item.get("status") or "").strip().lower()
+                if schedule_status in status_counts:
+                    status_counts[schedule_status] += 1
+                send_at = self._parse_dashboard_datetime(item.get("send_at"))
+                if schedule_status == "scheduled" and send_at is not None and send_at >= now:
+                    upcoming.append(
+                        {
+                            "title": " ".join(
+                                str(item.get("title") or "Alerta programada").split()
+                            )[:100],
+                            "send_at": send_at,
+                        }
+                    )
+            upcoming.sort(key=lambda item: item["send_at"])
+
+            return {
+                "status": status_data,
+                "readings_available": readings_data is not None,
+                "alerts": recent_alerts[:5],
+                "alert_count": alert_count,
+                "crisis_active": readings_data.get("crisis_active") if readings_data else None,
+                "total_reads": total_reads,
+                "geolocated_confirmations": geolocated_confirmations,
+                "geolocated_alerts": geolocated_alerts,
+                "schedules_available": schedules_data is not None,
+                "schedule_count": len(schedules),
+                "schedule_status_counts": status_counts,
+                "upcoming_count": len(upcoming),
+                "upcoming": upcoming[:5],
+                "errors": errors,
+                "local_status": local_status,
+                "local_log_counts": self._count_dashboard_log_levels(log_text),
+                "checked_at": datetime.now().astimezone(),
+            }
+
+        def on_success(result: dict) -> None:
+            self._dashboard_request_in_flight = False
+            self._apply_operational_dashboard(result)
+
+        def on_error(exc: Exception) -> None:
+            self._dashboard_request_in_flight = False
+            logging.getLogger(__name__).warning(
+                "No se pudo actualizar el panel operativo (%s)", type(exc).__name__
+            )
+            self._dashboard_last_checked_var.set("Última comprobación: error al actualizar")
+
+        if not self._submit_ui_task(
+            "operational-dashboard",
+            worker,
+            on_success=on_success,
+            on_error=on_error,
+        ):
+            self._dashboard_request_in_flight = False
+
+    @staticmethod
+    def _parse_dashboard_datetime(value: object) -> datetime | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo)
+            return parsed.astimezone()
+        except ValueError:
+            return None
+
+    @classmethod
+    def _format_dashboard_timestamp(cls, value: object) -> str:
+        parsed = cls._parse_dashboard_datetime(value)
+        return parsed.strftime("%d/%m %H:%M") if parsed else "Hora no disponible"
+
+    @staticmethod
+    def _is_valid_dashboard_location(value: str) -> bool:
+        try:
+            latitude, longitude = (float(part.strip()) for part in value.split(",", 1))
+        except (ValueError, TypeError):
+            return False
+        return -90 <= latitude <= 90 and -180 <= longitude <= 180
+
+    @staticmethod
+    def _count_dashboard_log_levels(log_text: str) -> dict[str, int]:
+        warnings = 0
+        errors = 0
+        recent_events = []
+        for line in reversed(log_text.splitlines()):
+            upper = line.upper()
+            is_error = "[ERROR]" in upper or " ERROR " in upper or "[CRITICAL]" in upper
+            is_warning = "[WARNING]" in upper or " WARNING " in upper
+            errors += int(is_error)
+            warnings += int(is_warning)
+            if not (is_error or is_warning) or len(recent_events) >= 3:
+                continue
+            message = line.lower()
+            level = "Error" if is_error else "Advertencia"
+            if any(word in message for word in ("connection", "conex", "timeout", "lan", "firebase", "fcm", "api")):
+                category = "incidencia de comunicación"
+            elif any(word in message for word in ("schedul", "program")):
+                category = "incidencia de programación"
+            elif any(word in message for word in ("alert", "despach", "envío", "envio")):
+                category = "incidencia de alertas"
+            else:
+                category = "evento registrado"
+            recent_events.append(f"{level}: {category}")
+        return {"warnings": warnings, "errors": errors, "recent_events": recent_events}
+
+    def _apply_operational_dashboard(self, data: dict) -> None:
+        status_data = data.get("status")
+        if status_data is None:
+            server_error = data.get("errors", {}).get("servidor", "sin respuesta")
+            self._set_dashboard_service(
+                "API",
+                "No responde",
+                _dashboard_error_action("API", str(server_error)),
+                "DashboardError.TLabel",
+            )
+        else:
+            version = status_data.get("version")
+            server_detail = f"API respondió correctamente · versión {version}" if version else "API respondió correctamente"
+            self._set_dashboard_service(
+                "API",
+                "Responde",
+                server_detail,
+                "DashboardConnected.TLabel",
+            )
+        self._set_dashboard_service(
+            "Servidor",
+            "Activo" if status_data is not None else "No disponible",
+            (
+                "La API respondió; esto confirma el proceso, no la salud de todos los servicios."
+                if status_data is not None
+                else "No se pudo verificar el proceso. Revisa el detalle de API y el registro de inicio."
+            ),
+            "DashboardConnected.TLabel" if status_data is not None else "DashboardError.TLabel",
+        )
+
+        local_status = data.get("local_status", {})
+        self._set_dashboard_service(
+            "LAN",
+            "Habilitada" if local_status.get("lan_enabled") else "Deshabilitada",
+            "Configuración local; conectividad no comprobada desde este panel.",
+            "DashboardWarning.TLabel" if local_status.get("lan_enabled") else "DashboardUnknown.TLabel",
+        )
+        self._set_dashboard_service(
+            "Firebase",
+            (
+                "Archivo disponible"
+                if local_status.get("firebase_credentials_exists")
+                else "Credencial faltante"
+                if local_status.get("firebase_configured")
+                else "Sin configurar"
+            ),
+            (
+                "No se leyó la credencial ni se comprobó conexión con Firebase."
+                if local_status.get("firebase_credentials_exists")
+                else "Solución: configura una cuenta de servicio válida en la ruta indicada en config.json."
+                if local_status.get("firebase_configured")
+                else "Solución: configura credenciales Firebase si se requiere FCM."
+            ),
+            (
+                "DashboardWarning.TLabel"
+                if local_status.get("firebase_credentials_exists")
+                else "DashboardError.TLabel"
+                if local_status.get("fcm_enabled")
+                else "DashboardUnknown.TLabel"
+            ),
+        )
+        self._set_dashboard_service(
+            "FCM",
+            "Habilitado" if local_status.get("fcm_enabled") else "Deshabilitado",
+            "Configuración local; despacho y entrega no comprobados.",
+            "DashboardWarning.TLabel" if local_status.get("fcm_enabled") else "DashboardUnknown.TLabel",
+        )
+        hosting_sync = status_data.get("hosting_sync") if isinstance(status_data, dict) else None
+        if not isinstance(hosting_sync, dict):
+            self._set_dashboard_service(
+                "Nube PHP",
+                "Sin estado",
+                "La API no informó el estado del sincronizador.",
+                "DashboardUnknown.TLabel",
+            )
+        else:
+            hosting_state = hosting_sync.get("state")
+            health_display = {
+                "connected": ("Operativa", "DashboardConnected.TLabel"),
+                "checking": ("Verificando", "DashboardWarning.TLabel"),
+                "starting": ("Iniciando", "DashboardWarning.TLabel"),
+                "degraded": ("Degradada", "DashboardError.TLabel"),
+                "rate_limited": ("Espera solicitada", "DashboardWarning.TLabel"),
+                "configuration_error": ("Revisar configuración", "DashboardError.TLabel"),
+                "response_error": ("Respuesta inválida", "DashboardError.TLabel"),
+                "local_error": ("Error local", "DashboardError.TLabel"),
+                "disabled": ("Deshabilitada", "DashboardUnknown.TLabel"),
+                "stopped": ("Detenida", "DashboardWarning.TLabel"),
+                "worker_stopped": ("Proceso detenido", "DashboardError.TLabel"),
+            }
+            display, style = health_display.get(
+                hosting_state,
+                ("Sin comprobar", "DashboardUnknown.TLabel"),
+            )
+            retry_seconds = hosting_sync.get("retry_in_seconds")
+            detail_parts = []
+            if hosting_state == "connected" and hosting_sync.get("last_success_at"):
+                last_success = self._format_timestamp_local(
+                    hosting_sync["last_success_at"],
+                    only_time=True,
+                )
+                detail_parts.append(f"Último ciclo correcto: {last_success[:5]}")
+            if isinstance(retry_seconds, int) and retry_seconds > 0:
+                detail_parts.append(f"Próximo intento en {retry_seconds}s")
+            if hosting_sync.get("consecutive_failures"):
+                detail_parts.append(
+                    f"{hosting_sync['consecutive_failures']} fallos consecutivos"
+                )
+            if hosting_sync.get("consecutive_local_failures"):
+                detail_parts.append(
+                    f"{hosting_sync['consecutive_local_failures']} fallos locales consecutivos"
+                )
+            if hosting_sync.get("last_error_code"):
+                detail_parts.append(f"HTTP {hosting_sync['last_error_code']}")
+            if hosting_sync.get("last_error_category"):
+                detail_parts.append(
+                    f"Motivo: {hosting_sync['last_error_category']}"
+                )
+            if not detail_parts:
+                state_details = {
+                    "starting": "El sondeo todavía no inició.",
+                    "checking": "Consulta de Nube PHP en curso.",
+                    "disabled": "Sincronización deshabilitada por configuración.",
+                    "stopped": "El servicio de sincronización está detenido.",
+                    "worker_stopped": "El proceso terminó; requiere atención del administrador.",
+                    "connected": "Sin fallos recientes reportados.",
+                }
+                detail_parts.append(
+                    state_details.get(hosting_state, "No hay detalles disponibles.")
+                )
+            recommendation = _hosting_sync_action(hosting_sync)
+            if recommendation:
+                detail_parts.append(recommendation)
+            self._set_dashboard_service(
+                "Nube PHP",
+                display,
+                " · ".join(detail_parts),
+                style,
+            )
+
+        if data.get("readings_available"):
+            crisis_active = data.get("crisis_active")
+            if isinstance(crisis_active, bool):
+                alert_state = "Emergencia activa" if crisis_active else "Sin emergencia activa"
+                alert_style = "DashboardError.TLabel" if crisis_active else "DashboardConnected.TLabel"
+            else:
+                alert_state = "Estado de emergencia desconocido"
+                alert_style = "DashboardUnknown.TLabel"
+            self._dashboard_alert_state_var.set(alert_state)
+            self._dashboard_alert_state_label.configure(style=alert_style)
+            self._dashboard_alert_summary_var.set(
+                f"{data.get('alert_count', 0)} alertas registradas hoy · "
+                f"{data.get('total_reads', 0)} confirmaciones de lectura"
+            )
+            recent = data.get("alerts", [])
+            if recent:
+                self._dashboard_recent_alerts_var.set(
+                    "\n".join(
+                        f"{item['sent_at']} · {item['category']} · {item['title']} "
+                        f"({item['read_count']} lecturas)"
+                        for item in recent
+                    )
+                )
+            else:
+                self._dashboard_recent_alerts_var.set("No hay alertas registradas hoy.")
+        else:
+            self._dashboard_alert_state_var.set("Datos de alertas no disponibles")
+            self._dashboard_alert_state_label.configure(style="DashboardUnknown.TLabel")
+            self._dashboard_alert_summary_var.set("No se pudieron consultar las lecturas del día.")
+            self._dashboard_recent_alerts_var.set("No se puede determinar la actividad reciente.")
+
+        if data.get("schedules_available"):
+            counts = data.get("schedule_status_counts", {})
+            self._dashboard_schedule_summary_var.set(
+                f"En la consulta: {data.get('schedule_count', 0)} registros · "
+                f"{counts.get('scheduled', 0)} pendientes · {data.get('upcoming_count', 0)} próximas · "
+                f"{counts.get('sending', 0)} en despacho · "
+                f"{counts.get('sent', 0) + counts.get('processed', 0)} enviadas · "
+                f"{counts.get('partial', 0)} parciales · "
+                f"{counts.get('failed', 0)} fallidas · "
+                f"{counts.get('cancelled', 0)} canceladas · {counts.get('expired', 0)} vencidas."
+            )
+            upcoming = data.get("upcoming", [])
+            if upcoming:
+                self._dashboard_upcoming_var.set(
+                    "Próximas:\n"
+                    + "\n".join(
+                        f"{item['send_at'].strftime('%d/%m %H:%M')} · {item['title']}"
+                        for item in upcoming
+                    )
+                )
+            else:
+                self._dashboard_upcoming_var.set("No hay próximas programaciones pendientes en los registros consultados.")
+        else:
+            self._dashboard_schedule_summary_var.set("No se pudieron consultar las programaciones.")
+            self._dashboard_upcoming_var.set("Estado de las programaciones no disponible.")
+
+        if data.get("readings_available"):
+            self._dashboard_reading_summary_var.set(
+                f"{data.get('total_reads', 0)} confirmaciones registradas hoy. "
+                "El total de destinatarios, las entregas y las lecturas pendientes no están disponibles en esta consulta."
+            )
+            self._dashboard_geo_summary_var.set(
+                f"{data.get('geolocated_confirmations', 0)} confirmaciones incluyen ubicación válida, "
+                f"distribuidas en {data.get('geolocated_alerts', 0)} alertas. "
+                "La consulta no identifica incidentes geográficos."
+            )
+        else:
+            self._dashboard_reading_summary_var.set("Confirmaciones de lectura no disponibles.")
+            self._dashboard_geo_summary_var.set("No hay datos geográficos verificables para mostrar.")
+
+        log_counts = data.get("local_log_counts", {})
+        failed_schedules = data.get("schedule_status_counts", {}).get("failed", 0)
+        failed_schedule_label = str(failed_schedules) if data.get("schedules_available") else "no disponible"
+        failed_queries = len(data.get("errors", {}))
+        self._dashboard_incident_summary_var.set(
+            f"Registro local visible: {log_counts.get('errors', 0)} errores y "
+            f"{log_counts.get('warnings', 0)} advertencias · "
+            f"{failed_schedule_label} programaciones fallidas en la consulta · "
+            f"{failed_queries} consultas de datos no disponibles."
+        )
+        recent_events = log_counts.get("recent_events", [])
+        error_actions = [
+            _dashboard_error_action(resource, str(error_type))
+            for resource, error_type in data.get("errors", {}).items()
+        ]
+        if error_actions:
+            recent_events = [
+                "Atención del administrador:",
+                *error_actions[:3],
+                *recent_events,
+            ]
+        self._dashboard_recent_activity_var.set(
+            "Eventos recientes:\n" + "\n".join(recent_events)
+            if recent_events
+            else "No hay advertencias o errores recientes en el registro visible."
+        )
+        checked_at = data.get("checked_at")
+        if isinstance(checked_at, datetime):
+            self._dashboard_last_checked_var.set(
+                f"Última comprobación: {checked_at.strftime('%d/%m/%Y %H:%M:%S')}"
+            )
+        else:
+            self._dashboard_last_checked_var.set("Última comprobación: hora no disponible")
+
+    def _set_dashboard_service(
+        self,
+        name: str,
+        state: str,
+        detail: str,
+        style: str,
+    ) -> None:
+        state_var = getattr(self, "_dashboard_status_vars", {}).get(name)
+        detail_var = getattr(self, "_dashboard_status_detail_vars", {}).get(name)
+        if state_var is not None:
+            state_var.set(state)
+        if detail_var is not None:
+            detail_var.set(detail)
+        status_label = getattr(self, "_dashboard_status_labels", {}).get(name)
+        if status_label is not None:
+            status_label.configure(style=style)
 
     def _build_send_view(self, frame: ttk.Frame) -> None:
+        heading = ttk.Frame(frame, style="Main.TFrame")
+        heading.pack(fill="x", pady=(0, 14))
+        ttk.Label(heading, text="OPERACIONES · ALERTAS", style="PageEyebrow.TLabel").pack(anchor="w")
+        self.compose_title_label = ttk.Label(
+            heading, text="Envío inmediato", style="PageTitle.TLabel"
+        )
+        self.compose_title_label.pack(anchor="w", pady=(2, 1))
+        self.compose_subtitle_label = ttk.Label(
+            heading,
+            text="Redacta, revisa el alcance y emite una alerta en el momento.",
+            style="PageMuted.TLabel",
+        )
+        self.compose_subtitle_label.pack(anchor="w")
         main = ttk.Frame(frame, style="Main.TFrame")
         main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=1, uniform="send_cols")
-        main.columnconfigure(1, weight=1, uniform="send_cols")
 
         details = ttk.Frame(main, padding=18, style="Panel.TFrame")
-        details.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         self._build_left(details)
 
         targets = ttk.Frame(main, padding=18, style="Panel.TFrame")
-        targets.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         self._build_targets(targets)
 
+        def _on_send_resize(event: tk.Event) -> None:
+            width = event.width
+            if width < 800:
+                main.columnconfigure(0, weight=1, uniform="")
+                main.columnconfigure(1, weight=0, uniform="")
+                details.grid(row=0, column=0, sticky="nsew", padx=0, pady=(0, 10))
+                targets.grid(row=1, column=0, sticky="nsew", padx=0, pady=(10, 0))
+            else:
+                main.columnconfigure(0, weight=1, uniform="send_cols")
+                main.columnconfigure(1, weight=1, uniform="send_cols")
+                details.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=0)
+                targets.grid(row=0, column=1, sticky="nsew", padx=(8, 0), pady=0)
+
+        main.bind("<Configure>", _on_send_resize)
+
     def _build_schedule_view(self, frame: ttk.Frame) -> None:
+        self._build_page_heading(
+            frame,
+            "Operaciones · Seguimiento",
+            "Programaciones y seguimiento",
+            "Consulta estados, próximos despachos, filtros y acciones disponibles.",
+        )
         card = ttk.Frame(frame, padding=18, style="Panel.TFrame")
         card.pack(fill="both", expand=True)
         self._build_schedule_list(card)
 
     def _build_readings_view(self, frame: ttk.Frame) -> None:
+        self._build_page_heading(
+            frame,
+            "Supervisión · 01",
+            "Confirmaciones de lectura",
+            "Compara la recepción por rol y revisa quién confirmó cada alerta.",
+        )
         card = ttk.Frame(frame, padding=18, style="Panel.TFrame")
         card.pack(fill="both", expand=True)
         self._build_readings_dashboard(card)
 
     def _build_audit_view(self, frame: ttk.Frame) -> None:
-        ttk.Label(frame, text="Centro de Peritaje y Auditoría Táctica", style="PageTitle.TLabel").pack(anchor="w")
-        ttk.Label(
+        self._build_page_heading(
             frame,
-            text="Línea de tiempo forense, rastreo de inconsistencias y auditoría de docentes.",
-            style="PageMuted.TLabel",
-        ).pack(anchor="w", pady=(0, 10))
+            "Supervisión · 02",
+            "Peritaje y auditoría",
+            "Línea de tiempo, eventos y trazabilidad de reportes institucionales.",
+        )
 
         # --- BARRA DE FILTROS SUPERIOR ---
-        toolbar = ttk.Frame(frame, padding=12, style="Panel.TFrame")
+        toolbar = ttk.Frame(frame, padding=10, style="Panel.TFrame")
         toolbar.pack(fill="x", pady=(0, 10))
+        date_controls = ttk.Frame(toolbar, style="Toolbar.TFrame")
+        role_controls = ttk.Frame(toolbar, style="Toolbar.TFrame")
+        export_controls = ttk.Frame(toolbar, style="Toolbar.TFrame")
+        date_controls.grid(row=0, column=0, sticky="w")
+        role_controls.grid(row=0, column=1, sticky="w", padx=(12, 0))
+        export_controls.grid(row=0, column=2, sticky="e")
+        toolbar.columnconfigure(0, weight=1)
 
-        ttk.Label(toolbar, text="Fecha (AAAA-MM-DD):", style="Muted.TLabel").pack(side="left")
+        ttk.Label(date_controls, text="Fecha", style="Muted.TLabel").pack(side="left")
         self.audit_date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
-        date_entry = ttk.Entry(toolbar, textvariable=self.audit_date_var, width=12)
+        date_entry = ttk.Entry(date_controls, textvariable=self.audit_date_var, width=12)
         date_entry.pack(side="left", padx=(6, 6))
 
-        ttk.Button(toolbar, text="◀ Día Ant.", style="Ghost.TButton", command=lambda: self._step_audit_date(-1)).pack(side="left", padx=(0, 4))
-        ttk.Button(toolbar, text="Hoy", style="Ghost.TButton", command=lambda: [self.audit_date_var.set(datetime.now().strftime("%Y-%m-%d")), self._refresh_forensic_data()]).pack(side="left", padx=(0, 4))
-        ttk.Button(toolbar, text="Día Sig. ▶", style="Ghost.TButton", command=lambda: self._step_audit_date(1)).pack(side="left", padx=(0, 12))
+        ttk.Button(date_controls, text="", width=3, style="Ghost.TButton", command=lambda: self._step_audit_date(-1)).pack(side="left", padx=(0, 4))
+        ttk.Button(date_controls, text="Hoy", style="Ghost.TButton", command=lambda: [self.audit_date_var.set(datetime.now().strftime("%Y-%m-%d")), self._refresh_forensic_data()]).pack(side="left", padx=(0, 4))
+        ttk.Button(date_controls, text="", width=3, style="Ghost.TButton", command=lambda: self._step_audit_date(1)).pack(side="left")
 
-        ttk.Label(toolbar, text="Filtrar Rol:", style="Muted.TLabel").pack(side="left")
+        ttk.Label(role_controls, text="Rol", style="Muted.TLabel").pack(side="left")
         self.audit_role_filter_var = tk.StringVar(value="todos")
-        role_combo = ttk.Combobox(toolbar, textvariable=self.audit_role_filter_var, values=["todos", "personal", "estudiante", "familiar"], state="readonly", width=12)
-        role_combo.pack(side="left", padx=(6, 12))
+        role_combo = ttk.Combobox(role_controls, textvariable=self.audit_role_filter_var, values=["todos", "personal", "estudiante", "familiar"], state="readonly", width=12)
+        role_combo.pack(side="left", padx=(6, 0))
         role_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_forensic_data())
 
-        ttk.Button(toolbar, text="📄 Reporte HTML", style="Ghost.TButton", command=self._export_forensic_html_report).pack(side="left", padx=(8, 0))
-        ttk.Button(toolbar, text="📊 Exportar CSV", style="Ghost.TButton", command=self._export_forensic_csv_report).pack(side="left", padx=(4, 0))
+        ttk.Button(export_controls, text="Reporte HTML", style="Ghost.TButton", command=self._export_forensic_html_report).pack(side="left", padx=(4, 0))
+        ttk.Button(export_controls, text="Exportar CSV", style="Ghost.TButton", command=self._export_forensic_csv_report).pack(side="left", padx=(4, 0))
 
-        # --- MAIN GRID (2 COLUMNAS) ---
+        def _reflow_audit_toolbar(event: tk.Event) -> None:
+            compact = event.width < 760
+            if compact:
+                date_controls.grid_configure(row=0, column=0, columnspan=2, sticky="w", padx=0, pady=(0, 6))
+                role_controls.grid_configure(row=1, column=0, sticky="w", padx=0, pady=0)
+                export_controls.grid_configure(row=1, column=1, sticky="e", padx=0, pady=0)
+                toolbar.columnconfigure(0, weight=1)
+                toolbar.columnconfigure(1, weight=1)
+            else:
+                date_controls.grid_configure(row=0, column=0, columnspan=1, sticky="w", padx=0, pady=0)
+                role_controls.grid_configure(row=0, column=1, sticky="w", padx=(12, 0), pady=0)
+                export_controls.grid_configure(row=0, column=2, sticky="e", padx=0, pady=0)
+                toolbar.columnconfigure(1, weight=0)
+                toolbar.columnconfigure(2, weight=0)
+
+        toolbar.bind("<Configure>", _reflow_audit_toolbar)
+
+        # --- MAIN GRID ---
         grid = ttk.Frame(frame, style="Main.TFrame")
         grid.pack(fill="both", expand=True)
-        grid.columnconfigure(0, weight=3, uniform="audit_cols")
-        grid.columnconfigure(1, weight=2, uniform="audit_cols")
 
         # COLUMNA IZQUIERDA: TIMELINE CRONOLÓGICO
         left_card = ttk.Frame(grid, padding=14, style="Panel.TFrame")
-        left_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
         ttk.Label(left_card, text="Línea de Tiempo Táctica (Timeline Forense)", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
 
+        tree_frame = ttk.Frame(left_card, style="Panel.TFrame")
+        tree_frame.pack(fill="both", expand=True)
+        tree_frame.rowconfigure(0, weight=1)
+        tree_frame.columnconfigure(0, weight=1)
         columns = ("timestamp", "type", "actor", "status", "students", "sector")
-        self.audit_tree = ttk.Treeview(left_card, columns=columns, show="headings", selectmode="browse", height=14)
+        self.audit_tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="browse", height=14)
 
         self.audit_tree.heading("timestamp", text="Hora Exacta")
         self.audit_tree.heading("type", text="Evento")
@@ -532,16 +1575,35 @@ class AlertGui:
         self.audit_tree.column("students", width=70, anchor="center")
         self.audit_tree.column("sector", width=110, anchor="w")
 
-        self.audit_tree.pack(side="left", fill="both", expand=True)
-        sb = ttk.Scrollbar(left_card, orient="vertical", command=self.audit_tree.yview)
+        self.audit_tree.tag_configure("alert", foreground=self.colors["emergency"])
+        self.audit_tree.tag_configure("report", foreground=self.colors["accent_glow"])
+        self.audit_tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.audit_tree.yview)
         self.audit_tree.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
+        sb.grid(row=0, column=1, sticky="ns")
+        audit_xscroll = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.audit_tree.xview)
+        self.audit_tree.configure(xscrollcommand=audit_xscroll.set)
+        audit_xscroll.grid(row=1, column=0, sticky="ew")
 
         self.audit_tree.bind("<<TreeviewSelect>>", self._on_audit_event_select)
 
-        # COLUMNA DERECHA: FICHA PERICIAL POR DOCENTE
+        # COLUMNA DERECHA: FICHA PERICIAL POR USUARIO
         right_card = ttk.Frame(grid, padding=14, style="Panel.TFrame")
-        right_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+
+        def _on_audit_resize(event: tk.Event) -> None:
+            width = event.width
+            if width < 800:
+                grid.columnconfigure(0, weight=1, uniform="")
+                grid.columnconfigure(1, weight=0, uniform="")
+                left_card.grid(row=0, column=0, sticky="nsew", padx=0, pady=(0, 10))
+                right_card.grid(row=1, column=0, sticky="nsew", padx=0, pady=(10, 0))
+            else:
+                grid.columnconfigure(0, weight=3, uniform="audit_cols")
+                grid.columnconfigure(1, weight=2, uniform="audit_cols")
+                left_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=0)
+                right_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=0)
+
+        grid.bind("<Configure>", _on_audit_resize)
 
         ttk.Label(right_card, text="Ficha Pericial del Docente", style="Section.TLabel").pack(anchor="w", pady=(0, 8))
 
@@ -553,24 +1615,70 @@ class AlertGui:
 
         ttk.Label(right_card, text="Cadena de Cambios del Docente:", style="Muted.TLabel").pack(anchor="w", pady=(4, 2))
 
-        self.txt_teacher_audit_chain = scrolledtext.ScrolledText(right_card, height=12, wrap="word", font=self.fonts["small"])
+        self.txt_teacher_audit_chain = scrolledtext.ScrolledText(
+            right_card,
+            height=12,
+            wrap="word",
+            font=self.fonts["mono"],
+            background=self.colors["log_bg"],
+            foreground=self.colors["log_fg"],
+            insertbackground=self.colors["accent_glow"],
+            relief="flat",
+            borderwidth=0,
+        )
+        self._style_text_surface(self.txt_teacher_audit_chain)
         self.txt_teacher_audit_chain.pack(fill="both", expand=True, pady=(2, 0))
 
         self._forensic_cache = {}
 
     def _refresh_forensic_data(self) -> None:
         date_val = getattr(self, "audit_date_var", tk.StringVar()).get().strip()
-        try:
-            res = self._api_request("GET", f"/api/v1/forensics?date={date_val}")
-        except RuntimeError as exc:
+        if self._forensic_request_in_flight:
+            return
+        self._forensic_request_in_flight = True
+        self._forensic_request_generation += 1
+        generation = self._forensic_request_generation
+        base_url = self._get_api_base_url()
+
+        def worker() -> dict:
+            response = self._api_request(
+                "GET",
+                f"/api/v1/forensics?date={date_val}",
+                base_url=base_url,
+                update_base_url=False,
+            )
+            if response.get("status") != "success":
+                raise RuntimeError(response.get("message", "Error obteniendo datos forenses"))
+            return response.get("data", {})
+
+        def on_success(data: dict) -> None:
+            self._forensic_request_in_flight = False
+            if (
+                generation != self._forensic_request_generation
+                or date_val != self.audit_date_var.get().strip()
+            ):
+                if self._current_view == "audit":
+                    self._refresh_forensic_data()
+                return
+            self._render_forensic_data(data)
+
+        def on_error(exc: Exception) -> None:
+            self._forensic_request_in_flight = False
+            if generation != self._forensic_request_generation:
+                return
+            logging.getLogger(__name__).warning(
+                "Consulta de peritaje falló (%s)", type(exc).__name__
+            )
             messagebox.showerror("Error Peritaje", str(exc))
-            return
 
-        if res.get("status") != "success":
-            messagebox.showerror("Error", res.get("message", "Error obteniendo datos forenses"))
-            return
+        self._submit_ui_task(
+            "Consulta de peritaje",
+            worker,
+            on_success=on_success,
+            on_error=on_error,
+        )
 
-        data = res.get("data", {})
+    def _render_forensic_data(self, data: dict) -> None:
         self._forensic_cache = data
         events = data.get("events", [])
         role_filter = self.audit_role_filter_var.get().strip().lower()
@@ -592,12 +1700,13 @@ class AlertGui:
             sector = ev.get("sector") or "-"
 
             row_vals = (ts_display, ev_type, actor, status, students, sector)
-            self.audit_tree.insert("", "end", values=row_vals)
+            event_tag = "alert" if ev.get("type") == "ALERT_TRIGGER" else "report"
+            self.audit_tree.insert("", "end", values=row_vals, tags=(event_tag,))
 
         t_initial = data.get("total_students_initial", 0)
         t_final = data.get("total_students_final", 0)
         diff_str = f"({t_final - t_initial:+d})" if t_initial != t_final else "(Sin diferencias)"
-        self.lbl_audit_totals.configure(text=f"Alumnos Total: Inicial = {t_initial}  ➔  Final = {t_final}  {diff_str}")
+        self.lbl_audit_totals.configure(text=f"Alumnos Total: Inicial = {t_initial}    Final = {t_final}  {diff_str}")
 
     def _trigger_quick_panic_alert(self, category: str) -> None:
         messages = self.config.quick_messages.get(category, [])
@@ -612,37 +1721,14 @@ class AlertGui:
             }
             default_title, default_msg = fallbacks.get(category, ("ALERTA GENERAL", "Alerta general"))
 
-        category_headers = {
-            "EMERGENCY": "🔴 EMERGENCIA ESCOLAR CRÍTICA",
-            "SIMULACRO": "🟣 SIMULACRO INSTITUCIONAL",
-            "OPERATIONAL": "🟠 AVISO URGENTE",
-        }
-        header = category_headers.get(category, "ALERTA")
-
-        send_lan = self.enable_lan_var.get()
-        send_fcm = self.enable_fcm_var.get()
-
         if category == "EMERGENCY":
-            send_lan = True
-            send_fcm = True
-        elif not send_lan and not send_fcm:
+            self.enable_lan_var.set(True)
+            self.enable_fcm_var.set(True)
+        elif not self.enable_lan_var.get() and not self.enable_fcm_var.get():
             messagebox.showwarning(
                 "Canales Desactivados",
-                "⚠️ Tanto la red LAN como la Nube FCM están desactivadas en la configuración.\n\nActive al menos una vía de emisión en la pestaña 'Enviar' o 'Configuración'."
+                "Tanto la red LAN como la Nube FCM están desactivadas en la configuración.\n\nActive al menos una vía de emisión en la pestaña 'Enviar' o 'Configuración'."
             )
-            return
-
-        channels_str = "LAN (Red Escolar) + NUBE (FCM)" if (send_lan and send_fcm) else ("Red Escolar (LAN)" if send_lan else "Nube (FCM)")
-
-        confirm = messagebox.askyesno(
-            f"Confirmar {header}",
-            f"⚠️ ¿Está seguro de emitir inmediatamente esta señal de {category} a TODA la institución?\n\n"
-            f"📌 Título: {default_title}\n"
-            f"💬 Mensaje: {default_msg}\n"
-            f"📡 Vías de Emisión: {channels_str}\n\n"
-            f"¿Desea enviar la señal ahora?"
-        )
-        if not confirm:
             return
 
         self.alert_category_var.set(category)
@@ -650,13 +1736,7 @@ class AlertGui:
         self.message_text.delete("1.0", "end")
         self.message_text.insert("1.0", default_msg)
         self.use_default_title_var.set(False)
-
-        if category == "EMERGENCY":
-            self.enable_lan_var.set(True)
-            self.enable_fcm_var.set(True)
-
         self._send_alert_to_role("todos")
-        messagebox.showinfo("Señal Emitida", f"✅ Señal de {header} emitida correctamente por {channels_str}.")
 
     def _export_forensic_csv_report(self) -> None:
         import csv
@@ -723,7 +1803,7 @@ class AlertGui:
             </tr>
             """
 
-        inst_title = getattr(self.config, "institution_name", "Escuela de Agrotécnica N° 717")
+        inst_title = getattr(self.config, "institution_name", "Escuela de Agrotécnica Nro. 717")
         inst_subtitle = getattr(self.config, "institution_subtitle", "Sistema Táctico de Respuesta Táctica")
 
         html_content = f"""<!DOCTYPE html>
@@ -807,11 +1887,21 @@ class AlertGui:
         self.txt_teacher_audit_chain.delete("1.0", "end")
 
         if not target_key:
-            self.lbl_audit_teacher_name.configure(text=f"Evento: {actor_name}")
+            self.lbl_audit_teacher_name.configure(text=f"Agente / Evento: {actor_name}")
             self.txt_teacher_audit_chain.insert("1.0", f"Disparo/Evento General: {vals[1]} - {vals[3]}")
         else:
-            self.lbl_audit_teacher_name.configure(text=f"Docente: {target_key}")
             reports = teacher_audits[target_key]
+            first_rep = reports[0] if reports else {}
+            r_raw = (first_rep.get("role") or first_rep.get("user_role") or "").lower()
+
+            if "estudiante" in r_raw or "student" in r_raw:
+                label_prefix = "Estudiante"
+            elif "familiar" in r_raw or "familia" in r_raw or "family" in r_raw:
+                label_prefix = "Familiar"
+            else:
+                label_prefix = "Personal / Agente"
+
+            self.lbl_audit_teacher_name.configure(text=f"{label_prefix}: {target_key}")
             out = []
             prev_students = None
             for idx, r in enumerate(reports, 1):
@@ -820,23 +1910,47 @@ class AlertGui:
                 sec = r.get("sector", "No especificado")
                 stud = r.get("students", 0)
                 bat = r.get("battery", 0)
-                rank = r.get("rank") or "Personal"
+                role_raw = (r.get("role") or r.get("user_role") or "").lower()
+                rank_raw = r.get("rank")
 
-                mod_warn = ""
-                if prev_students is not None and prev_students != stud:
-                    diff = stud - prev_students
-                    mod_warn = f"\n   ⚠️ ALERTA DE INCONSISTENCIA: Variación de alumnos ({diff:+d})"
+                if "estudiante" in role_raw or "student" in role_raw:
+                    role_badge = "Estudiante / Alumno"
+                    rank_display = f"Estudiante ({r.get('grade') or 'Curso N/A'})"
+                    is_staff = False
+                elif "familiar" in role_raw or "familia" in role_raw or "family" in role_raw:
+                    role_badge = "Familiar / Tutor"
+                    rank_display = "Familiar / Tutor"
+                    is_staff = False
+                else:
+                    role_badge = "Personal / Docente"
+                    rank_display = rank_raw or "Personal Docente"
+                    is_staff = True
 
-                prev_students = stud
-                out.append(
-                    f"==================================================\n"
-                    f"📌 REPORTE #{idx} ({ts} hs) - {st}\n"
-                    f"--------------------------------------------------\n"
-                    f"• Cargo / Rol: {rank}\n"
-                    f"• Aula / Sector: {sec}\n"
-                    f"• Alumnos a Cargo: {stud} alumnos{mod_warn}\n"
-                    f"• Batería del Teléfono: {bat}%\n"
-                )
+                if not is_staff:
+                    out.append(
+                        f"==================================================\n"
+                        f" REGISTRO #{idx} ({ts} hs) - {st}\n"
+                        f"--------------------------------------------------\n"
+                        f"• Perfil: {role_badge}\n"
+                        f"• Ubicación / Sector: {sec}\n"
+                        f"• Batería del Teléfono: {bat}%\n"
+                    )
+                else:
+                    mod_warn = ""
+                    if prev_students is not None and prev_students != stud:
+                        diff = stud - prev_students
+                        mod_warn = f"\n    ALERTA DE INCONSISTENCIA: Variación de alumnos ({diff:+d})"
+
+                    prev_students = stud
+                    out.append(
+                        f"==================================================\n"
+                        f" REPORTE #{idx} ({ts} hs) - {st}\n"
+                        f"--------------------------------------------------\n"
+                        f"• Cargo / Rol: {rank_display}\n"
+                        f"• Aula / Sector: {sec}\n"
+                        f"• Alumnos a Cargo: {stud} alumnos{mod_warn}\n"
+                        f"• Batería del Teléfono: {bat}%\n"
+                    )
 
             self.txt_teacher_audit_chain.insert("1.0", "\n".join(out))
 
@@ -852,53 +1966,62 @@ class AlertGui:
         self._refresh_forensic_data()
 
     def _build_maps_view(self, frame: ttk.Frame) -> None:
-        ttk.Label(frame, text="Escudo Geográfico y Monitoreo", style="PageTitle.TLabel").pack(anchor="w")
-        ttk.Label(
+        self._build_page_heading(
             frame,
-            text="Herramientas web para la gestión de zonas y visualización táctica.",
-            style="PageMuted.TLabel",
-        ).pack(anchor="w", pady=(0, 20))
+            "Supervisión · 03",
+            "Situación geográfica",
+            "El editor administra datos geográficos; el mapa táctico los representa para supervisión.",
+        )
 
         content = ttk.Frame(frame, style="Main.TFrame")
         content.pack(fill="x")
         content.columnconfigure(0, weight=1)
         content.columnconfigure(1, weight=1)
 
-        # Card 1: Editor
+        # Editor de información geográfica
         editor_card = ttk.Frame(content, padding=20, style="Panel.TFrame")
         editor_card.grid(row=0, column=0, padx=(0, 10), sticky="nsew")
-        ttk.Label(editor_card, text="Editor de Zonas", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(editor_card, text="Editor de mapas", style="Section.TLabel").pack(anchor="w")
         ttk.Label(
             editor_card,
-            text="Dibuja el perímetro de la escuela y define áreas internas (Patio, Comedor, etc.).",
+            text="Administra marcadores, establecimientos, ubicaciones y zonas con las herramientas existentes.",
             style="Muted.TLabel",
             wraplength=350,
             justify="left",
         ).pack(anchor="w", pady=(8, 16))
         ttk.Button(
             editor_card,
-            text="Abrir Editor de Mapa",
+            text="Abrir editor de mapas",
             style="Accent.TButton",
             command=self._open_map_editor,
         ).pack(fill="x")
 
-        # Card 2: Live Map
+        # Mapa táctico de solo supervisión
         live_card = ttk.Frame(content, padding=20, style="Panel.TFrame")
         live_card.grid(row=0, column=1, padx=(10, 0), sticky="nsew")
-        ttk.Label(live_card, text="Monitor Táctico", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(live_card, text="Mapa táctico", style="Section.TLabel").pack(anchor="w")
         ttk.Label(
             live_card,
-            text="Visualiza a los usuarios en tiempo real sobre el mapa durante una emergencia.",
+            text="Supervisa en el mapa los datos geográficos disponibles sin modificar su administración.",
             style="Muted.TLabel",
             wraplength=350,
             justify="left",
         ).pack(anchor="w", pady=(8, 16))
         ttk.Button(
             live_card,
-            text="Ver Mapa en Vivo",
+            text="Abrir mapa táctico",
             style="Accent.TButton",
             command=self._open_live_map,
         ).pack(fill="x")
+
+        def _reflow_map_cards(event: tk.Event) -> None:
+            compact = event.width < 720
+            content.columnconfigure(0, weight=1 if compact else 1, uniform="" if compact else "maps")
+            content.columnconfigure(1, weight=0 if compact else 1, uniform="" if compact else "maps")
+            editor_card.grid_configure(row=0, column=0, padx=0 if compact else (0, 8), pady=(0, 10) if compact else 0)
+            live_card.grid_configure(row=1 if compact else 0, column=0 if compact else 1, padx=0 if compact else (8, 0), pady=0)
+
+        content.bind("<Configure>", _reflow_map_cards)
 
         ttk.Label(
             frame,
@@ -917,11 +2040,23 @@ class AlertGui:
         webbrowser.open(f"http://{ip}:8000/static/live_map.html")
 
     def _build_config_view(self, frame: ttk.Frame) -> None:
+        self._build_page_heading(
+            frame,
+            "Sistema · 01",
+            "Configuración del servidor",
+            "Ajusta los canales y servicios. Los cambios se guardan desde esta vista.",
+        )
         card = ttk.Frame(frame, padding=18, style="Panel.TFrame")
         card.pack(fill="x")
         self._build_right(card)
 
     def _build_activity_view(self, frame: ttk.Frame) -> None:
+        self._build_page_heading(
+            frame,
+            "Sistema · 02",
+            "Actividad del sistema",
+            "Registro cronológico de eventos y diagnósticos de la operación.",
+        )
         card = ttk.Frame(frame, padding=18, style="Panel.TFrame")
         card.pack(fill="both", expand=True)
         self._build_log(card)
@@ -973,16 +2108,16 @@ class AlertGui:
         if canvas is None:
             return
         target = self._widget_under_pointer(event)
-        schedule_tree = self._schedule_tree
-        if schedule_tree is not None:
+        for schedule_tree in getattr(self, "_schedule_trees", []):
             if target and self._is_descendant(target, schedule_tree):
-                if not self._is_descendant(getattr(event, "widget", None), schedule_tree):
-                    self._scroll_treeview(schedule_tree, event)
+                self._scroll_treeview(schedule_tree, event)
                 return "break"
-            schedule_scrollbar = self._schedule_scrollbar
-            if schedule_scrollbar is not None and target and self._is_descendant(target, schedule_scrollbar):
-                if not self._is_descendant(getattr(event, "widget", None), schedule_tree):
-                    self._scroll_treeview(schedule_tree, event)
+        for schedule_tree, schedule_scrollbar in zip(
+            getattr(self, "_schedule_trees", []),
+            getattr(self, "_schedule_scrollbars", []),
+        ):
+            if target and self._is_descendant(target, schedule_scrollbar):
+                self._scroll_treeview(schedule_tree, event)
                 return "break"
         if getattr(event, "num", None) == 4:
             canvas.yview_scroll(-1, "units")
@@ -1037,17 +2172,17 @@ class AlertGui:
         self._category_buttons = {
             "OPERATIONAL": ttk.Button(
                 category_buttons,
-                text="Aviso operativo 🟠",
+                text="Aviso operativo ",
                 command=lambda: self._set_alert_category("OPERATIONAL"),
             ),
             "EMERGENCY": ttk.Button(
                 category_buttons,
-                text="Emergencia 🔴",
+                text="Emergencia ",
                 command=lambda: self._set_alert_category("EMERGENCY"),
             ),
             "SIMULACRO": ttk.Button(
                 category_buttons,
-                text="Simulacro 🟣",
+                text="Simulacro ",
                 command=lambda: self._set_alert_category("SIMULACRO"),
             ),
         }
@@ -1072,7 +2207,7 @@ class AlertGui:
         ttk.Label(qm_hdr, text="Mensajes Rápidos Predefinidos", style="Muted.TLabel").pack(side="left")
         ttk.Checkbutton(
             qm_hdr,
-            text="🧪 Modo Pruebas (Sandbox)",
+            text="Modo Pruebas (Sandbox)",
             variable=self.show_test_messages_var,
             command=self._refresh_quick_messages_combo,
         ).pack(side="right")
@@ -1087,10 +2222,10 @@ class AlertGui:
         self.quick_message_combo.grid(row=1, column=0, sticky="ew", padx=(0, 6))
         self.quick_message_combo.bind("<<ComboboxSelected>>", lambda _e: self._apply_quick_message())
 
-        ttk.Button(qm_frame, text="⭐ Predeterminado", style="Ghost.TButton", command=self._set_quick_message_as_default).grid(
+        ttk.Button(qm_frame, text="Predeterminado", style="Ghost.TButton", command=self._set_quick_message_as_default).grid(
             row=1, column=1, padx=2
         )
-        ttk.Button(qm_frame, text="⚙️ Gestionar Plantillas", style="Ghost.TButton", command=self._open_quick_messages_manager).grid(
+        ttk.Button(qm_frame, text="Gestionar Plantillas", style="Ghost.TButton", command=self._open_quick_messages_manager).grid(
             row=1, column=2, padx=(2, 0)
         )
 
@@ -1134,6 +2269,7 @@ class AlertGui:
             relief="solid",
             borderwidth=1,
         )
+        self._style_text_surface(self.message_text)
         self.message_text.grid(row=8, column=0, columnspan=3, sticky="nsew", pady=(4, 6))
         self.message_text.bind("<<Modified>>", self._on_message_change)
 
@@ -1165,7 +2301,7 @@ class AlertGui:
 
         adv_chk = ttk.Checkbutton(
             adv_header,
-            text="⚙️ Parámetros Avanzados (Event ID)",
+            text="Parámetros Avanzados (Event ID)",
             variable=self._adv_open_var,
             command=_toggle_adv,
         )
@@ -1183,7 +2319,9 @@ class AlertGui:
         self.event_id_var.trace_add("write", self._on_event_id_change)
         self.broadcast_var.trace_add("write", self._update_detected_broadcast)
 
-    def _build_targets(self, frame: ttk.Frame) -> None:
+    def _build_targets(
+        self, frame: ttk.Frame, *, include_schedule_controls: bool = True
+    ) -> None:
         ttk.Label(frame, text="2. Canales y Destinatarios", style="Section.TLabel").grid(
             row=0, column=0, columnspan=3, sticky="w"
         )
@@ -1195,78 +2333,15 @@ class AlertGui:
 
         self._topic_entries = []
         self._lan_port_entries = []
+        self._role_send_controls = []
 
         channel_controls = ttk.Frame(frame, padding=10, style="Card.TFrame")
         channel_controls.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 10))
         self._build_channel_controls(channel_controls)
 
-        # --- SELECCIÓN MULTI-ROL DE DESTINATARIOS (CHECKLIST TÁCTICO) ---
-        target_select_card = ttk.Frame(frame, padding=10, style="Card.TFrame")
-        target_select_card.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-
-        ts_hdr = ttk.Frame(target_select_card)
-        ts_hdr.pack(fill="x", pady=(0, 4))
-        ttk.Label(ts_hdr, text="Selección de Destinatarios para Botón Principal", style="Section.TLabel").pack(side="left")
-
-        def _sel_all_targets():
-            self.target_personal_var.set(True)
-            self.target_estudiantes_var.set(True)
-            self.target_familiar_var.set(True)
-            self._update_smart_send_button()
-
-        def _sel_none_targets():
-            self.target_personal_var.set(False)
-            self.target_estudiantes_var.set(False)
-            self.target_familiar_var.set(False)
-            self._update_smart_send_button()
-
-        ttk.Button(ts_hdr, text="◻️ Limpiar", style="Ghost.TButton", command=_sel_none_targets).pack(side="right", padx=(2, 0))
-        ttk.Button(ts_hdr, text="☑️ Todos", style="Ghost.TButton", command=_sel_all_targets).pack(side="right")
-
-        chk_box = ttk.Frame(target_select_card)
-        chk_box.pack(fill="x", pady=(2, 2))
-        chk_box.columnconfigure(0, weight=1)
-        chk_box.columnconfigure(1, weight=1)
-        chk_box.columnconfigure(2, weight=1)
-
-        def _toggle_target(role_key: str) -> None:
-            if role_key == "personal":
-                self.target_personal_var.set(not self.target_personal_var.get())
-            elif role_key == "estudiantes":
-                self.target_estudiantes_var.set(not self.target_estudiantes_var.get())
-            elif role_key == "familiar":
-                self.target_familiar_var.set(not self.target_familiar_var.get())
-            self._update_smart_send_button()
-
-        self._target_toggle_buttons = {}
-
-        btn_personal = ttk.Button(
-            chk_box,
-            text="☑️ 💼 Personal",
-            command=lambda: _toggle_target("personal"),
-        )
-        btn_personal.grid(row=0, column=0, sticky="ew", padx=3)
-        self._target_toggle_buttons["personal"] = btn_personal
-
-        btn_estudiantes = ttk.Button(
-            chk_box,
-            text="☑️ 🎓 Estudiantes",
-            command=lambda: _toggle_target("estudiantes"),
-        )
-        btn_estudiantes.grid(row=0, column=1, sticky="ew", padx=3)
-        self._target_toggle_buttons["estudiantes"] = btn_estudiantes
-
-        btn_familiar = ttk.Button(
-            chk_box,
-            text="☑️ 👨‍👩‍👧 Familia",
-            command=lambda: _toggle_target("familiar"),
-        )
-        btn_familiar.grid(row=0, column=2, sticky="ew", padx=3)
-        self._target_toggle_buttons["familiar"] = btn_familiar
-
-        # CARDS DE DETALLES POR ROL
+        # CARDS DE DETALLES POR ROL (ENVÍOS RÁPIDOS 1 A 1)
         cards = ttk.Frame(frame, style="Card.TFrame")
-        cards.grid(row=4, column=0, columnspan=3, sticky="ew")
+        cards.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
         for col in range(3):
             cards.columnconfigure(col, weight=1, uniform="roles")
 
@@ -1306,38 +2381,137 @@ class AlertGui:
         for idx, role in enumerate(role_defs):
             self._build_target_card(cards, idx, role)
 
-        # BOTÓN PRINCIPAL INTELIGENTE DE DISPARO INMEDIATO
+        role_cards = cards.winfo_children()
+
+        def _reflow_target_cards(event: tk.Event) -> None:
+            compact = event.width < 480
+            for col in range(3):
+                cards.columnconfigure(
+                    col,
+                    weight=1 if (compact and col == 0) or not compact else 0,
+                    uniform="" if compact else "roles",
+                )
+            for index, role_card in enumerate(role_cards):
+                role_card.grid_configure(
+                    row=index if compact else 0,
+                    column=0 if compact else index,
+                    padx=0 if compact else 4,
+                    pady=(0, 8) if compact and index < len(role_cards) - 1 else 0,
+                )
+
+        cards.bind("<Configure>", _reflow_target_cards)
+
+        # --- SELECCIÓN MULTI-ROL DE DESTINATARIOS PARA BOTÓN PRINCIPAL ---
+        target_select_card = ttk.Frame(frame, padding=10, style="Card.TFrame")
+        target_select_card.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+
+        ts_hdr = ttk.Frame(target_select_card)
+        ts_hdr.pack(fill="x", pady=(0, 4))
+        ttk.Label(ts_hdr, text="Selección de Destinatarios para Botón Principal", style="Section.TLabel").pack(side="left")
+
+        def _sel_all_targets():
+            self.target_personal_var.set(True)
+            self.target_estudiantes_var.set(True)
+            self.target_familiar_var.set(True)
+            self._update_smart_send_button()
+
+        def _sel_none_targets():
+            self.target_personal_var.set(False)
+            self.target_estudiantes_var.set(False)
+            self.target_familiar_var.set(False)
+            self._update_smart_send_button()
+
+        ttk.Button(ts_hdr, text="Limpiar", style="Ghost.TButton", command=_sel_none_targets).pack(side="right", padx=(2, 0))
+        ttk.Button(ts_hdr, text="Todos", style="Ghost.TButton", command=_sel_all_targets).pack(side="right")
+
+        chk_box = ttk.Frame(target_select_card)
+        chk_box.pack(fill="x", pady=(2, 2))
+        chk_box.columnconfigure(0, weight=1)
+        chk_box.columnconfigure(1, weight=1)
+        chk_box.columnconfigure(2, weight=1)
+
+        def _toggle_target(role_key: str) -> None:
+            if role_key == "personal":
+                self.target_personal_var.set(not self.target_personal_var.get())
+            elif role_key == "estudiantes":
+                self.target_estudiantes_var.set(not self.target_estudiantes_var.get())
+            elif role_key == "familiar":
+                self.target_familiar_var.set(not self.target_familiar_var.get())
+            self._update_smart_send_button()
+
+        self._target_toggle_buttons = {}
+
+        btn_personal = ttk.Button(
+            chk_box,
+            text="  Personal",
+            command=lambda: _toggle_target("personal"),
+        )
+        btn_personal.grid(row=0, column=0, sticky="ew", padx=3)
+        self._target_toggle_buttons["personal"] = btn_personal
+
+        btn_estudiantes = ttk.Button(
+            chk_box,
+            text="  Estudiantes",
+            command=lambda: _toggle_target("estudiantes"),
+        )
+        btn_estudiantes.grid(row=0, column=1, sticky="ew", padx=3)
+        self._target_toggle_buttons["estudiantes"] = btn_estudiantes
+
+        btn_familiar = ttk.Button(
+            chk_box,
+            text="  Familia",
+            command=lambda: _toggle_target("familiar"),
+        )
+        btn_familiar.grid(row=0, column=2, sticky="ew", padx=3)
+        self._target_toggle_buttons["familiar"] = btn_familiar
+
+        def _reflow_target_toggles(event: tk.Event) -> None:
+            compact = event.width < 480
+            for col in range(3):
+                chk_box.columnconfigure(
+                    col,
+                    weight=1 if (compact and col == 0) or not compact else 0,
+                    uniform="" if compact else "target_roles",
+                )
+            for index, button in enumerate(self._target_toggle_buttons.values()):
+                button.grid_configure(
+                    row=index if compact else 0,
+                    column=0 if compact else index,
+                    padx=0 if compact else 3,
+                    pady=(0, 4) if compact and index < 2 else 0,
+                )
+
+        chk_box.bind("<Configure>", _reflow_target_toggles)
+
+        if include_schedule_controls:
+            self.schedule_controls_frame = ttk.Frame(frame, padding=10, style="Card.TFrame")
+            self.schedule_controls_frame.grid(
+                row=5, column=0, columnspan=3, sticky="ew", pady=(8, 0)
+            )
+            self._build_schedule_controls(self.schedule_controls_frame)
+
+        # La misma acción cambia según el modo activo del editor compartido.
         self.smart_send_button = ttk.Button(
             frame,
-            text="🚀 ENVIAR ALERTA A TODOS LOS ROLES (3/3)",
+            text="EMITIR ALERTA AHORA",
             style="All.TButton",
-            command=self._send_smart_alert,
+            command=self._submit_current_alert,
         )
-        self.smart_send_button.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 8))
+        self.smart_send_button.grid(
+            row=6, column=0, columnspan=3, sticky="ew", pady=(10, 8)
+        )
         self._register_action_button(self.smart_send_button)
 
-        # PROGRAMACIÓN DIFERIDA (SECUNDARIA AL FINAL)
-        schedule_controls = ttk.Frame(frame, padding=10, style="Card.TFrame")
-        schedule_controls.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, 8))
-        self._build_schedule_controls(schedule_controls)
-
-        self.smart_schedule_button = ttk.Button(
-            frame,
-            text="Programar para Destinatarios Seleccionados",
-            style="Ghost.TButton",
-            command=self._guard_action(self._schedule_smart_alert),
-        )
-        self.smart_schedule_button.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(0, 4))
-        self._register_action_button(self.smart_schedule_button)
-
-        clear_all_button = ttk.Button(
+        self.clear_crisis_button = ttk.Button(
             frame,
             text="Finalizar Crisis Global (Fin de Alerta)",
             style="Ghost.TButton",
             command=self._guard_action(self._send_global_all_clear),
         )
-        clear_all_button.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(4, 0))
-        self._register_action_button(clear_all_button)
+        self.clear_crisis_button.grid(
+            row=7, column=0, columnspan=3, sticky="ew", pady=(4, 0)
+        )
+        self._register_action_button(self.clear_crisis_button)
 
         frame.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)
@@ -1376,6 +2550,24 @@ class AlertGui:
         add_button(1, "fcm", "Solo FCM")
         add_button(2, "both", "LAN + FCM")
 
+        def _reflow_channel_buttons(event: tk.Event) -> None:
+            compact = event.width < 480
+            for col in range(3):
+                buttons_frame.columnconfigure(
+                    col,
+                    weight=1 if (compact and col == 0) or not compact else 0,
+                    uniform="" if compact else "channels",
+                )
+            for index, button in enumerate(self._channel_buttons.values()):
+                button.grid_configure(
+                    row=index if compact else 0,
+                    column=0 if compact else index,
+                    padx=0 if compact else (0, 6) if index < 2 else 0,
+                    pady=(0, 5) if compact and index < 2 else 0,
+                )
+
+        buttons_frame.bind("<Configure>", _reflow_channel_buttons)
+
         metadata_frame = ttk.Frame(frame, style="Card.TFrame")
         metadata_frame.grid(row=3, column=0, sticky="ew", pady=(8, 0))
         metadata_frame.columnconfigure(0, weight=1)
@@ -1412,17 +2604,17 @@ class AlertGui:
         self._sync_channel_buttons()
 
     def _build_schedule_controls(self, frame: ttk.Frame) -> None:
-        ttk.Label(frame, text="Programar envio", style="Section.TLabel").grid(
-            row=0, column=0, columnspan=6, sticky="w"
+        ttk.Label(frame, text="Fecha y hora de ejecución", style="Section.TLabel").grid(
+            row=0, column=0, columnspan=4, sticky="w"
         )
         ttk.Label(
             frame,
-            text="Selecciona fecha y hora local para programar el envio.",
+            text="Usa la hora local del servidor. La programación conservará el contenido, los roles y canales seleccionados arriba.",
             style="Muted.TLabel",
-        ).grid(row=1, column=0, columnspan=6, sticky="w", pady=(0, 8))
+        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 8))
 
         fields = ttk.Frame(frame, style="Card.TFrame")
-        fields.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(0, 8))
+        fields.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(0, 8))
         fields.columnconfigure(0, weight=1)
         fields.columnconfigure(1, weight=1)
 
@@ -1442,8 +2634,17 @@ class AlertGui:
             anchor="w", pady=(4, 0)
         )
 
+        def _reflow_schedule_fields(event: tk.Event) -> None:
+            compact = event.width < 500
+            date_box.grid_configure(row=0, column=0, padx=(0, 6) if not compact else 0, pady=0 if not compact else (0, 6))
+            time_box.grid_configure(row=1 if compact else 0, column=0 if compact else 1, padx=(0, 6) if not compact else 0, pady=0)
+            fields.columnconfigure(0, weight=1)
+            fields.columnconfigure(1, weight=0 if compact else 1)
+
+        fields.bind("<Configure>", _reflow_schedule_fields)
+
         quick = ttk.Frame(frame, padding=8, style="Card.TFrame")
-        quick.grid(row=3, column=0, columnspan=6, sticky="ew")
+        quick.grid(row=3, column=0, columnspan=4, sticky="ew")
         ttk.Label(quick, text="Atajos", style="Muted.TLabel").pack(side="left")
         ttk.Button(
             quick,
@@ -1470,14 +2671,35 @@ class AlertGui:
             command=lambda: self._set_schedule_in(30),
         ).pack(side="left")
 
-        chk_cloud = ttk.Checkbutton(
-            quick,
-            text="⚡ Despachar 100% Nube PHP (Funciona con la PC apagada)",
-            variable=self.cloud_schedule_var
+        dispatch_mode = ttk.Frame(frame, padding=(8, 4), style="Card.TFrame")
+        dispatch_mode.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        ttk.Radiobutton(
+            dispatch_mode,
+            text="Local (Python)",
+            variable=self.schedule_dispatch_mode_var,
+            value="local",
+        ).pack(side="left", anchor="w")
+        ttk.Radiobutton(
+            dispatch_mode,
+            text="Nube PHP (FCM únicamente)",
+            variable=self.schedule_dispatch_mode_var,
+            value="cloud",
+        ).pack(side="left", anchor="w", padx=(12, 0))
+        cloud_description = ttk.Label(
+            dispatch_mode,
+            text=(
+                "Elige un solo despachador. Local usa los canales seleccionados. Nube usa "
+                "solo FCM, depende del cron PHP y aparece en la tabla combinada mientras siga pendiente."
+            ),
+            style="Muted.TLabel",
         )
-        chk_cloud.pack(side="left", padx=(16, 0))
-
-        ttk.Label(quick, text="Hora local del servidor", style="Muted.TLabel").pack(side="right")
+        cloud_description.pack(side="left", padx=(12, 0), fill="x", expand=True)
+        dispatch_mode.bind(
+            "<Configure>",
+            lambda event: cloud_description.configure(
+                wraplength=max(140, event.width - 300)
+            ),
+        )
 
         frame.columnconfigure(0, weight=1)
 
@@ -1485,77 +2707,81 @@ class AlertGui:
         card = ttk.Frame(frame, padding=10, style=role["card_style"])
         card.grid(row=0, column=column, sticky="nsew", padx=4)
 
-        header = ttk.Label(card, text=f"📍 {role['label']}", style=role["header_style"], anchor="center")
+        header = ttk.Label(card, text=f"{role['label']}", style=role["header_style"], anchor="center")
         header.pack(fill="x")
 
         status_box = ttk.Frame(card, style=role["card_style"])
         status_box.pack(fill="x", pady=(6, 4))
 
-        lan_lbl = ttk.Label(status_box, text="🟢 Vía LAN: ACTIVA", style=role["body_style"])
+        lan_lbl = ttk.Label(status_box, text="Vía LAN: ACTIVA", style=role["body_style"])
         lan_lbl.pack(anchor="w", pady=(1, 0))
-        fcm_lbl = ttk.Label(status_box, text="☁️ Vía FCM: ACTIVA", style=role["body_style"])
+        fcm_lbl = ttk.Label(status_box, text="Vía FCM: ACTIVA", style=role["body_style"])
         fcm_lbl.pack(anchor="w", pady=(1, 0))
 
         if not hasattr(self, "_role_card_status_labels"):
             self._role_card_status_labels = []
         self._role_card_status_labels.append((lan_lbl, fcm_lbl))
 
+        direct_action_frame = ttk.Frame(card, style=role["card_style"])
+        direct_action_frame.pack(fill="x", pady=(6, 0))
         send_button = ttk.Button(
-            card,
-            text=f"⚡ Solo {role['label']}",
+            direct_action_frame,
+            text=f"Solo {role['label']}",
             style=role["button_style"],
             command=lambda key=role["key"]: self._send_alert_to_role(key),
         )
-        send_button.pack(fill="x", pady=(6, 2))
+        send_button.pack(fill="x", pady=(0, 2))
         self._register_action_button(send_button)
 
-        ttk.Label(
-            card,
+        send_hint = ttk.Label(
+            direct_action_frame,
             text="(Envío directo exclusivo)",
             style=role["body_style"],
             anchor="center",
-        ).pack(fill="x")
+        )
+        send_hint.pack(fill="x")
+        self._role_send_controls.append(direct_action_frame)
 
     def _build_readings_dashboard(self, frame: ttk.Frame) -> None:
         """Panel para visualizar lecturas de alertas por fecha"""
         header = ttk.Frame(frame, style="Toolbar.TFrame")
         header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
 
-        ttk.Label(
-            header,
-            text="Lecturas de Alertas por Fecha",
-            style="Section.TLabel"
-        ).pack(side="left", padx=(0, 12))
+        date_controls = ttk.Frame(header, style="Toolbar.TFrame")
+        action_controls = ttk.Frame(header, style="Toolbar.TFrame")
+        date_controls.grid(row=0, column=0, sticky="w")
+        action_controls.grid(row=0, column=1, sticky="e")
+        header.columnconfigure(0, weight=1)
 
-        ttk.Label(header, text="Fecha:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Label(date_controls, text="Fecha", style="Muted.TLabel").pack(side="left", padx=(0, 4))
         self.readings_date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
-        date_entry = ttk.Entry(header, textvariable=self.readings_date_var, width=12)
+        date_entry = ttk.Entry(date_controls, textvariable=self.readings_date_var, width=12)
         date_entry.pack(side="left", padx=(0, 6))
 
-        ttk.Button(header, text="◀ Día Ant.", style="Ghost.TButton", command=lambda: self._step_readings_date(-1)).pack(side="left", padx=(0, 4))
-        ttk.Button(header, text="Hoy", style="Ghost.TButton", command=lambda: [self.readings_date_var.set(datetime.now().strftime("%Y-%m-%d")), self._refresh_readings_data()]).pack(side="left", padx=(0, 4))
-        ttk.Button(header, text="Día Sig. ▶", style="Ghost.TButton", command=lambda: self._step_readings_date(1)).pack(side="left", padx=(0, 12))
+        ttk.Button(date_controls, text="", width=3, style="Ghost.TButton", command=lambda: self._step_readings_date(-1)).pack(side="left", padx=(0, 4))
+        ttk.Button(date_controls, text="Hoy", style="Ghost.TButton", command=lambda: [self.readings_date_var.set(datetime.now().strftime("%Y-%m-%d")), self._refresh_readings_data()]).pack(side="left", padx=(0, 4))
+        ttk.Button(date_controls, text="", width=3, style="Ghost.TButton", command=lambda: self._step_readings_date(1)).pack(side="left")
 
         ttk.Button(
-            header,
-            text="Consultar Fecha",
-            style="Accent.TButton",
-            command=self._refresh_readings_data
-        ).pack(side="left")
-
-        ttk.Button(
-            header,
+            action_controls,
             text="Finalizar Crisis Global",
             style="Ghost.TButton",
             command=self._guard_action(self._send_global_all_clear),
         ).pack(side="right", padx=(0, 8))
 
         ttk.Button(
-            header,
+            action_controls,
             text="Actualizar",
             style="Ghost.TButton",
             command=self._refresh_readings_data
         ).pack(side="right")
+
+        def _reflow_readings_toolbar(event: tk.Event) -> None:
+            compact = event.width < 760
+            date_controls.grid_configure(row=0, column=0, columnspan=2 if compact else 1, sticky="w", pady=(0, 6) if compact else 0)
+            action_controls.grid_configure(row=1 if compact else 0, column=0 if compact else 1, sticky="e" if not compact else "w", pady=0)
+
+        header.bind("<Configure>", _reflow_readings_toolbar)
 
         self._readings_role_views = {}
         self._readings_alert_label_map = {}
@@ -1592,10 +2818,12 @@ class AlertGui:
             },
         ]
 
+        role_cards = []
         for col, role in enumerate(role_defs):
             content.columnconfigure(col, weight=1, uniform="readings")
             card = ttk.Frame(content, padding=10, style=role["card_style"])
             card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 0))
+            role_cards.append(card)
 
             ttk.Label(card, text=role["label"], style=role["header_style"], anchor="center").grid(
                 row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8)
@@ -1605,13 +2833,24 @@ class AlertGui:
             ttk.Label(card, textvariable=count_var, style=role["body_style"]).grid(
                 row=1, column=0, columnspan=2, sticky="w", pady=(0, 8)
             )
+            progress_var = tk.DoubleVar(value=0)
+            percent_var = tk.StringVar(value="0%")
+            ttk.Progressbar(
+                card,
+                variable=progress_var,
+                maximum=100,
+                style="Readings.Horizontal.TProgressbar",
+            ).grid(row=2, column=0, sticky="ew", padx=(0, 8), pady=(0, 10))
+            ttk.Label(card, textvariable=percent_var, style=role["body_style"]).grid(
+                row=2, column=1, sticky="e", pady=(0, 10)
+            )
 
             ttk.Label(card, text="Alerta del día", style=role["body_style"]).grid(
-                row=2, column=0, sticky="w"
+                row=3, column=0, sticky="w"
             )
             alert_var = tk.StringVar(value="Sin alertas")
             alert_combo = ttk.Combobox(card, textvariable=alert_var, state="readonly", width=30)
-            alert_combo.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+            alert_combo.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
             alert_combo.bind(
                 "<<ComboboxSelected>>",
                 lambda _event, key=role["key"]: self._update_role_readings(key),
@@ -1620,49 +2859,67 @@ class AlertGui:
             title_var = tk.StringVar(value="-")
             body_var = tk.StringVar(value="-")
 
-            ttk.Label(card, text="Título", style=role["body_style"]).grid(row=4, column=0, sticky="w")
+            ttk.Label(card, text="Título", style=role["body_style"]).grid(row=5, column=0, sticky="w")
             ttk.Label(
                 card,
                 textvariable=title_var,
                 style=role["body_style"],
                 wraplength=260,
                 justify="left",
-            ).grid(row=5, column=0, columnspan=2, sticky="w")
+            ).grid(row=6, column=0, columnspan=2, sticky="w")
 
-            ttk.Label(card, text="Mensaje", style=role["body_style"]).grid(row=6, column=0, sticky="w", pady=(6, 0))
+            ttk.Label(card, text="Mensaje", style=role["body_style"]).grid(row=7, column=0, sticky="w", pady=(6, 0))
             ttk.Label(
                 card,
                 textvariable=body_var,
                 style=role["body_style"],
                 wraplength=260,
                 justify="left",
-            ).grid(row=7, column=0, columnspan=2, sticky="w")
+            ).grid(row=8, column=0, columnspan=2, sticky="w")
 
-            columns = ("DNI", "Nombre", "Curso", "Hora")
+            columns = ("DNI", "Nombre", "Curso", "Hora", "Batería")
             tree = ttk.Treeview(card, columns=columns, show="headings", height=8)
-            tree.column("DNI", anchor="center", width=80)
-            tree.column("Nombre", anchor="w", width=140)
-            tree.column("Curso", anchor="center", width=60)
-            tree.column("Hora", anchor="center", width=60)
+            tree.column("DNI", anchor="center", width=68, minwidth=58, stretch=False)
+            tree.column("Nombre", anchor="w", width=110, minwidth=85, stretch=True)
+            tree.column("Curso", anchor="center", width=45, minwidth=38, stretch=False)
+            tree.column("Hora", anchor="center", width=55, minwidth=48, stretch=False)
+            tree.column("Batería", anchor="center", width=60, minwidth=52, stretch=False)
             for col_name in columns:
-                tree.heading(col_name, text=col_name)
+                tree.heading(col_name, text="Batería" if col_name == "Batería" else col_name)
 
             scrollbar = ttk.Scrollbar(card, orient="vertical", command=tree.yview)
             tree.configure(yscroll=scrollbar.set)
-            tree.grid(row=8, column=0, sticky="nsew", pady=(8, 0))
-            scrollbar.grid(row=8, column=1, sticky="ns", pady=(8, 0))
+            tree.grid(row=9, column=0, sticky="nsew", pady=(8, 0))
+            scrollbar.grid(row=9, column=1, sticky="ns", pady=(8, 0))
             card.columnconfigure(0, weight=1)
-            card.rowconfigure(8, weight=1)
+            card.rowconfigure(9, weight=1)
 
             self._readings_role_views[role["key"]] = {
                 "alert_var": alert_var,
                 "alert_combo": alert_combo,
                 "count_var": count_var,
+                "progress_var": progress_var,
+                "percent_var": percent_var,
                 "title_var": title_var,
                 "body_var": body_var,
                 "tree": tree,
                 "selected_id": None,
             }
+
+        def _on_readings_resize(event: tk.Event) -> None:
+            if event.width < 980:
+                content.columnconfigure(0, weight=1, uniform="")
+                content.columnconfigure(1, weight=0, uniform="")
+                content.columnconfigure(2, weight=0, uniform="")
+                for row, card in enumerate(role_cards):
+                    card.grid_configure(row=row, column=0, padx=0, pady=(0, 8))
+            else:
+                for col in range(3):
+                    content.columnconfigure(col, weight=1, uniform="readings")
+                for col, card in enumerate(role_cards):
+                    card.grid_configure(row=0, column=col, padx=(0 if col == 0 else 8, 0), pady=0)
+
+        content.bind("<Configure>", _on_readings_resize)
 
     def _step_readings_date(self, delta_days: int) -> None:
         try:
@@ -1674,23 +2931,33 @@ class AlertGui:
         self._refresh_readings_data()
 
     def _refresh_readings_data(self) -> None:
-        """Obtiene datos del endpoint y actualiza la tabla para la fecha elegida"""
-        next_refresh_seconds = READINGS_REFRESH_IDLE_SECONDS
-        try:
-            query_date = getattr(self, "readings_date_var", tk.StringVar()).get().strip() or datetime.now().strftime("%Y-%m-%d")
-            data = self._api_request("GET", f"/api/v1/dashboard/today-readings?date={query_date}")
+        """Consulta las lecturas fuera del hilo de Tk y conserva una sola petición activa."""
+        self._readings_refresh_job = None
+        if self._readings_request_in_flight or self._closing:
+            return
 
-            if data.get("status") != "success":
-                logging.error(f"Error Lecturas: {data.get('message', 'Desconocido')}")
-                return
+        query_date = (
+            getattr(self, "readings_date_var", tk.StringVar()).get().strip()
+            or datetime.now().strftime("%Y-%m-%d")
+        )
+        base_url = self._get_api_base_url()
+        self._readings_request_in_flight = True
+        self._readings_request_generation += 1
+        generation = self._readings_request_generation
 
-            alerts = data.get("data", {}).get("alerts", [])
-            next_refresh_seconds = (
-                READINGS_REFRESH_ACTIVE_SECONDS
-                if alerts
-                else READINGS_REFRESH_IDLE_SECONDS
+        def worker() -> tuple[dict, dict[str, int], int]:
+            response = self._api_request(
+                "GET",
+                f"/api/v1/dashboard/today-readings?date={query_date}",
+                base_url=base_url,
+                update_base_url=False,
             )
-            totals_by_role = data.get("data", {}).get("totals_by_role") or {}
+            if response.get("status") != "success":
+                raise RuntimeError(response.get("message", "Error obteniendo lecturas"))
+
+            data = response.get("data", {})
+            alerts = data.get("alerts", [])
+            totals_by_role = data.get("totals_by_role") or {}
             role_totals = {
                 "estudiante": int(totals_by_role.get("estudiante", 0) or 0),
                 "personal": int(totals_by_role.get("personal", 0) or 0),
@@ -1698,96 +2965,141 @@ class AlertGui:
             }
             should_fetch_fallback = not any(role_totals.values())
             if not should_fetch_fallback:
-                for alert in alerts:
-                    for user in alert.get("users", []):
-                        role_key = self._normalize_role_key(user.get("role"))
-                        if role_key and role_totals.get(role_key, 0) == 0:
-                            should_fetch_fallback = True
-                            break
-                    if should_fetch_fallback:
-                        break
+                should_fetch_fallback = any(
+                    (role_key := self._normalize_role_key(user.get("role"))) is not None
+                    and role_totals.get(role_key, 0) == 0
+                    for alert in alerts
+                    for user in alert.get("users", [])
+                )
             if should_fetch_fallback:
-                fallback_totals = self._fetch_role_totals_from_users()
-                if fallback_totals:
-                    for role_key in role_totals:
-                        role_totals[role_key] = max(role_totals[role_key], fallback_totals.get(role_key, 0))
-            self._readings_role_totals = role_totals
-            self._readings_alert_label_map = {}
-            self._readings_alert_label_by_id = {}
-            self._readings_alert_label_map_by_role = {
-                "estudiante": {},
-                "personal": {},
-                "familiar": {},
-            }
-            self._readings_alert_label_by_id_by_role = {
-                "estudiante": {},
-                "personal": {},
-                "familiar": {},
-            }
-            alert_labels_by_role = {
-                "estudiante": [],
-                "personal": [],
-                "familiar": [],
-            }
+                fallback_totals = self._fetch_role_totals_from_users(base_url=base_url)
+                for role_key in role_totals:
+                    role_totals[role_key] = max(
+                        role_totals[role_key], fallback_totals.get(role_key, 0)
+                    )
 
-            for alert in alerts:
-                label = self._format_alert_label(alert)
-                self._readings_alert_label_map[label] = alert
-                message_id = alert.get("message_id")
-                if message_id:
-                    self._readings_alert_label_by_id[message_id] = label
+            refresh_seconds = (
+                READINGS_REFRESH_ACTIVE_SECONDS
+                if alerts
+                else READINGS_REFRESH_IDLE_SECONDS
+            )
+            return data, role_totals, refresh_seconds
 
-                targets = [self._normalize_role_key(role) for role in alert.get("targets", []) if role]
-                targets = [role for role in targets if role]
-                if not targets:
-                    targets = ["estudiante", "personal", "familiar"]
+        def on_success(result: tuple[dict, dict[str, int], int]) -> None:
+            self._readings_request_in_flight = False
+            data, role_totals, refresh_seconds = result
+            date_is_current = query_date == self.readings_date_var.get().strip()
+            request_is_current = generation == self._readings_request_generation
+            if not request_is_current or not date_is_current:
+                if self._current_view in {"home", "readings"}:
+                    self._refresh_readings_data()
+                return
 
-                for role in targets:
-                    role_map = self._readings_alert_label_map_by_role.get(role)
-                    role_ids = self._readings_alert_label_by_id_by_role.get(role)
-                    if role_map is None or role_ids is None:
-                        continue
-                    if label not in role_map:
-                        alert_labels_by_role[role].append(label)
-                    role_map[label] = alert
-                    if message_id:
-                        role_ids[message_id] = label
-
-            for role_key, view in self._readings_role_views.items():
-                combo = view["alert_combo"]
-                alert_var = view["alert_var"]
-                current_id = view.get("selected_id")
-
-                role_labels = alert_labels_by_role.get(role_key, [])
-                role_ids = self._readings_alert_label_by_id_by_role.get(role_key, {})
-                role_map = self._readings_alert_label_map_by_role.get(role_key, {})
-
-                if role_labels:
-                    combo["values"] = role_labels
-                    if current_id and current_id in role_ids:
-                        alert_var.set(role_ids[current_id])
-                    elif alert_var.get() not in role_map:
-                        alert_var.set(role_labels[0])
-                else:
-                    combo["values"] = []
-                    alert_var.set("Sin alertas")
-                    view["selected_id"] = None
-
-                self._update_role_readings(role_key)
-
-        except Exception as e:
-            # v6.5.6: Reportar error en lugar de ignorar silenciosamente
-            logging.error(f"Error Lecturas: {str(e)}")
-        finally:
-            if self._current_view == "readings":
-                if self._readings_refresh_job:
-                    self.root.after_cancel(self._readings_refresh_job)
+            try:
+                self._apply_readings_data(data, role_totals)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "No se pudieron renderizar las confirmaciones de lectura"
+                )
+                refresh_seconds = READINGS_REFRESH_IDLE_SECONDS
+            if self._current_view in {"home", "readings"}:
                 self._readings_refresh_job = self.root.after(
-                    next_refresh_seconds * 1000,
+                    refresh_seconds * 1000,
                     self._refresh_readings_data,
                 )
 
+        def on_error(exc: Exception) -> None:
+            self._readings_request_in_flight = False
+            if generation != self._readings_request_generation:
+                if self._current_view in {"home", "readings"}:
+                    self._refresh_readings_data()
+                return
+            logging.getLogger(__name__).warning(
+                "Consulta de lecturas falló (%s)", type(exc).__name__
+            )
+            if self._current_view in {"home", "readings"}:
+                self._readings_refresh_job = self.root.after(
+                    READINGS_REFRESH_IDLE_SECONDS * 1000,
+                    self._refresh_readings_data,
+                )
+
+        self._submit_ui_task(
+            "Consulta de lecturas",
+            worker,
+            on_success=on_success,
+            on_error=on_error,
+        )
+
+    def _apply_readings_data(
+        self, data: dict, role_totals: dict[str, int]
+    ) -> None:
+        alerts = data.get("alerts", [])
+        self._readings_role_totals = role_totals
+        self._readings_alert_label_map = {}
+        self._readings_alert_label_by_id = {}
+        self._readings_alert_label_map_by_role = {
+            "estudiante": {},
+            "personal": {},
+            "familiar": {},
+        }
+        self._readings_alert_label_by_id_by_role = {
+            "estudiante": {},
+            "personal": {},
+            "familiar": {},
+        }
+        alert_labels_by_role = {
+            "estudiante": [],
+            "personal": [],
+            "familiar": [],
+        }
+
+        for alert in alerts:
+            label = self._format_alert_label(alert)
+            self._readings_alert_label_map[label] = alert
+            message_id = alert.get("message_id")
+            if message_id:
+                self._readings_alert_label_by_id[message_id] = label
+
+            targets = [self._normalize_role_key(role) for role in alert.get("targets", []) if role]
+            targets = [role for role in targets if role]
+            if not targets:
+                targets = ["estudiante", "personal", "familiar"]
+
+            for role in targets:
+                role_map = self._readings_alert_label_map_by_role.get(role)
+                role_ids = self._readings_alert_label_by_id_by_role.get(role)
+                if role_map is None or role_ids is None:
+                    continue
+                if label not in role_map:
+                    alert_labels_by_role[role].append(label)
+                role_map[label] = alert
+                if message_id:
+                    role_ids[message_id] = label
+
+        for role_key, view in self._readings_role_views.items():
+            combo = view["alert_combo"]
+            alert_var = view["alert_var"]
+            current_id = view.get("selected_id")
+
+            role_labels = alert_labels_by_role.get(role_key, [])
+            role_ids = self._readings_alert_label_by_id_by_role.get(role_key, {})
+            role_map = self._readings_alert_label_map_by_role.get(role_key, {})
+
+            if role_labels:
+                combo["values"] = role_labels
+                if current_id and current_id in role_ids:
+                    alert_var.set(role_ids[current_id])
+                elif alert_var.get() not in role_map:
+                    alert_var.set(role_labels[0])
+            else:
+                combo["values"] = []
+                alert_var.set("Sin alertas")
+                view["selected_id"] = None
+
+            self._update_role_readings(role_key)
+
     def _stop_readings_auto_refresh(self) -> None:
+        self._readings_request_generation += 1
         if self._readings_refresh_job:
             try:
                 self.root.after_cancel(self._readings_refresh_job)
@@ -1807,11 +3119,10 @@ class AlertGui:
             dt_utc = datetime.fromisoformat(raw)
             if dt_utc.tzinfo is None:
                 dt_utc = dt_utc.replace(tzinfo=timezone.utc)
-            # Convertir explícitamente a local
-            dt_local = dt_utc.astimezone()
+            dt_local = dt_utc.astimezone(ARGENTINA_TIMEZONE)
             if only_time:
                 return dt_local.strftime("%H:%M:%S")
-            return dt_local.strftime("%d/%m/%y %H:%M:%S")
+            return dt_local.strftime("%d/%m/%Y %H:%M")
         except Exception:
             return value
 
@@ -1848,14 +3159,21 @@ class AlertGui:
         }
         return aliases.get(normalized)
 
-    def _fetch_role_totals_from_users(self) -> dict[str, int]:
+    def _fetch_role_totals_from_users(
+        self, *, base_url: str | None = None
+    ) -> dict[str, int]:
         now_ts = datetime.now().timestamp()
         if self._user_totals_cache and self._user_totals_cache_at is not None:
             if now_ts - self._user_totals_cache_at < 300:
                 return dict(self._user_totals_cache)
 
         try:
-            response = self._api_request("GET", "/api/users?include_inactive=true")
+            response = self._api_request(
+                "GET",
+                "/api/users?include_inactive=true",
+                base_url=base_url,
+                update_base_url=False,
+            )
         except RuntimeError:
             return {}
         if response.get("status") != "success":
@@ -1896,6 +3214,7 @@ class AlertGui:
             count_var = view.get("count_var")
             if count_var:
                 count_var.set(f"Leídos: 0 / {total_users}")
+            self._set_reading_progress(view, 0, total_users)
             return
 
         view["selected_id"] = alert.get("message_id")
@@ -1923,12 +3242,27 @@ class AlertGui:
             if hora and len(hora) > 5:
                 hora = hora[:5]
 
-            tree.insert("", "end", values=(dni, name, grade, hora))
+            # Telemetría de batería (v8.2.0)
+            bat_val = user.get("battery")
+            bat_str = f"{bat_val}% " if (bat_val is not None and bat_val != "") else "-"
+
+            tree.insert("", "end", values=(dni, name, grade, hora, bat_str))
 
         total_users = self._readings_role_totals.get(role_key, 0)
         count_var = view.get("count_var")
         if count_var:
             count_var.set(f"Leídos: {len(readers)} / {total_users}")
+        self._set_reading_progress(view, len(readers), total_users)
+
+    @staticmethod
+    def _set_reading_progress(view: dict, read_count: int, total_count: int) -> None:
+        progress = view.get("progress_var")
+        percentage = view.get("percent_var")
+        value = round(read_count / total_count * 100) if total_count > 0 else 0
+        if progress is not None:
+            progress.set(value)
+        if percentage is not None:
+            percentage.set(f"{value}%")
 
     def _build_log(self, frame: ttk.Frame) -> None:
         ttk.Label(frame, text="Actividad reciente", style="Section.TLabel").grid(row=0, column=0, sticky="w")
@@ -1944,42 +3278,64 @@ class AlertGui:
             borderwidth=0,
             state="disabled",
         )
+        self._style_text_surface(self.log_text)
         self.log_text.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(1, weight=1)
 
-    def _build_schedule_list(self, frame: ttk.Frame) -> None:
+    def _build_schedule_list(
+        self,
+        frame: ttk.Frame,
+        *,
+        show_future_radar: bool = True,
+    ) -> None:
         header = ttk.Frame(frame, style="Toolbar.TFrame")
         header.pack(fill="x", pady=(0, 10))
-        ttk.Label(header, text="Gestión y Planificación de Alertas Programadas", style="Section.TLabel").pack(side="left")
+        ttk.Label(header, text="Historial de alertas programadas", style="Section.TLabel").pack(side="left")
         ttk.Label(
             header,
             text=f"Auto refresco cada {SCHEDULE_AUTO_REFRESH_SECONDS}s",
             style="Muted.TLabel",
         ).pack(side="right")
+        self.schedule_summary_var = tk.StringVar(value="Esperando datos de programaciones…")
+        self._schedule_summary_vars.append(self.schedule_summary_var)
+        ttk.Label(
+            frame,
+            textvariable=self.schedule_summary_var,
+            style="Muted.TLabel",
+            wraplength=900,
+            justify="left",
+        ).pack(fill="x", pady=(0, 8))
 
-        # MAIN GRID 2 COLUMNAS (Side-by-Side Dashboard)
         grid = ttk.Frame(frame, style="Main.TFrame")
         grid.pack(fill="both", expand=True)
-        grid.columnconfigure(0, weight=3, uniform="sch_cols")
-        grid.columnconfigure(1, weight=2, uniform="sch_cols")
+        grid.columnconfigure(0, weight=3 if show_future_radar else 1, uniform="sch_cols")
+        if show_future_radar:
+            grid.columnconfigure(1, weight=2, uniform="sch_cols")
+        grid.rowconfigure(0, weight=1)
 
         # ==========================================
         # COLUMNA IZQUIERDA: TABLA PRINCIPAL DE HISTORIAL
         # ==========================================
         left_card = ttk.Frame(grid, padding=12, style="Panel.TFrame")
-        left_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        left_card.grid(
+            row=0,
+            column=0,
+            columnspan=2 if show_future_radar else 1,
+            sticky="nsew",
+            padx=(0, 6) if show_future_radar else 0,
+        )
 
         filter_frame = ttk.Frame(left_card, style="Toolbar.TFrame")
         filter_frame.pack(fill="x", pady=(0, 8))
         ttk.Label(filter_frame, text="Estado:").pack(side="left")
-        status_values = ["todos", "scheduled", "sending", "sent", "expired", "failed", "cancelled"]
+        status_values = ["Todos los Estados", "Pendiente", "Enviando", "Enviado", "Parcial", "Fallido", "Cancelado", "Vencido"]
         status_combo = ttk.Combobox(
             filter_frame,
             textvariable=self.schedule_filter_var,
             values=status_values,
             state="readonly",
-            width=12,
+            width=16,
         )
         status_combo.pack(side="left", padx=(6, 12))
         status_combo.bind("<<ComboboxSelected>>", lambda _event: self._refresh_schedules())
@@ -2012,55 +3368,123 @@ class AlertGui:
         cancel_all.pack(side="left", padx=(6, 0))
         self._register_action_button(cancel_all)
 
-        columns = ("id", "status", "send_at", "targets", "title")
-        tree = ttk.Treeview(left_card, columns=columns, show="headings", height=12)
+        tree_frame = ttk.Frame(left_card, style="Panel.TFrame")
+        tree_frame.pack(fill="both", expand=True)
+        tree_frame.rowconfigure(0, weight=1)
+        tree_frame.columnconfigure(0, weight=1)
+
+        columns = ("origin", "id", "status", "send_at", "cloud_mode", "targets", "title")
+        tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=12)
+        tree.heading("origin", text="Origen")
         tree.heading("id", text="ID")
         tree.heading("status", text="Estado")
         tree.heading("send_at", text="Fecha/Hora")
+        tree.heading("cloud_mode", text="Despacho")
         tree.heading("targets", text="Destinos")
         tree.heading("title", text="Título")
-        tree.column("id", width=50, anchor="center")
-        tree.column("status", width=80, anchor="center")
-        tree.column("send_at", width=140, anchor="w")
-        tree.column("targets", width=160, anchor="w")
-        tree.column("title", width=180, anchor="w")
+        tree.column("origin", width=82, anchor="center")
+        tree.column("id", width=45, anchor="center")
+        tree.column("status", width=95, anchor="center")
+        tree.column("send_at", width=130, anchor="center")
+        tree.column("cloud_mode", width=100, anchor="center")
+        tree.column("targets", width=140, anchor="w")
+        tree.column("title", width=160, anchor="w")
 
-        tree.pack(side="left", fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(left_card, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
+        tree.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        horizontal_scrollbar = ttk.Scrollbar(tree_frame, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal_scrollbar.set)
+        horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
 
         tree.tag_configure("error", foreground=self.colors["danger"])
         tree.tag_configure("expired", foreground=self.colors["muted"])
         tree.tag_configure("sent", foreground=self.colors["success"])
+        tree.tag_configure("partial", foreground=self.colors["warning"])
         tree.tag_configure("scheduled", foreground=self.colors["accent"])
+        tree.tag_configure("upcoming", foreground=self.colors["accent_glow"])
+        tree.tag_configure("sending", foreground=self.colors["operational"])
         tree.tag_configure("cancelled", foreground=self.colors["muted"])
 
         self._schedule_tree = tree
+        self._schedule_trees.append(tree)
         self._schedule_scrollbar = scrollbar
+        self._schedule_scrollbars.append(scrollbar)
 
-        # ==========================================
-        # COLUMNA DERECHA: RADAR DE PROGRAMACIONES FUTURAS
-        # ==========================================
-        right_card = ttk.Frame(grid, padding=12, style="Panel.TFrame")
-        right_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        if show_future_radar:
+            right_card = ttk.Frame(grid, padding=12, style="Panel.TFrame")
+            right_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
-        ttk.Label(right_card, text="Radar de Envíos Futuros (Próximos)", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
-        ttk.Label(
-            right_card,
-            text="Próximas alertas agendadas ordenadas por cercanía en el tiempo.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(0, 8))
+            ttk.Label(
+                right_card,
+                text="Radar de Envíos Futuros (Próximos)",
+                style="Section.TLabel",
+            ).pack(anchor="w", pady=(0, 4))
+            ttk.Label(
+                right_card,
+                text="Próximas alertas agendadas ordenadas por cercanía en el tiempo.",
+                style="Muted.TLabel",
+            ).pack(anchor="w", pady=(0, 8))
 
-        self.future_schedules_text = scrolledtext.ScrolledText(
-            right_card, height=14, wrap="word", font=self.fonts["small"]
-        )
-        self.future_schedules_text.pack(fill="both", expand=True)
+            future_schedules_text = scrolledtext.ScrolledText(
+                right_card,
+                height=14,
+                wrap="word",
+                font=self.fonts["mono"],
+                background=self.colors["log_bg"],
+                foreground=self.colors["log_fg"],
+                insertbackground=self.colors["accent_glow"],
+                relief="flat",
+                borderwidth=0,
+            )
+            self._style_text_surface(future_schedules_text)
+            future_schedules_text.pack(fill="both", expand=True)
+            self._schedule_future_texts.append(future_schedules_text)
+
+            def _on_schedule_resize(event: tk.Event) -> None:
+                if event.width < 900:
+                    grid.columnconfigure(0, weight=1, uniform="")
+                    grid.columnconfigure(1, weight=0, uniform="")
+                    left_card.grid_configure(row=0, column=0, columnspan=1, padx=0, pady=(0, 10))
+                    right_card.grid_configure(row=1, column=0, padx=0, pady=0)
+                else:
+                    grid.columnconfigure(0, weight=3, uniform="sch_cols")
+                    grid.columnconfigure(1, weight=2, uniform="sch_cols")
+                    left_card.grid_configure(
+                        row=0,
+                        column=0,
+                        columnspan=1,
+                        padx=(0, 6),
+                        pady=0,
+                    )
+                    right_card.grid_configure(row=0, column=1, padx=(6, 0), pady=0)
+
+            grid.bind("<Configure>", _on_schedule_resize)
 
     def _configure_logging(self) -> None:
         handler = TkLogHandler(self.log_text)
+        self._log_handler = handler
         configure_logging(handler=handler)
         logging.getLogger(__name__).info("Interfaz grafica lista.")
+
+    def _style_text_surface(self, widget: tk.Text) -> None:
+        widget.configure(
+            highlightthickness=1,
+            highlightbackground=self.colors["border"],
+            highlightcolor=self.colors["accent"],
+            selectbackground=self.colors["accent_dark"],
+            selectforeground="#FFFFFF",
+        )
+        scrollbar = getattr(widget, "vbar", None)
+        if scrollbar is not None:
+            scrollbar.configure(
+                background=self.colors["card_alt"],
+                activebackground=self.colors["card_hover"],
+                troughcolor=self.colors["bg"],
+                borderwidth=0,
+                highlightthickness=0,
+                relief="flat",
+            )
 
     def _register_action_button(self, button: ttk.Button) -> None:
         self._action_buttons.append(button)
@@ -2097,35 +3521,57 @@ class AlertGui:
     def _run_action_in_background(
         self,
         label: str,
-        worker,
-        on_done=None,
+        worker: Callable[[], Any],
+        on_done: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
     ) -> None:
         if self._action_in_progress:
             return
         self._set_action_busy(True)
 
-        def task() -> None:
+        def finish(result: Any) -> None:
             try:
-                worker()
-            except Exception:
-                logging.getLogger(__name__).exception("Error en %s", label)
-            finally:
                 if on_done:
-                    self.root.after(0, on_done)
-                self.root.after(0, lambda: self._set_action_busy(False))
+                    on_done(result)
+            finally:
+                self._set_action_busy(False)
 
-        threading.Thread(target=task, daemon=True).start()
+        def fail(exc: Exception) -> None:
+            logging.getLogger(__name__).warning(
+                "%s falló (%s)", label, type(exc).__name__
+            )
+            try:
+                if on_error:
+                    on_error(exc)
+                else:
+                    messagebox.showerror(
+                        f"Error: {label}",
+                        f"No se pudo completar la operación.\n\n{exc}",
+                        parent=self.root,
+                    )
+            finally:
+                self._set_action_busy(False)
+
+        if not self._submit_ui_task(
+            label,
+            worker,
+            on_success=finish,
+            on_error=fail,
+        ):
+            self._set_action_busy(False)
 
     @staticmethod
     def _hex_to_rgb(value: str) -> tuple[int, int, int]:
         value = value.lstrip("#")
         return tuple(int(value[i : i + 2], 16) for i in (0, 2, 4))
 
-    def _draw_header(self, event: tk.Event) -> None:
+    def _draw_header(self, event: tk.Event | None = None) -> None:
         canvas = self.header
         canvas.delete("all")
-        width = event.width
-        height = event.height
+        width = event.width if event is not None else canvas.winfo_width()
+        height = event.height if event is not None else canvas.winfo_height()
+        if width <= 1 or height <= 1:
+            return
 
         start_color = self._hex_to_rgb(self.colors["header_start"])
         end_color = self._hex_to_rgb(self.colors["header_end"])
@@ -2137,25 +3583,74 @@ class AlertGui:
             color = f"#{r:02x}{g:02x}{b:02x}"
             canvas.create_line(0, i, width, i, fill=color)
 
-        canvas.create_oval(width - 190, -52, width + 28, 128, fill=self.colors["header_orb_1"], outline="")
-        canvas.create_oval(width - 76, 8, width + 112, 192, fill=self.colors["header_orb_2"], outline="")
-
+        canvas.create_rectangle(0, height - 2, width, height, fill=self.colors["accent"], outline="")
+        canvas.create_oval(width - 240, -100, width + 20, 130, fill=self.colors["header_orb_1"], outline="")
         canvas.create_text(
             24,
-            25,
-            text="Centro de Mando Táctico",
+            23,
+            text="SISTEMA ÁNGEL GUARDIÁN",
             anchor="w",
-            fill="#FFFFFF",
+            fill=self.colors["accent_glow"],
+            font=self.fonts["small_bold"],
+        )
+        canvas.create_text(
+            24,
+            51,
+            text="Centro de operaciones",
+            anchor="w",
+            fill=self.colors["text"],
             font=self.fonts["display"],
         )
-        canvas.create_text(
-            24,
-            50,
-            text="SISTEMA ÁNGEL GUARDIÁN - ESTADO: OPERATIVO",
-            anchor="w",
-            fill=self.colors["header_subtext"],
-            font=self.fonts["mono"],
-        )
+
+        if width < 500:
+            return
+
+        lan_enabled = bool(getattr(self, "enable_lan_var", None) and self.enable_lan_var.get())
+        fcm_ready = bool(getattr(self, "_fcm_available", False))
+        fcm_enabled = bool(getattr(self, "enable_fcm_var", None) and self.enable_fcm_var.get())
+        credits = getattr(self, "_operational_credits_remaining", None)
+        limit = getattr(self, "_operational_credits_limit", OPERATIONAL_DAILY_LIMIT)
+
+        badges = [
+            ("LAN", "HABILITADA" if lan_enabled else "INACTIVA", self.colors["success"] if lan_enabled else self.colors["muted"]),
+            (
+                "FCM",
+                "HABILITADA" if fcm_ready and fcm_enabled else "CONFIGURAR" if not fcm_ready else "INACTIVA",
+                self.colors["success"] if fcm_ready and fcm_enabled else self.colors["warning"] if not fcm_ready else self.colors["muted"],
+            ),
+            ("AVISOS", f"{credits}/{limit}" if credits is not None else "—", self.colors["accent_glow"]),
+        ]
+        badge_widths = (76, 94, 98)
+        gap = 7
+        total_width = sum(badge_widths) + gap * (len(badges) - 1)
+        x = max(270, width - total_width - 20)
+        for (label, value, state_color), badge_width in zip(badges, badge_widths):
+            canvas.create_rectangle(
+                x,
+                24,
+                x + badge_width,
+                59,
+                fill=self.colors["card"],
+                outline=self.colors["border"],
+            )
+            canvas.create_oval(x + 9, 36, x + 17, 44, fill=state_color, outline="")
+            canvas.create_text(
+                x + 22,
+                34,
+                text=label,
+                anchor="w",
+                fill=self.colors["muted"],
+                font=self.fonts["small"],
+            )
+            canvas.create_text(
+                x + 22,
+                49,
+                text=value,
+                anchor="w",
+                fill=self.colors["text"],
+                font=self.fonts["small_bold"],
+            )
+            x += badge_width + gap
 
     def _generate_event_id(self) -> None:
         self._set_event_id(generate_event_id(), auto=True)
@@ -2170,7 +3665,7 @@ class AlertGui:
         if len(value) > TITLE_LIMIT:
             value = value[:TITLE_LIMIT]
             self.title_var.set(value)
-        color = self.colors["personal"] if len(value) >= TITLE_LIMIT else self.colors["muted"]
+        color = self.colors["warning"] if len(value) >= TITLE_LIMIT else self.colors["muted"]
         self.title_count_label.configure(text=f"{len(value)}/{TITLE_LIMIT}", foreground=color)
         self._title_updating = False
         if not self._enforce_payload_limit():
@@ -2196,13 +3691,33 @@ class AlertGui:
         if filename:
             self.credentials_var.set(filename)
 
+    def _get_default_title_for_category(self, category: str) -> str:
+        cat = (category or "OPERATIONAL").strip().upper()
+        titles = {
+            "EMERGENCY": "ALERTA DE EMERGENCIA ESCOLAR",
+            "SIMULACRO": "SIMULACRO INSTITUCIONAL",
+            "OPERATIONAL": "AVISO OPERATIVO URGENTE",
+        }
+        return titles.get(cat, getattr(self.config, "default_title", "ALERTA ESCOLAR"))
+
     def _toggle_title(self) -> None:
         use_default = self.use_default_title_var.get()
+        if hasattr(self, "config") and self.config and hasattr(self, "config_path") and self.config_path:
+            self.config.use_default_title = use_default
+            try:
+                save_config(self.config, self.config_path)
+            except Exception as e:
+                logger.debug("Error guardando preferencia de título por defecto: %s", e)
+
         if use_default:
-            self.title_var.set(self.config.default_title)
-            self.title_entry.configure(state="disabled")
+            cat = self._get_current_category_key()
+            default_t = self._get_default_title_for_category(cat)
+            self.title_var.set(default_t)
+            if hasattr(self, "title_entry") and self.title_entry:
+                self.title_entry.configure(state="disabled")
         else:
-            self.title_entry.configure(state="normal")
+            if hasattr(self, "title_entry") and self.title_entry:
+                self.title_entry.configure(state="normal")
         self._on_title_change()
 
     def _on_message_change(self, event: tk.Event) -> None:
@@ -2223,10 +3738,11 @@ class AlertGui:
         return self.message_text.get("1.0", "end-1c")
 
     def _resolve_title_for_payload(self) -> str:
+        cat = self._get_current_category_key()
         if self.use_default_title_var.get():
-            base = self.config.default_title or "Alerta Escolar"
+            base = self._get_default_title_for_category(cat)
         else:
-            base = self.title_var.get().strip() or self.config.default_title or "Alerta Escolar"
+            base = self.title_var.get().strip() or self._get_default_title_for_category(cat)
         return base
 
     def _title_with_channel(self, title: str, channel: str) -> str:
@@ -2264,7 +3780,7 @@ class AlertGui:
     def _show_limit_hint(self, text: str) -> None:
         if self._limit_hint_label is None:
             return
-        self._limit_hint_label.configure(text=text, foreground=self.colors["personal"])
+        self._limit_hint_label.configure(text=text, foreground=self.colors["warning"])
 
     def _clear_limit_hint(self) -> None:
         if self._limit_hint_label is None:
@@ -2299,7 +3815,7 @@ class AlertGui:
             "Cuerpo del mensaje: "
             f"{used_chars}/{MESSAGE_BODY_LIMIT} caracteres"
         )
-        color = self.colors["personal"] if used_chars >= MESSAGE_BODY_LIMIT else self.colors["muted"]
+        color = self.colors["warning"] if used_chars >= MESSAGE_BODY_LIMIT else self.colors["muted"]
         label.configure(foreground=color, text=text)
 
     def _is_text_custom_edited(self) -> bool:
@@ -2327,6 +3843,10 @@ class AlertGui:
         self._sync_category_buttons()
         self._refresh_quick_messages_combo()
         self._update_smart_send_button()
+
+        if self.use_default_title_var.get():
+            default_t = self._get_default_title_for_category(normalized)
+            self.title_var.set(default_t)
 
         if not has_custom_edits:
             self._apply_quick_message()
@@ -2356,10 +3876,10 @@ class AlertGui:
         self.config.quick_messages[cat] = sanitized
 
         target_groups = [
-            ("TODOS", "🟦 ─── TODOS ───", "🔵"),
-            ("PERSONAL", "🟫 ─── PERSONAL ───", "🟤"),
-            ("ESTUDIANTES", "🟦 ─── ESTUDIANTES ───", "🔷"),
-            ("FAMILIA", "🟩 ─── FAMILIAS ───", "🟢"),
+            ("TODOS", "  TODOS ", ""),
+            ("PERSONAL", "  PERSONAL ", ""),
+            ("ESTUDIANTES", "  ESTUDIANTES ", ""),
+            ("FAMILIA", "  FAMILIAS ", ""),
         ]
 
         combobox_values = []
@@ -2376,7 +3896,7 @@ class AlertGui:
             else:
                 for m in group_msgs:
                     orig_idx = sanitized.index(m)
-                    prefix = "   ⭐ " if orig_idx == 0 else f"   {orig_idx + 1}. "
+                    prefix = "    " if orig_idx == 0 else f"   {orig_idx + 1}. "
                     formatted_item = f"{prefix}{m['title']}"
                     combobox_values.append(formatted_item)
                     self._item_template_map[formatted_item] = m
@@ -2389,9 +3909,9 @@ class AlertGui:
             test_qm = load_test_quick_messages(Path(self.config_path).parent / "test_quick_messages.json")
             test_msgs = test_qm.get(cat, [])
             if test_msgs:
-                combobox_values.append("🧪 ─── PLANTILLAS DE PRUEBA / ENSAYO ───")
+                combobox_values.append("  PLANTILLAS DE PRUEBA / ENSAYO ")
                 for tm in test_msgs:
-                    formatted_item = f"   🧪 [{tm.get('target', 'TODOS')}] {tm.get('title', '')}"
+                    formatted_item = f"    [{tm.get('target', 'TODOS')}] {tm.get('title', '')}"
                     combobox_values.append(formatted_item)
                     self._item_template_map[formatted_item] = tm
 
@@ -2408,13 +3928,13 @@ class AlertGui:
         msgs = self.config.quick_messages.get(cat, [])
         selected_raw = self.quick_message_var.get()
 
-        if selected_raw.startswith("═") or "───" in selected_raw or "sin plantillas" in selected_raw:
+        if selected_raw.startswith("") or "" in selected_raw or "sin plantillas" in selected_raw:
             messagebox.showwarning("Selección Requerida", "Seleccione una plantilla válida para marcarla como predeterminada.")
             return
 
         target_msg = getattr(self, "_item_template_map", {}).get(selected_raw)
         if not target_msg:
-            clean_title = selected_raw.replace("⭐ ", "").replace("• ", "").strip()
+            clean_title = selected_raw.replace(" ", "").replace("• ", "").strip()
             for m in msgs:
                 if m.get("title", "").strip() == clean_title:
                     target_msg = m
@@ -2438,18 +3958,19 @@ class AlertGui:
         self._refresh_quick_messages_combo()
         self._apply_quick_message()
 
-        messagebox.showinfo("Predeterminado Guardado", f"⭐ '{default_msg.get('title')}' guardado como predeterminado para acceso rápido en {cat}.")
+        messagebox.showinfo("Predeterminado Guardado", f"'{default_msg.get('title')}' guardado como predeterminado para acceso rápido en {cat}.")
 
     def _open_quick_messages_manager(self) -> None:
         cat = self._get_current_category_key()
         category_names = {
-            "EMERGENCY": "🔴 EMERGENCIA ESCOLAR",
-            "SIMULACRO": "🟣 SIMULACRO INSTITUCIONAL",
-            "OPERATIONAL": "🟠 AVISO OPERATIVO",
+            "EMERGENCY": "EMERGENCIA ESCOLAR",
+            "SIMULACRO": "SIMULACRO INSTITUCIONAL",
+            "OPERATIONAL": "AVISO OPERATIVO",
         }
         cat_label = category_names.get(cat, cat)
 
         dialog = tk.Toplevel(self.root)
+        dialog.configure(background=self.colors["bg"])
         dialog.title(f"Gestionar Plantillas Rápidas Oficiales - {cat_label}")
         dialog.geometry("780x520")
         dialog.transient(self.root)
@@ -2460,13 +3981,13 @@ class AlertGui:
 
         title_box = ttk.Frame(header_frame)
         title_box.pack(fill="x")
-        ttk.Label(title_box, text=f"⚙️ Plantillas Predefinidas Oficiales: {cat_label}", style="Section.TLabel").pack(side="left")
+        ttk.Label(title_box, text=f"Plantillas Predefinidas Oficiales: {cat_label}", style="Section.TLabel").pack(side="left")
 
         limit_badge_var = tk.StringVar()
         limit_label = ttk.Label(title_box, textvariable=limit_badge_var, style="Muted.TLabel", font=self.fonts["body_bold"])
         limit_label.pack(side="right")
 
-        ttk.Label(header_frame, text="Administra las plantillas rápidas oficiales. La plantilla #1 marcada con ⭐ se utiliza como el Disparo Rápido de Pánico en la Portada.", style="Muted.TLabel", wraplength=720).pack(anchor="w", pady=(2, 0))
+        ttk.Label(header_frame, text="Administra las plantillas rápidas oficiales. La plantilla #1 se utiliza como el Disparo Rápido de Pánico en la Portada.", style="Muted.TLabel", wraplength=720).pack(anchor="w", pady=(2, 0))
 
         content_grid = ttk.Frame(dialog, padding=(14, 0, 14, 10))
         content_grid.pack(fill="both", expand=True)
@@ -2479,7 +4000,21 @@ class AlertGui:
 
         ttk.Label(left_frame, text="Plantillas Oficiales", style="Section.TLabel").pack(anchor="w", padx=8, pady=(8, 4))
 
-        list_box = tk.Listbox(left_frame, font=self.fonts["body"], selectmode="browse", height=12, highlightthickness=0)
+        list_box = tk.Listbox(
+            left_frame,
+            font=self.fonts["body"],
+            selectmode="browse",
+            height=12,
+            background=self.colors["input_bg"],
+            foreground=self.colors["text"],
+            selectbackground=self.colors["accent_dark"],
+            selectforeground="#FFFFFF",
+            highlightthickness=1,
+            highlightbackground=self.colors["border"],
+            highlightcolor=self.colors["accent"],
+            relief="flat",
+            borderwidth=0,
+        )
         list_box.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=(0, 8))
 
         sb = ttk.Scrollbar(left_frame, orient="vertical", command=list_box.yview)
@@ -2500,7 +4035,19 @@ class AlertGui:
 
         ttk.Label(right_frame, text="Cuerpo del mensaje:", style="Muted.TLabel").pack(anchor="w")
 
-        prev_text_box = scrolledtext.ScrolledText(right_frame, height=7, wrap="word", font=self.fonts["body"], state="disabled")
+        prev_text_box = scrolledtext.ScrolledText(
+            right_frame,
+            height=7,
+            wrap="word",
+            font=self.fonts["body"],
+            background=self.colors["log_bg"],
+            foreground=self.colors["log_fg"],
+            insertbackground=self.colors["accent_glow"],
+            relief="flat",
+            borderwidth=0,
+            state="disabled",
+        )
+        self._style_text_surface(prev_text_box)
         prev_text_box.pack(fill="both", expand=True, pady=(2, 10))
 
         btn_box = ttk.Frame(right_frame)
@@ -2518,7 +4065,7 @@ class AlertGui:
         def _update_preview(event=None):
             orig_idx = _get_selected_msg_index()
             msgs = self.config.quick_messages.get(cat, [])
-            limit_badge_var.set(f"📊 Capacidad: {len(msgs)} / 24 plantillas oficiales")
+            limit_badge_var.set(f"Capacidad: {len(msgs)} / 24 plantillas oficiales")
 
             if orig_idx is None or orig_idx >= len(msgs):
                 prev_title_var.set("Seleccione una plantilla")
@@ -2530,9 +4077,9 @@ class AlertGui:
 
             curr = msgs[orig_idx]
             target_badge = f"[{curr.get('target', 'TODOS')}]"
-            prev_title_var.set(f"📌 {target_badge} {curr.get('title', '')}")
+            prev_title_var.set(f"{target_badge} {curr.get('title', '')}")
             if orig_idx == 0:
-                prev_status_var.set(f"⭐ PREDETERMINADO | Destinatario: {curr.get('target', 'TODOS')}")
+                prev_status_var.set(f"PREDETERMINADO | Destinatario: {curr.get('target', 'TODOS')}")
             else:
                 prev_status_var.set(f"Plantilla #{orig_idx + 1} | Destinatario: {curr.get('target', 'TODOS')}")
 
@@ -2549,10 +4096,10 @@ class AlertGui:
             msgs = self.config.quick_messages.get(cat, [])
 
             target_groups = [
-                ("TODOS", "🟦 ─── TODOS ───"),
-                ("PERSONAL", "🟫 ─── PERSONAL ───"),
-                ("ESTUDIANTES", "🟦 ─── ESTUDIANTES ───"),
-                ("FAMILIA", "🟩 ─── FAMILIAS ───"),
+                ("TODOS", "TODOS"),
+                ("PERSONAL", "PERSONAL"),
+                ("ESTUDIANTES", "ESTUDIANTES"),
+                ("FAMILIA", "FAMILIAS"),
             ]
 
             first_sel_listbox_idx = None
@@ -2571,7 +4118,7 @@ class AlertGui:
                     current_lb_idx += 1
                 else:
                     for orig_idx, m in group_items:
-                        prefix = "⭐ " if orig_idx == 0 else f"{orig_idx + 1}. "
+                        prefix = " " if orig_idx == 0 else f"{orig_idx + 1}. "
                         display_text = f"   {prefix}{m.get('title', '')}"
                         list_box.insert(tk.END, display_text)
                         dialog_item_map[current_lb_idx] = orig_idx
@@ -2583,7 +4130,7 @@ class AlertGui:
 
                         current_lb_idx += 1
 
-            limit_badge_var.set(f"📊 Capacidad: {len(msgs)} / 24 plantillas oficiales")
+            limit_badge_var.set(f"Capacidad: {len(msgs)} / 24 plantillas oficiales")
             final_sel = target_sel_listbox_idx if target_sel_listbox_idx is not None else first_sel_listbox_idx
             if final_sel is not None:
                 list_box.selection_set(final_sel)
@@ -2635,7 +4182,7 @@ class AlertGui:
             self._refresh_quick_messages_combo()
             _refresh_dialog_list(0)
             self._apply_quick_message()
-            messagebox.showinfo("Predeterminado Guardado", f"⭐ '{item.get('title')}' guardado como predeterminado para {cat_label}.", parent=dialog)
+            messagebox.showinfo("Predeterminado Guardado", f"'{item.get('title')}' guardado como predeterminado para {cat_label}.", parent=dialog)
 
         def _dlg_delete():
             orig_idx = _get_selected_msg_index()
@@ -2667,7 +4214,7 @@ class AlertGui:
             self._refresh_quick_messages_combo()
             _refresh_dialog_list(0)
             self._apply_quick_message()
-            messagebox.showinfo("Predeterminado Guardado", f"⭐ '{item.get('title')}' guardado como predeterminado para {cat_label}.", parent=dialog)
+            messagebox.showinfo("Predeterminado Guardado", f"'{item.get('title')}' guardado como predeterminado para {cat_label}.", parent=dialog)
 
         def _dlg_delete():
             sel = list_box.curselection()
@@ -2686,10 +4233,233 @@ class AlertGui:
                 _refresh_dialog_list(0)
                 self._apply_quick_message()
 
-        ttk.Button(btn_box, text="➕ Nueva", style="Accent.TButton", command=_dlg_add).pack(side="left", padx=2)
-        ttk.Button(btn_box, text="✏️ Editar", style="Ghost.TButton", command=_dlg_edit).pack(side="left", padx=2)
-        ttk.Button(btn_box, text="⭐ Predeterminado", style="Ghost.TButton", command=_dlg_set_default).pack(side="left", padx=2)
-        ttk.Button(btn_box, text="🗑️ Eliminar", style="Ghost.TButton", command=_dlg_delete).pack(side="left", padx=2)
+        ttk.Button(btn_box, text="Nueva", style="Accent.TButton", command=_dlg_add).pack(side="left", padx=2)
+        ttk.Button(btn_box, text="Editar", style="Ghost.TButton", command=_dlg_edit).pack(side="left", padx=2)
+        ttk.Button(btn_box, text="Predeterminado", style="Ghost.TButton", command=_dlg_set_default).pack(side="left", padx=2)
+        ttk.Button(btn_box, text="Eliminar", style="Danger.TButton", command=_dlg_delete).pack(side="left", padx=2)
+
+    def _open_fcm_topic_cleaner_dialog(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.configure(background=self.colors["bg"])
+        dialog.title("Depurador Masivo de Tópicos FCM - Ángel Guardián")
+        dialog.geometry("740x560")
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        header = ttk.Frame(dialog, padding=16)
+        header.pack(fill="x")
+        ttk.Label(header, text="Depurador Masivo de Tópicos y Suscripciones FCM", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(
+            header,
+            text="Desuscribe en masa a grupos de usuarios de canales erróneos o antiguos (ej: remover 'alerts_estudiante' a un Familiar), asegurando su canal oficial por rol.",
+            style="Muted.TLabel",
+            wraplength=700,
+            justify="left"
+        ).pack(anchor="w", pady=(2, 0))
+
+        content = ttk.Frame(dialog, padding=(16, 0, 16, 16))
+        content.pack(fill="both", expand=True)
+
+        card_group = ttk.Frame(content, padding=12, style="Panel.TFrame")
+        card_group.pack(fill="x", pady=(0, 10))
+
+        ttk.Label(card_group, text="1. Seleccione el Grupo Target de Usuarios:", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
+
+        target_mode_var = tk.StringVar(value="familiar")
+
+        r_fam = ttk.Radiobutton(card_group, text="Todas las Familias (alerts_familiar)", value="familiar", variable=target_mode_var)
+        r_fam.pack(anchor="w", pady=2)
+
+        r_staff = ttk.Radiobutton(card_group, text="Todo el Personal / Docentes (alerts_personal)", value="personal", variable=target_mode_var)
+        r_staff.pack(anchor="w", pady=2)
+
+        r_est = ttk.Radiobutton(card_group, text="Todos los Estudiantes (alerts_estudiante)", value="estudiante", variable=target_mode_var)
+        r_est.pack(anchor="w", pady=2)
+
+        r_all = ttk.Radiobutton(card_group, text="TODOS LOS DISPOSITIVOS ACTIVOS", value="all", variable=target_mode_var)
+        r_all.pack(anchor="w", pady=2)
+
+        card_topics = ttk.Frame(content, padding=12, style="Panel.TFrame")
+        card_topics.pack(fill="x", pady=(0, 10))
+
+        ttk.Label(card_topics, text="2. Configuración de Canales FCM:", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
+
+        box_keep = ttk.Frame(card_topics)
+        box_keep.pack(fill="x", pady=(0, 8))
+        ttk.Label(box_keep, text="Canal Oficial a Conservar:", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+        keep_topic_var = tk.StringVar(value="alerts_familiar")
+        keep_combo = ttk.Combobox(box_keep, textvariable=keep_topic_var, values=["alerts_familiar", "alerts_personal", "alerts_estudiante"], width=22)
+        keep_combo.pack(side="left")
+
+        ttk.Label(card_topics, text="Marque los Canales Erróneos/Antiguos a DESUSCRIBIR:", style="Muted.TLabel").pack(anchor="w", pady=(4, 4))
+
+        remove_est_var = tk.BooleanVar(value=True)
+        remove_ests_var = tk.BooleanVar(value=True)
+        remove_staff_var = tk.BooleanVar(value=False)
+        remove_fam_var = tk.BooleanVar(value=False)
+
+        chk_est = ttk.Checkbutton(card_topics, text="alerts_estudiante (Estudiantes singular)", variable=remove_est_var)
+        chk_est.pack(anchor="w")
+
+        chk_ests = ttk.Checkbutton(card_topics, text="alerts_estudiantes (Estudiantes plural antiguo)", variable=remove_ests_var)
+        chk_ests.pack(anchor="w")
+
+        chk_staff = ttk.Checkbutton(card_topics, text="alerts_personal (Personal / Docentes)", variable=remove_staff_var)
+        chk_staff.pack(anchor="w")
+
+        chk_fam = ttk.Checkbutton(card_topics, text="alerts_familia / alerts_familiar (Familias)", variable=remove_fam_var)
+        chk_fam.pack(anchor="w")
+
+        def _on_target_change(*_args):
+            mode = target_mode_var.get()
+            if mode == "familiar":
+                keep_topic_var.set("alerts_familiar")
+                remove_est_var.set(True)
+                remove_ests_var.set(True)
+                remove_staff_var.set(True)
+                remove_fam_var.set(False)
+            elif mode == "personal":
+                keep_topic_var.set("alerts_personal")
+                remove_est_var.set(True)
+                remove_ests_var.set(True)
+                remove_staff_var.set(False)
+                remove_fam_var.set(False)
+            elif mode == "estudiante":
+                keep_topic_var.set("alerts_estudiante")
+                remove_est_var.set(False)
+                remove_ests_var.set(True)
+                remove_staff_var.set(True)
+                remove_fam_var.set(True)
+
+        target_mode_var.trace_add("write", _on_target_change)
+        _on_target_change()
+
+        status_lbl_var = tk.StringVar(value="Listo para iniciar depuración.")
+        ttk.Label(content, textvariable=status_lbl_var, font=self.fonts["body_bold"], foreground=self.colors["accent"]).pack(anchor="w", pady=(4, 8))
+
+        def _execute_cleanup():
+            mode = target_mode_var.get()
+            to_remove = []
+            if remove_est_var.get(): to_remove.append("alerts_estudiante")
+            if remove_ests_var.get(): to_remove.append("alerts_estudiantes")
+            if remove_staff_var.get(): to_remove.append("alerts_personal")
+            if remove_fam_var.get():
+                to_remove.append("alerts_familia")
+                to_remove.append("alerts_familiar")
+
+            topic_keep = keep_topic_var.get().strip()
+
+            confirm = messagebox.askyesno(
+                "Confirmar Depuración Masiva FCM",
+                f"¿Está seguro de iniciar la limpieza de canales para el grupo [{mode.upper()}]?\n\n"
+                f"Canales a desuscribir: {', '.join(to_remove) if to_remove else 'Ninguno'}\n"
+                f"Canal a conservar: [{topic_keep}]\n\n"
+                f"Esta acción enviará órdenes de desuscripción a los servidores de Google Firebase.",
+                parent=dialog
+            )
+            if not confirm:
+                return
+
+            status_lbl_var.set("Obteniendo tokens de dispositivos de la base de datos...")
+            dialog.update()
+
+            tokens = []
+            db_engine = None
+            try:
+                from sqlalchemy import create_engine
+                from sqlalchemy.orm import Session
+
+                from app import models
+
+                db_engine = create_engine(self.config.database_url, pool_pre_ping=True)
+                with Session(db_engine) as db_session:
+                    query = db_session.query(models.Device.fcm_token).filter(
+                        models.Device.fcm_token.isnot(None)
+                    )
+                    if mode != "all":
+                        query = query.join(
+                            models.User, models.User.id == models.Device.user_id
+                        ).filter(models.User.role == mode)
+                    tokens = [
+                        row[0]
+                        for row in query.all()
+                        if row[0] and len(row[0]) > 20
+                    ]
+            except Exception as e:
+                logging.warning("Error leyendo tokens locales: %s", e)
+                messagebox.showerror(
+                    "Error de base de datos",
+                    f"No se pudieron consultar los dispositivos ({type(e).__name__}).",
+                    parent=dialog,
+                )
+                status_lbl_var.set("No se pudo consultar la base de datos.")
+                return
+            finally:
+                if db_engine is not None:
+                    db_engine.dispose()
+
+            tokens = list(set(tokens))
+            if not tokens:
+                messagebox.showwarning("Sin Dispositivos", f"No se encontraron tokens FCM registrados para el grupo [{mode.upper()}].", parent=dialog)
+                status_lbl_var.set("Sin dispositivos encontrados.")
+                return
+
+            status_lbl_var.set(f"Enviando orden de depuración para {len(tokens)} dispositivos a Google Firebase...")
+            dialog.update()
+
+            from app.services.fcm import FcmSender
+            creds_path = self.config.firebase_credentials_path
+            try:
+                res = FcmSender.cleanup_user_topics(
+                    creds_path,
+                    tokens,
+                    to_remove,
+                    topic_keep,
+                )
+            except Exception as e:
+                logger.exception("Falló la depuración masiva de canales FCM.")
+                status_lbl_var.set("La operación FCM no pudo completarse.")
+                messagebox.showerror(
+                    "Error de depuración FCM",
+                    f"La operación no pudo completarse ({type(e).__name__}).",
+                    parent=dialog,
+                )
+                return
+
+            unsub = res.get("unsubscribed", 0)
+            sub = res.get("subscribed", 0)
+            failed = res.get("failed", 0)
+            detail = res.get("detail")
+            succeeded = res.get("success", failed == 0)
+
+            msg_res = f"Depuración masiva finalizada:\n\n" \
+                      f"Dispositivos procesados: {len(tokens)}\n" \
+                      f"Desuscripciones de canales intrusos: {unsub}\n" \
+                      f"Suscripciones al canal oficial [{topic_keep}]: {sub}\n" \
+                      f"Operaciones con error: {failed}"
+            if detail:
+                msg_res += f"\n\nDetalle: {detail}"
+
+            if not succeeded or failed:
+                if detail and not failed:
+                    status_lbl_var.set(f"No se completó: {detail}.")
+                else:
+                    status_lbl_var.set(
+                        f"Finalizado parcialmente: {failed} operaciones con error."
+                    )
+                messagebox.showwarning(
+                    "Depuración incompleta",
+                    msg_res,
+                    parent=dialog,
+                )
+            else:
+                status_lbl_var.set(
+                    f"Completado: {unsub} desuscripciones, {sub} suscripciones."
+                )
+                messagebox.showinfo("Depuración Completada", msg_res, parent=dialog)
+
+        btn_run = ttk.Button(content, text="EJECUTAR DEPURACIÓN MASIVA DE CANALES", style="Accent.TButton", command=_execute_cleanup)
+        btn_run.pack(fill="x", ipady=8)
 
         footer_frame = ttk.Frame(dialog, padding=12)
         footer_frame.pack(fill="x", side="bottom")
@@ -2700,14 +4470,14 @@ class AlertGui:
         msgs = self.config.quick_messages.get(cat, [])
         selected_raw = self.quick_message_var.get()
 
-        if selected_raw.startswith("═") or "───" in selected_raw or "sin plantillas" in selected_raw:
+        if selected_raw.startswith("") or "" in selected_raw or "sin plantillas" in selected_raw:
             if hasattr(self, "_last_selected_qm_display") and self._last_selected_qm_display:
                 self.quick_message_var.set(self._last_selected_qm_display)
             return
 
         target_msg = getattr(self, "_item_template_map", {}).get(selected_raw)
         if not target_msg:
-            clean_title = selected_raw.replace("⭐ ", "").replace("• ", "").strip()
+            clean_title = selected_raw.replace(" ", "").replace("• ", "").strip()
             for m in msgs:
                 if m.get("title", "").strip() in clean_title or clean_title in m.get("title", ""):
                     target_msg = m
@@ -2728,6 +4498,7 @@ class AlertGui:
 
     def _show_quick_message_dialog(self, dialog_title: str, initial_title: str, initial_body: str, initial_target: str, on_save_cb) -> None:
         dialog = tk.Toplevel(self.root)
+        dialog.configure(background=self.colors["bg"])
         dialog.title(dialog_title)
         dialog.geometry("540x440")
         dialog.transient(self.root)
@@ -2768,7 +4539,18 @@ class AlertGui:
         body_count_lbl = ttk.Label(body_header, text=f"{len(initial_body[:500])}/500", style="Muted.TLabel")
         body_count_lbl.pack(side="right")
 
-        body_text = scrolledtext.ScrolledText(dialog, height=6, wrap="word", font=self.fonts["body"])
+        body_text = scrolledtext.ScrolledText(
+            dialog,
+            height=6,
+            wrap="word",
+            font=self.fonts["body"],
+            background=self.colors["input_bg"],
+            foreground=self.colors["text"],
+            insertbackground=self.colors["accent_glow"],
+            relief="flat",
+            borderwidth=0,
+        )
+        self._style_text_surface(body_text)
         body_text.pack(fill="both", expand=True, padx=16, pady=(0, 8))
         body_text.insert("1.0", initial_body[:500])
 
@@ -2823,7 +4605,7 @@ class AlertGui:
         for i, m in enumerate(msgs):
             target_badge = f"[{m.get('target', 'TODOS')}]"
             formatted = f"{target_badge} {m.get('title')}"
-            star_formatted = f"⭐ {formatted}"
+            star_formatted = f" {formatted}"
             if selected_raw in (formatted, star_formatted) or m.get("title") in selected_raw:
                 target_idx = i
                 break
@@ -2854,7 +4636,7 @@ class AlertGui:
         for i, m in enumerate(msgs):
             target_badge = f"[{m.get('target', 'TODOS')}]"
             formatted = f"{target_badge} {m.get('title')}"
-            star_formatted = f"⭐ {formatted}"
+            star_formatted = f" {formatted}"
             if selected_raw in (formatted, star_formatted) or m.get("title") in selected_raw:
                 target_idx = i
                 break
@@ -2875,9 +4657,9 @@ class AlertGui:
         active = (self.alert_category_var.get() or "OPERATIONAL").strip().upper()
 
         labels = {
-            "OPERATIONAL": ("✅ 🟠 AVISO OPERATIVO", "⚪ 🟠 Aviso Operativo"),
-            "EMERGENCY": ("✅ 🔴 EMERGENCIA", "⚪ 🔴 Emergencia"),
-            "SIMULACRO": ("✅ 🟣 SIMULACRO", "⚪ 🟣 Simulacro"),
+            "OPERATIONAL": ("  AVISO OPERATIVO", "  Aviso Operativo"),
+            "EMERGENCY": ("  EMERGENCIA", "  Emergencia"),
+            "SIMULACRO": ("  SIMULACRO", "  Simulacro"),
         }
         styles = {
             "OPERATIONAL": ("OperationalActive.TButton", "OperationalInactive.TButton"),
@@ -2894,45 +4676,123 @@ class AlertGui:
     def _show_category_info(self) -> None:
         messagebox.showinfo(
             "Categorías de alerta",
-            "Aviso operativo: comunicaciones del día. Consume 1 de los 9 avisos operativos diarios.\n\n"
+            "Aviso operativo: comunicaciones del día. Consume 1 de los 20 avisos operativos diarios.\n\n"
             "Emergencia: situaciones críticas. No tiene límite diario.\n\n"
             "Simulacro: entrenamiento preventivo. Posee audio y visuales diferenciados para no causar pánico.",
         )
 
     def _refresh_operational_credits(self) -> None:
+        self._refresh_operational_credits_async()
+
+    def _render_operational_credits(self, data: dict) -> None:
         label = getattr(self, "_operational_credits_label", None)
         if label is None:
             return
-        try:
-            response = self._api_request("GET", "/api/v1/operational-credits")
-            data = response.get("data", {})
-            remaining = int(data.get("remaining", 0))
-            limit = int(data.get("limit", OPERATIONAL_DAILY_LIMIT))
-            used = int(data.get("used", 0))
-            self._operational_credits_remaining = remaining
-            color = self.colors["personal"] if remaining <= 0 else self.colors["muted"]
-            label.configure(
-                text=f"Avisos operativos restantes hoy: {remaining}/{limit} (usados {used})",
-                foreground=color,
+        remaining = int(data.get("remaining", 0))
+        limit = int(data.get("limit", OPERATIONAL_DAILY_LIMIT))
+        used = int(data.get("used", 0))
+        self._operational_credits_remaining = remaining
+        self._operational_credits_limit = limit
+        color = self.colors["warning"] if remaining <= 0 else self.colors["muted"]
+        label.configure(
+            text=f"Avisos operativos restantes hoy: {remaining}/{limit} (usados {used})",
+            foreground=color,
+        )
+        self._draw_header()
+
+    def _refresh_operational_credits_async(self) -> None:
+        if self._credits_request_in_flight or self._closing:
+            return
+        self._credits_request_in_flight = True
+        self._credits_request_generation += 1
+        generation = self._credits_request_generation
+        base_url = self._get_api_base_url()
+
+        def worker() -> dict:
+            response = self._api_request(
+                "GET",
+                "/api/v1/operational-credits",
+                base_url=base_url,
+                update_base_url=False,
             )
-        except Exception:
+            if response.get("status") != "success":
+                raise RuntimeError(response.get("message", "No se pudieron consultar los créditos"))
+            return response.get("data", {})
+
+        def on_success(data: dict) -> None:
+            self._credits_request_in_flight = False
+            if generation == self._credits_request_generation and not self._closing:
+                self._render_operational_credits(data)
+
+        def on_error(exc: Exception) -> None:
+            self._credits_request_in_flight = False
+            if generation != self._credits_request_generation or self._closing:
+                return
             self._operational_credits_remaining = None
-            label.configure(
-                text=f"Avisos operativos restantes hoy: -/{OPERATIONAL_DAILY_LIMIT}",
-                foreground=self.colors["muted"],
+            label = getattr(self, "_operational_credits_label", None)
+            if label is not None:
+                label.configure(
+                    text=f"Avisos operativos restantes hoy: -/{OPERATIONAL_DAILY_LIMIT}",
+                    foreground=self.colors["muted"],
+                )
+                self._draw_header()
+            logging.getLogger(__name__).warning(
+                "Consulta de créditos operativos falló (%s)", type(exc).__name__
             )
+
+        self._submit_ui_task(
+            "Consulta de créditos operativos",
+            worker,
+            on_success=on_success,
+            on_error=on_error,
+        )
 
     def _ensure_operational_credit_available(self) -> bool:
         if (self.alert_category_var.get() or "").strip().upper() != "OPERATIONAL":
             return True
-        self._refresh_operational_credits()
+        self._refresh_operational_credits_sync()
         if self._operational_credits_remaining == 0:
             messagebox.showerror("Límite diario", OPERATIONAL_LIMIT_MESSAGE)
             return False
         return True
 
+    def _refresh_operational_credits_sync(self) -> None:
+        base_url = self._get_api_base_url()
+        self._credits_request_generation += 1
+        try:
+            response = self._api_request(
+                "GET",
+                "/api/v1/operational-credits",
+                base_url=base_url,
+            )
+            if response.get("status") != "success":
+                raise RuntimeError(response.get("message", "No se pudieron consultar los créditos"))
+            self._render_operational_credits(response.get("data", {}))
+        except Exception as exc:
+            self._operational_credits_remaining = None
+            label = getattr(self, "_operational_credits_label", None)
+            if label is not None:
+                label.configure(
+                    text=f"Avisos operativos restantes hoy: -/{OPERATIONAL_DAILY_LIMIT}",
+                    foreground=self.colors["muted"],
+                )
+                self._draw_header()
+            logging.getLogger(__name__).warning(
+                "Validación de créditos operativos falló (%s)", type(exc).__name__
+            )
+
     def _show_async_error(self, title: str, message: str) -> None:
-        self.root.after(0, lambda: messagebox.showerror(title, message))
+        if self._closing:
+            return
+        self._ui_result_queue.put(
+            (
+                "Notificación de error",
+                None,
+                None,
+                lambda _result: messagebox.showerror(title, message, parent=self.root),
+                None,
+            )
+        )
 
     def _set_channel_mode(self, mode: str) -> None:
         if mode == "lan":
@@ -2967,9 +4827,9 @@ class AlertGui:
         fcm_allowed = self._fcm_available
 
         channel_meta = {
-            "lan": ("☑️ 🌐 SOLO LAN", "◻️ Solo LAN", "LanChannelActive.TButton"),
-            "fcm": ("☑️ ☁️ SOLO FCM", "◻️ Solo FCM", "FcmChannelActive.TButton"),
-            "both": ("☑️ ⚡ LAN + FCM (HÍBRIDO)", "◻️ LAN + FCM", "BothChannelActive.TButton"),
+            "lan": ("Solo LAN", "Solo LAN", "LanChannelActive.TButton"),
+            "fcm": ("Solo FCM", "Solo FCM", "FcmChannelActive.TButton"),
+            "both": ("LAN + FCM", "LAN + FCM", "BothChannelActive.TButton"),
         }
 
         for key, button in self._channel_buttons.items():
@@ -2984,8 +4844,8 @@ class AlertGui:
                 button.configure(text=inactive_text, style="ChannelInactive.TButton")
 
         # Actualizar dinámicamente el estado en las tarjetas de roles
-        lan_card_str = "🟢 Vía LAN: ACTIVA" if enable_lan else "⚪ Vía LAN: Inactiva"
-        fcm_card_str = "☁️ Vía FCM: ACTIVA" if (enable_fcm and fcm_allowed) else "⚪ Vía FCM: Inactiva"
+        lan_card_str = "Vía LAN: ACTIVA" if enable_lan else "Vía LAN: Inactiva"
+        fcm_card_str = "Vía FCM: ACTIVA" if (enable_fcm and fcm_allowed) else "Vía FCM: Inactiva"
         if getattr(self, "_role_card_status_labels", None):
             for lan_lbl, fcm_lbl in self._role_card_status_labels:
                 lan_lbl.configure(text=lan_card_str)
@@ -2994,23 +4854,25 @@ class AlertGui:
     def _sync_mode_toggles(self) -> None:
         if getattr(self, "lan_status_label", None):
             if self.enable_lan_var.get():
-                text = "🟢 Red Local LAN: Activa"
+                text = "Red Local LAN: Activa"
                 color = self.colors["success"]
             else:
-                text = "⚪ Red Local LAN: Inactiva"
+                text = "Red Local LAN: Inactiva"
                 color = self.colors["muted"]
             self.lan_status_label.configure(text=text, foreground=color)
         if getattr(self, "fcm_status_label", None):
             if not self._fcm_available:
-                text = "⚠️ FCM NO DISPONIBLE (ver credenciales)"
+                text = "FCM NO DISPONIBLE (ver credenciales)"
                 color = self.colors["warning"]
             elif self.enable_fcm_var.get():
-                text = "☁️ Notificaciones Nube FCM: Activas"
+                text = "Notificaciones Nube FCM: Activas"
                 color = self.colors["accent"]
             else:
-                text = "⚪ Notificaciones Nube FCM: Inactivas"
+                text = "Notificaciones Nube FCM: Inactivas"
                 color = self.colors["muted"]
             self.fcm_status_label.configure(text=text, foreground=color)
+        if hasattr(self, "header"):
+            self._draw_header()
 
     def _toggle_lan_mode(self) -> None:
         self.enable_lan_var.set(not self.enable_lan_var.get())
@@ -3125,8 +4987,16 @@ class AlertGui:
             return self.config.api_base_url.rstrip("/")
         return self.api_base_url_default.rstrip("/")
 
-    def _api_request(self, method: str, path: str, payload: dict | None = None) -> dict:
-        base_url = self._get_api_base_url()
+    def _api_request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        base_url: str | None = None,
+        update_base_url: bool = True,
+    ) -> dict:
+        base_url = (base_url or self._get_api_base_url()).rstrip("/")
         url = f"{base_url}{path}"
         data = None
         headers = {"Accept": "application/json"}
@@ -3142,24 +5012,41 @@ class AlertGui:
                 body = response.read().decode("utf-8")
         except HTTPError as exc:
             raw = exc.read().decode("utf-8") if exc.fp else ""
-            message = raw or str(exc)
-            raise RuntimeError(message) from exc
+            try:
+                error_payload = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                error_payload = {}
+            detail = (
+                error_payload.get("detail") or error_payload.get("message")
+                if isinstance(error_payload, dict)
+                else None
+            )
+            raise RuntimeError(
+                f"HTTP {exc.code}: {detail or raw or exc.reason}"
+            ) from exc
         except URLError as exc:
             if isinstance(exc.reason, socket.timeout):
                 raise RuntimeError("TIMEOUT_ERROR") from exc
             err_str = str(exc.reason)
             if "113" in err_str or "111" in err_str or "refused" in err_str.lower() or "unreachable" in err_str.lower():
-                if "127.0.0.1" not in base_url and "localhost" not in base_url:
+                if update_base_url and "127.0.0.1" not in base_url and "localhost" not in base_url:
                     fallback_url = "http://127.0.0.1:8000"
-                    self.api_base_url_var.set(fallback_url)
                     url = f"{fallback_url}{path}"
                     try:
                         req_retry = Request(url, data=data, method=method, headers=headers)
                         with urlopen(req_retry, timeout=5) as resp_retry:
                             body_retry = resp_retry.read().decode("utf-8")
-                            return json.loads(body_retry) if body_retry else {}
-                    except Exception:
-                        pass
+                        payload_retry = json.loads(body_retry) if body_retry else {}
+                        if not isinstance(payload_retry, dict):
+                            raise RuntimeError("Respuesta invalida de la API local")
+                        self.api_base_url_var.set(fallback_url)
+                        return payload_retry
+                    except (HTTPError, URLError, OSError, json.JSONDecodeError, RuntimeError) as retry_exc:
+                        logging.getLogger(__name__).warning(
+                            "No se pudo usar el fallback local de API (%s)",
+                            type(retry_exc).__name__,
+                        )
+                raise ConnectionError(f"No se pudo conectar a la API: {exc.reason}") from exc
             raise RuntimeError(f"No se pudo conectar a la API: {exc.reason}") from exc
         except socket.timeout:
             raise RuntimeError("TIMEOUT_ERROR")
@@ -3168,10 +5055,16 @@ class AlertGui:
             payload_json = json.loads(body) if body else {}
         except json.JSONDecodeError as exc:
             raise RuntimeError("Respuesta invalida de la API") from exc
+        if not isinstance(payload_json, dict):
+            raise RuntimeError("La API devolvió una respuesta JSON no válida")
         return payload_json
 
     def _build_schedule_payload(
-        self, topics: list[str], lan_ports: list[int], send_all: bool
+        self,
+        topics: list[str],
+        lan_ports: list[int],
+        send_all: bool,
+        cloud_only: bool = False,
     ) -> dict:
         send_at = self._parse_schedule_datetime()
         now = datetime.now().astimezone()
@@ -3183,18 +5076,17 @@ class AlertGui:
             )
             if not proceed:
                 raise ValueError("Envio programado cancelado por el usuario.")
-        send_lan = self.enable_lan_var.get()
-        send_fcm = self.enable_fcm_var.get()
-        if not send_lan and not send_fcm:
+        send_lan = False if cloud_only else self.enable_lan_var.get()
+        send_fcm = True if cloud_only else self.enable_fcm_var.get()
+        if not cloud_only and not send_lan and not send_fcm:
             raise ValueError("Debes habilitar LAN, FCM o ambos antes de programar.")
 
-        title = self._resolve_title_for_payload()
+        title = self._resolve_title_for_payload().strip()
         message = self._get_message_text().strip()
+        if not title:
+            raise ValueError("El título de la alerta es obligatorio.")
         if not message:
-            messagebox.showwarning(
-                "Mensaje vacio",
-                "El mensaje esta vacio. Se programara igual.",
-            )
+            raise ValueError("El mensaje de la alerta es obligatorio.")
 
         payload = {
             "title": title,
@@ -3209,6 +5101,52 @@ class AlertGui:
             payload["topics"] = topics
             payload["lanPorts"] = lan_ports
         return payload
+
+    def _get_cloud_api_key(self) -> str:
+        api_key = (getattr(self.config, "hosting_api_key", None) or "").strip()
+        if not api_key:
+            raise RuntimeError("HOSTING_API_KEY no está configurada.")
+        return api_key
+
+    def _get_cloud_hosting_url(self, path: str) -> str:
+        hosting_base = (getattr(self.config, "hosting_base_url", None) or "https://agrotecnica717.edu.ar").rstrip("/")
+        if "/api/" in hosting_base:
+            base = hosting_base
+        else:
+            base = f"{hosting_base}/api/angel_guardian_v2"
+        return f"{base}/{path.lstrip('/')}"
+
+    def _create_cloud_schedule(self, payload: dict) -> dict:
+        cloud_url = self._get_cloud_hosting_url("schedules/cloud")
+        api_key = self._get_cloud_api_key()
+        request = Request(
+            cloud_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-API-KEY": api_key},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=10) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            raise RuntimeError(
+                "No se pudo confirmar el alta en Nube PHP. Puede que la solicitud "
+                "haya sido aceptada aunque se haya perdido la respuesta. Revisa la "
+                "cola del hosting antes de volver a programarla."
+            ) from exc
+
+        if not isinstance(result, dict):
+            raise RuntimeError(
+                "Nube PHP devolvió una respuesta inválida. Revisa la cola del hosting "
+                "antes de volver a programar."
+            )
+        if result.get("status") != "success" or not result.get("schedule_id"):
+            detail = result.get("error", "respuesta sin confirmación ni ID de programación")
+            raise RuntimeError(
+                f"Nube PHP no confirmó la programación ({detail}). "
+                "Revisa la cola del hosting antes de volver a intentarlo."
+            )
+        return result
 
     def _schedule_alert_to_role(self, role_key: str) -> None:
         try:
@@ -3244,7 +5182,27 @@ class AlertGui:
         try:
             payload = self._build_schedule_payload([topic], [port], send_all=False)
         except ValueError as exc:
-            messagebox.showerror("Programacion invalida", str(exc))
+            messagebox.showerror("Programación inválida", str(exc))
+            return
+
+        # Confirmación previa antes de agendar
+        send_at_dt = self._parse_schedule_datetime()
+        send_at_str = send_at_dt.strftime("%d/%m/%Y %H:%M hs")
+        title_text = self.title_var.get().strip() or self.config.default_title
+        msg_text = self._get_message_text().strip() or self.config.default_message
+        preview_msg = (msg_text[:120] + "...") if len(msg_text) > 120 else msg_text
+
+        confirm = messagebox.askyesno(
+            "Confirmar Programación de Alerta",
+            f"¿Está seguro de agendar la siguiente alerta futura?\n\n"
+            f"Título: {title_text}\n"
+            f"Mensaje: {preview_msg}\n"
+            f"Fecha/Hora: {send_at_str}\n"
+            f"Destinatario: [{label}]\n"
+            "Despacho: Local (Python)\n\n"
+            f"¿Desea guardar la programación ahora?"
+        )
+        if not confirm:
             return
 
         try:
@@ -3256,26 +5214,6 @@ class AlertGui:
         if response.get("status") != "success":
             messagebox.showerror("API", response.get("message", "No se pudo programar el envio"))
             return
-
-        # Sincronización autónoma con Nube PHP si la casilla está marcada
-        if hasattr(self, "cloud_schedule_var") and self.cloud_schedule_var.get():
-            try:
-                target_role = "estudiante" if role_key == "estudiantes" else ("personal" if role_key == "personal" else "familia")
-                cloud_url = f"{self._get_api_base_url()}/api/angel_guardian_v2/schedules/cloud"
-                cloud_payload = {
-                    "title": self.title_var.get().strip(),
-                    "message": self._get_message_text().strip(),
-                    "category": self._get_current_category_key(),
-                    "targets": [target_role],
-                    "send_at": self._parse_schedule_datetime().strftime("%Y-%m-%d %H:%M:%S")
-                }
-                req = Request(cloud_url, data=json.dumps(cloud_payload).encode('utf-8'), headers={"Content-Type": "application/json"}, method="POST")
-                with urlopen(req, timeout=10) as resp:
-                    res_json = json.loads(resp.read().decode('utf-8'))
-                    if res_json.get("status") == "success":
-                        messagebox.showinfo("Programación Nube", f"✅ Alerta programada para [{label}] exitosamente en la Nube PHP.\n\nSe enviará automáticamente a las HH:MM hs aunque apagues esta PC.")
-            except Exception as e:
-                logging.warning("Error enviando alerta programada a la Nube PHP: %s", e)
 
         logging.getLogger(__name__).info("Envio programado para %s.", label)
         self._refresh_schedules(silent=True)
@@ -3290,7 +5228,27 @@ class AlertGui:
         try:
             payload = self._build_schedule_payload([], [], send_all=True)
         except ValueError as exc:
-            messagebox.showerror("Programacion invalida", str(exc))
+            messagebox.showerror("Programación inválida", str(exc))
+            return
+
+        # Confirmación previa antes de agendar a todos
+        send_at_dt = self._parse_schedule_datetime()
+        send_at_str = send_at_dt.strftime("%d/%m/%Y %H:%M hs")
+        title_text = self.title_var.get().strip() or self.config.default_title
+        msg_text = self._get_message_text().strip() or self.config.default_message
+        preview_msg = (msg_text[:120] + "...") if len(msg_text) > 120 else msg_text
+
+        confirm = messagebox.askyesno(
+            "Confirmar Programación Global",
+            f"¿Está seguro de agendar la siguiente alerta futura a TODOS los roles?\n\n"
+            f"Título: {title_text}\n"
+            f"Mensaje: {preview_msg}\n"
+            f"Fecha/Hora: {send_at_str}\n"
+            f"Destinatarios: [Todos los Roles]\n"
+            "Despacho: Local (Python)\n\n"
+            f"¿Desea guardar la programación ahora?"
+        )
+        if not confirm:
             return
 
         try:
@@ -3303,25 +5261,6 @@ class AlertGui:
             messagebox.showerror("API", response.get("message", "No se pudo programar el envio"))
             return
 
-        # Sincronización autónoma con Nube PHP si la casilla está marcada
-        if hasattr(self, "cloud_schedule_var") and self.cloud_schedule_var.get():
-            try:
-                cloud_url = f"{self._get_api_base_url()}/api/angel_guardian_v2/schedules/cloud"
-                cloud_payload = {
-                    "title": self.title_var.get().strip(),
-                    "message": self._get_message_text().strip(),
-                    "category": self._get_current_category_key(),
-                    "targets": ["estudiante", "personal", "familia"],
-                    "send_at": self._parse_schedule_datetime().strftime("%Y-%m-%d %H:%M:%S")
-                }
-                req = Request(cloud_url, data=json.dumps(cloud_payload).encode('utf-8'), headers={"Content-Type": "application/json"}, method="POST")
-                with urlopen(req, timeout=10) as resp:
-                    res_json = json.loads(resp.read().decode('utf-8'))
-                    if res_json.get("status") == "success":
-                        messagebox.showinfo("Programación 100% Nube", f"✅ Alerta programada exitosamente en la Nube PHP.\n\nSe enviará automáticamente el {cloud_payload['send_at']} a los celulares aunque apagues esta PC.")
-            except Exception as e:
-                logging.warning("Error enviando alerta programada a la Nube PHP: %s", e)
-
         logging.getLogger(__name__).info("Envio programado para todos los roles.")
         self._refresh_schedules(silent=True)
         self._refresh_operational_credits()
@@ -3329,7 +5268,11 @@ class AlertGui:
     def _send_global_all_clear(self) -> None:
         confirm = messagebox.askyesno(
             "Finalizar Crisis Global",
-            "¿Está seguro de enviar la señal de FIN DE CRISIS a todas las Apps móviles de la institución?\n\nEsto apagará las sirenas y cerrará el panel táctico en todos los dispositivos.",
+            "¿Está seguro de enviar FIN DE CRISIS a los mismos destinatarios y canales "
+            "de la emergencia o simulacro activo?\n\n"
+            "Solo se emitirá si el servidor confirma una crisis activa. El resultado "
+            "por canal se mostrará al finalizar.",
+            parent=self.root,
         )
         if not confirm:
             return
@@ -3340,12 +5283,57 @@ class AlertGui:
             messagebox.showerror("API", str(exc))
             return
 
-        if response.get("status") == "success":
-            messagebox.showinfo("Crisis Finalizada", "Se ha enviado la señal de Fin de Crisis a toda la institución.")
+        data = response.get("data") if isinstance(response.get("data"), dict) else {}
+        lan_result = data.get("lan") if isinstance(data.get("lan"), dict) else {}
+        fcm_result = data.get("fcm") if isinstance(data.get("fcm"), dict) else {}
+        outcome = _normalize_dispatch_outcome(
+            response,
+            send_lan=lan_result.get("status") != "skipped",
+            send_fcm=fcm_result.get("status") != "skipped",
+        )
+        details = "\n".join(
+            f"{channel}: {channel_result['status'].upper()}"
+            + (
+                f" — {channel_result['detail']}"
+                if channel_result.get("detail")
+                else ""
+            )
+            for channel, channel_result in outcome["channels"].items()
+        )
+        message = (
+            f"{details or response.get('message', 'Sin resultado por canal')}\n\n"
+            "El estado del canal no confirma recepción o lectura en cada dispositivo."
+        )
+        if outcome["status"] == "success":
+            messagebox.showinfo("Cierre procesado", message, parent=self.root)
+        elif outcome["status"] == "partial":
+            messagebox.showwarning(
+                "Cierre parcial — revisar canales", message, parent=self.root
+            )
         else:
-            messagebox.showerror("Error", response.get("message", "No se pudo finalizar la crisis"))
+            messagebox.showerror(
+                "Cierre no confirmado",
+                f"{response.get('message', 'No se pudo finalizar la crisis')}\n\n{message}",
+                parent=self.root,
+            )
 
     def _format_schedule_targets(self, schedule: dict) -> str:
+        if schedule.get("_source") == "cloud":
+            targets = schedule.get("targets") or []
+            if isinstance(targets, str):
+                targets = json.loads(targets)
+            if not isinstance(targets, list):
+                raise ValueError("Los destinos de la programación PHP tienen un formato inválido.")
+            labels = {
+                "estudiante": "Estudiantes",
+                "estudiantes": "Estudiantes",
+                "personal": "Personal",
+                "familia": "Familia",
+                "familiar": "Familia",
+            }
+            names = [labels.get(str(target).lower(), str(target)) for target in targets]
+            return f"FCM: {', '.join(names) if names else 'sin destinos'}"
+
         parts = []
         if schedule.get("send_fcm"):
             topics = schedule.get("topics") or []
@@ -3358,101 +5346,328 @@ class AlertGui:
         return " | ".join(parts) if parts else "Sin canales"
 
     def _build_schedule_query(self) -> str:
-        status_value = self.schedule_filter_var.get().strip().lower()
-        if status_value and status_value != "todos":
-            return f"?status={status_value}&limit={SCHEDULE_MAX_ITEMS}"
+        val = self.schedule_filter_var.get().strip().lower()
+        mapping = {
+            "pendiente": "scheduled",
+            "enviando": "sending",
+            "enviado": "sent",
+            "parcial": "partial",
+            "fallido": "failed",
+            "cancelado": "cancelled",
+            "vencido": "expired",
+        }
+        status_key = mapping.get(val, val)
+        if status_key and status_key not in ("todos los estados", "todos"):
+            return f"?status={status_key}&limit={SCHEDULE_MAX_ITEMS}"
         return f"?limit={SCHEDULE_MAX_ITEMS}"
 
-    def _render_schedule_items(self, items: list[dict]) -> None:
-        tree = self._schedule_tree
-        if tree is None:
+    def _render_schedule_items(
+        self, items: list[dict], cloud_error: str | None = None
+    ) -> None:
+        trees = getattr(self, "_schedule_trees", [])
+        if not trees:
             return
-        for row in tree.get_children():
-            tree.delete(row)
+
+        def timestamp_key(item: dict) -> datetime:
+            raw_value = item.get("send_at") or item.get("scheduled_for") or ""
+            try:
+                parsed = datetime.fromisoformat(str(raw_value).replace("Z", "+00:00"))
+            except ValueError:
+                return datetime.max.replace(tzinfo=timezone.utc)
+            if parsed.tzinfo is None:
+                source_timezone = (
+                    ARGENTINA_TIMEZONE if item.get("_source") == "cloud" else timezone.utc
+                )
+                parsed = parsed.replace(tzinfo=source_timezone)
+            return parsed.astimezone(timezone.utc)
+
+        items_sorted = sorted(items, key=timestamp_key)
+        now = datetime.now().astimezone()
+        upcoming_cutoff = now + timedelta(hours=24)
+        status_counts = {
+            "scheduled": 0,
+            "sending": 0,
+            "sent": 0,
+            "partial": 0,
+            "processed": 0,
+            "failed": 0,
+            "cancelled": 0,
+            "expired": 0,
+        }
+        upcoming_count = 0
+
+        status_map = {
+            "scheduled": "Pendiente",
+            "sending": "Enviando",
+            "sent": "Enviado",
+            "partial": "Parcial · revisar canales",
+            "processed": "Enviado",
+            "failed": "Fallido",
+            "cancelled": "Cancelado",
+            "expired": "Vencido",
+        }
 
         future_items = []
 
-        for schedule in items:
-            schedule_id = schedule.get("schedule_id")
-            status = schedule.get("status", "")
+        for schedule in items_sorted:
+            schedule_id = schedule.get("schedule_id") or schedule.get("id")
+            raw_status = schedule.get("status", "").lower()
+            status_counts[raw_status] = status_counts.get(raw_status, 0) + 1
+            send_at_raw = schedule.get("send_at") or schedule.get("scheduled_for") or ""
+            scheduled_at = None
+            try:
+                scheduled_at = datetime.fromisoformat(
+                    str(send_at_raw).replace("Z", "+00:00")
+                )
+                if scheduled_at.tzinfo is None:
+                    source_timezone = (
+                        ARGENTINA_TIMEZONE if schedule.get("_source") == "cloud" else timezone.utc
+                    )
+                    scheduled_at = scheduled_at.replace(tzinfo=source_timezone)
+                scheduled_at = scheduled_at.astimezone()
+            except (TypeError, ValueError):
+                pass
+            is_upcoming = (
+                raw_status == "scheduled"
+                and scheduled_at is not None
+                and now <= scheduled_at <= upcoming_cutoff
+            )
+            if is_upcoming:
+                upcoming_count += 1
+            status_display = (
+                "Próxima" if is_upcoming else status_map.get(raw_status, raw_status)
+            )
 
-            send_at = self._format_timestamp_local(schedule.get("send_at", ""))
+            send_at = self._format_timestamp_local(send_at_raw)
             title = schedule.get("title", "")
             targets = self._format_schedule_targets(schedule)
+            source = schedule.get("_source", "python")
+            source_display = "Nube PHP" if source == "cloud" else "Python"
+
+            cloud_enabled = bool(schedule.get("cloud_schedule") or schedule.get("delegated_to_cloud"))
+            cloud_mode_display = "FCM · Nube" if source == "cloud" else (
+                "Sí (Nube)" if cloud_enabled else "Solo Local"
+            )
+
             tag = ""
-            if status in {"expired", "failed"}:
+            if raw_status == "expired":
+                tag = "expired"
+            elif raw_status == "failed":
                 tag = "error"
-            elif status == "sent":
+            elif raw_status in {"sent", "processed"}:
                 tag = "sent"
-            elif status == "scheduled":
-                tag = "scheduled"
+            elif raw_status == "partial":
+                tag = "partial"
+            elif raw_status == "scheduled":
+                tag = "upcoming" if is_upcoming else "scheduled"
+            elif raw_status == "sending":
+                tag = "sending"
+            elif raw_status == "cancelled":
+                tag = "cancelled"
 
-            if tag:
-                tree.insert("", "end", values=(schedule_id, status, send_at, targets, title), tags=(tag,))
-            else:
-                tree.insert("", "end", values=(schedule_id, status, send_at, targets, title))
+            row_vals = (
+                source_display,
+                schedule_id,
+                status_display,
+                send_at,
+                cloud_mode_display,
+                targets,
+                title,
+            )
+            for tree in trees:
+                if tag:
+                    tree.insert("", "end", values=row_vals, tags=(tag,))
+                else:
+                    tree.insert("", "end", values=row_vals)
 
-            if status == "scheduled":
+            if raw_status == "scheduled":
                 future_items.append(schedule)
 
+        summary = (
+            "En el filtro actual: "
+            f"Pendientes {status_counts['scheduled']} · Próximas en 24 h {upcoming_count} · "
+            f"En despacho {status_counts['sending']} · "
+            f"Enviadas {status_counts['sent'] + status_counts['processed']} · "
+            f"Parciales {status_counts['partial']} · "
+            f"Fallidas {status_counts['failed']} · Canceladas {status_counts['cancelled']} · "
+            f"Vencidas {status_counts['expired']}"
+        )
+        if cloud_error:
+            summary += f" · Nube PHP no disponible: {cloud_error}"
+        elif self.schedule_filter_var.get().strip().lower() not in {
+            "", "todos", "todos los estados", "pendiente"
+        }:
+            summary += " · Nube PHP solo expone programaciones pendientes."
+        for summary_var in getattr(self, "_schedule_summary_vars", []):
+            summary_var.set(summary)
+
         # Ordenar envíos futuros por fecha cronológica más cercana
-        future_items.sort(key=lambda x: x.get("send_at", ""))
+        future_items.sort(key=timestamp_key)
 
         # Actualizar Panel Lateral (Radar de Programaciones Futuras)
-        if hasattr(self, "future_schedules_text") and self.future_schedules_text is not None:
-            self.future_schedules_text.configure(state="normal")
-            self.future_schedules_text.delete("1.0", "end")
-
+        for future_text in getattr(self, "_schedule_future_texts", []):
+            future_text.configure(state="normal")
+            future_text.delete("1.0", "end")
             if not future_items:
-                self.future_schedules_text.insert("1.0", "No hay envíos futuros pendientes de ejecución.")
+                future_text.insert("1.0", "No hay envíos futuros pendientes de ejecución.")
             else:
                 out = []
                 for idx, item in enumerate(future_items, 1):
-                    s_id = item.get("schedule_id")
+                    s_id = item.get("schedule_id") or item.get("id")
                     t_title = item.get("title", "Sin título")
-                    s_at_local = self._format_timestamp_local(item.get("send_at", ""))
+                    s_at_local = self._format_timestamp_local(
+                        item.get("send_at") or item.get("scheduled_for", "")
+                    )
                     t_targets = self._format_schedule_targets(item)
+                    source = "Nube PHP" if item.get("_source") == "cloud" else "Python"
 
                     out.append(
                         f"========================================\n"
-                        f"📌 PRÓXIMO ENVIÓ #{idx} (ID: #{s_id})\n"
+                        f" PRÓXIMA ALERTA #{idx} ({source} · ID: {s_id})\n"
                         f"----------------------------------------\n"
                         f"• Fecha/Hora: {s_at_local}\n"
                         f"• Título: {t_title}\n"
                         f"• Canales/Destinos: {t_targets}\n"
                     )
-                self.future_schedules_text.insert("1.0", "\n".join(out))
+                future_text.insert("1.0", "\n".join(out))
 
-            self.future_schedules_text.configure(state="disabled")
+            future_text.configure(state="disabled")
 
     def _refresh_schedules(self, silent: bool = False) -> None:
+        if self._closing:
+            return
+        if self._schedules_request_in_flight:
+            self._schedules_refresh_pending = True
+            return
+        self._schedules_refresh_pending = False
         query = self._build_schedule_query()
+        selected_status = self.schedule_filter_var.get().strip().lower()
+        base_url = self._get_api_base_url()
+        self._schedules_request_in_flight = True
 
-        def task() -> None:
-            try:
-                response = self._api_request("GET", f"/api/schedules{query}")
-            except RuntimeError as exc:
-                logging.getLogger(__name__).warning("API: %s", exc)
-                if not silent:
-                    self.root.after(0, lambda: messagebox.showerror("API", str(exc)))
-                return
+        def refresh_again_if_pending() -> None:
+            if self._schedules_refresh_pending and self._current_view in {"home", "schedule"}:
+                self._schedules_refresh_pending = False
+                self._refresh_schedules(silent=True)
 
+        def worker() -> tuple[list[dict], list[dict], str | None]:
+            response = self._api_request(
+                "GET",
+                f"/api/schedules{query}",
+                base_url=base_url,
+                update_base_url=False,
+            )
             if response.get("status") != "success":
-                if not silent:
-                    message = response.get("message", "No se pudo obtener la lista")
-                    self.root.after(0, lambda: messagebox.showerror("API", message))
+                raise RuntimeError(response.get("message", "No se pudo obtener la lista"))
+            local_items = response.get("data", {}).get("items", [])
+            if not isinstance(local_items, list):
+                raise RuntimeError("La API Python devolvió una lista de programaciones inválida.")
+            if any(not isinstance(item, dict) for item in local_items):
+                raise RuntimeError("La API Python devolvió una programación con formato inválido.")
+            local_items = [{**item, "_source": "python"} for item in local_items]
+
+            cloud_items: list[dict] = []
+            cloud_error = None
+            try:
+                cloud_items = self._fetch_cloud_schedule_items()
+                if selected_status in {"", "todos", "todos los estados", "pendiente"}:
+                    local_items.extend(cloud_items)
+            except (HTTPError, URLError, OSError, RuntimeError, ValueError, TypeError) as exc:
+                cloud_error = "No se pudo consultar la cola remota; las filas Python siguen disponibles."
+                logging.getLogger(__name__).warning(
+                    "Consulta de la cola PHP falló (%s)", type(exc).__name__
+                )
+            return local_items, cloud_items, cloud_error
+
+        def on_success(result: tuple[list[dict], list[dict], str | None]) -> None:
+            self._schedules_request_in_flight = False
+            if self._closing:
                 return
+            if query != self._build_schedule_query():
+                if self._current_view in {"home", "schedule"}:
+                    self._refresh_schedules(silent=True)
+                return
+            if self._current_view in {"home", "schedule"}:
+                items, _cloud_items, cloud_error = result
+                self._render_schedule_items(items, cloud_error)
+            refresh_again_if_pending()
 
-            items = response.get("data", {}).get("items", [])
-            self.root.after(0, lambda: self._render_schedule_items(items))
+        def on_error(exc: Exception) -> None:
+            self._schedules_request_in_flight = False
+            logging.getLogger(__name__).warning(
+                "Consulta de programaciones falló (%s)", type(exc).__name__
+            )
+            for summary_var in getattr(self, "_schedule_summary_vars", []):
+                summary_var.set(
+                    "No se pudo consultar la cola Python; revisa la conexión con la API local."
+                )
+            if not silent and not self._closing:
+                messagebox.showerror("API", str(exc))
+            refresh_again_if_pending()
 
-        threading.Thread(target=task, daemon=True).start()
+        self._submit_ui_task(
+            "Consulta de programaciones",
+            worker,
+            on_success=on_success,
+            on_error=on_error,
+        )
+
+    def _fetch_cloud_schedule_items(self) -> list[dict]:
+        cloud_url = self._get_cloud_hosting_url("schedules/cloud/list")
+        api_key = self._get_cloud_api_key()
+        request = Request(
+            cloud_url,
+            headers={"X-API-KEY": api_key},
+            method="GET",
+        )
+        with urlopen(request, timeout=10) as response:
+            result = json.loads(response.read().decode("utf-8"))
+
+        if not isinstance(result, dict) or result.get("status") != "success":
+            detail = result.get("error", "respuesta inválida") if isinstance(result, dict) else "respuesta inválida"
+            raise RuntimeError(f"Nube PHP no confirmó la consulta: {detail}")
+        schedules = result.get("data")
+        if not isinstance(schedules, list):
+            raise RuntimeError("Nube PHP devolvió una lista de programaciones inválida.")
+
+        normalized = []
+        for schedule in schedules:
+            if not isinstance(schedule, dict) or schedule.get("id") is None:
+                raise RuntimeError("Nube PHP devolvió una programación sin identificador.")
+            targets = schedule.get("targets") or []
+            if isinstance(targets, str):
+                targets = json.loads(targets)
+            if not isinstance(targets, list):
+                raise RuntimeError("Nube PHP devolvió destinos con un formato inválido.")
+            send_at = schedule.get("send_at")
+            if not isinstance(send_at, str) or not send_at.strip():
+                raise RuntimeError("Nube PHP devolvió una programación sin fecha de envío.")
+            try:
+                parsed_send_at = datetime.fromisoformat(
+                    send_at.strip().replace("Z", "+00:00")
+                )
+            except ValueError as exc:
+                raise RuntimeError("Nube PHP devolvió una fecha de envío inválida.") from exc
+            if parsed_send_at.tzinfo is None:
+                parsed_send_at = parsed_send_at.replace(tzinfo=ARGENTINA_TIMEZONE)
+            normalized.append(
+                {
+                    **schedule,
+                    "schedule_id": schedule["id"],
+                    "status": "scheduled",
+                    "targets": targets,
+                    "send_at": parsed_send_at.isoformat(),
+                    "_source": "cloud",
+                }
+            )
+        return normalized
 
     def _start_schedule_auto_refresh(self) -> None:
         self._stop_schedule_auto_refresh()
 
         def tick() -> None:
-            self._refresh_schedules(silent=True)
+            if self._current_view in {"home", "schedule"}:
+                self._refresh_schedules(silent=True)
             self._schedule_refresh_job = self.root.after(
                 SCHEDULE_AUTO_REFRESH_SECONDS * 1000,
                 tick,
@@ -3469,7 +5684,11 @@ class AlertGui:
             self._schedule_refresh_job = None
 
     def _cancel_selected_schedule(self) -> None:
-        tree = self._schedule_tree
+        trees = getattr(self, "_schedule_trees", [])
+        if self._current_view == "home":
+            tree = trees[0] if trees else None
+        else:
+            tree = trees[-1] if trees else self._schedule_tree
         if tree is None:
             return
         selected = tree.selection()
@@ -3477,46 +5696,110 @@ class AlertGui:
             messagebox.showinfo("Cancelar envio", "Selecciona un envio para cancelar.")
             return
         values = tree.item(selected[0], "values")
-        if not values:
+        if len(values) < 2:
             return
-        schedule_id = values[0]
+        source, schedule_id = values[0], values[1]
         proceed = messagebox.askyesno(
             "Cancelar envio",
-            f"Cancelar envio programado ID {schedule_id}?",
+            f"Cancelar programación de {source} ID {schedule_id}?",
         )
         if not proceed:
             return
-        try:
-            response = self._api_request("DELETE", f"/api/schedules/{schedule_id}")
-        except RuntimeError as exc:
-            messagebox.showerror("API", str(exc))
-            return
-        if response.get("status") != "success":
-            messagebox.showerror("API", response.get("message", "No se pudo cancelar"))
-            return
-        logging.getLogger(__name__).info("Envio programado %s cancelado.", schedule_id)
+        if source == "Nube PHP":
+            try:
+                cloud_url = self._get_cloud_hosting_url("schedules/cloud/cancel")
+                api_key = self._get_cloud_api_key()
+                request = Request(
+                    cloud_url,
+                    data=json.dumps({"id": schedule_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-API-KEY": api_key},
+                    method="POST",
+                )
+                with urlopen(request, timeout=10) as response:
+                    result = json.loads(response.read().decode("utf-8"))
+            except (HTTPError, URLError, OSError, json.JSONDecodeError) as exc:
+                messagebox.showerror("Nube PHP", f"No se pudo confirmar la cancelación: {exc}")
+                return
+            if not isinstance(result, dict) or result.get("status") != "success":
+                messagebox.showerror(
+                    "Nube PHP",
+                    result.get("error", "Nube PHP no confirmó la cancelación.")
+                    if isinstance(result, dict)
+                    else "Nube PHP devolvió una respuesta inválida.",
+                )
+                return
+        else:
+            try:
+                response = self._api_request("DELETE", f"/api/schedules/{schedule_id}")
+            except RuntimeError as exc:
+                messagebox.showerror("API", str(exc))
+                return
+            if response.get("status") != "success":
+                messagebox.showerror("API", response.get("message", "No se pudo cancelar"))
+                return
+        logging.getLogger(__name__).info(
+            "Programación %s de %s cancelada.", schedule_id, source
+        )
         self._refresh_schedules(silent=True)
         self._refresh_operational_credits()
 
     def _cancel_all_schedules(self) -> None:
         proceed = messagebox.askyesno(
             "Cancelar envios",
-            "Cancelar TODOS los envios programados pendientes (scheduled)?",
+            "Cancelar todos los envios pendientes de Python y Nube PHP?",
         )
         if not proceed:
             return
+
+        local_error = None
+        count = 0
         try:
             response = self._api_request("POST", "/api/schedules/cancel?status=scheduled")
+            if response.get("status") == "success":
+                count = response.get("data", {}).get("count", 0)
+            else:
+                local_error = response.get("message", "La API local no confirmó la cancelación.")
         except RuntimeError as exc:
-            messagebox.showerror("API", str(exc))
-            return
-        if response.get("status") != "success":
-            messagebox.showerror("API", response.get("message", "No se pudo cancelar"))
-            return
-        count = response.get("data", {}).get("count", 0)
+            local_error = str(exc)
+
+        cloud_error = None
+        try:
+            cloud_url = self._get_cloud_hosting_url("schedules/cloud/cancel")
+            api_key = self._get_cloud_api_key()
+            req = Request(
+                cloud_url,
+                data=json.dumps({}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-API-KEY": api_key},
+                method="POST",
+            )
+            with urlopen(req, timeout=10) as resp:
+                cloud_result = json.loads(resp.read().decode("utf-8"))
+            if cloud_result.get("status") != "success":
+                cloud_error = cloud_result.get("error", "Nube PHP no confirmó la cancelación.")
+        except Exception as exc:
+            cloud_error = (
+                "No se pudo confirmar la cancelación en Nube PHP. "
+                "Comprueba la cola remota antes de volver a programar."
+            )
+            logging.warning("No se pudo confirmar cancelación en Nube PHP: %s", exc)
+
         logging.getLogger(__name__).info("Envios cancelados: %s", count)
         self._refresh_schedules(silent=True)
         self._refresh_operational_credits()
+        if local_error or cloud_error:
+            local_summary = local_error or f"{count} pendientes cancelados"
+            cloud_summary = cloud_error or "cancelación confirmada"
+            messagebox.showwarning(
+                "Cancelación parcial o no confirmada",
+                f"Python: {local_summary}\n\nNube PHP: {cloud_summary}",
+                parent=self.root,
+            )
+        else:
+            messagebox.showinfo(
+                "Programaciones canceladas",
+                f"Python: {count} pendientes cancelados.\nNube PHP: cancelación confirmada.",
+                parent=self.root,
+            )
 
     def _build_current_config(self) -> AppConfig:
         enable_lan = self.config.enable_lan
@@ -3622,8 +5905,167 @@ class AlertGui:
             payload["lanPorts"] = lan_ports
         return payload
 
-    def _send_alert_via_api(self, payload: dict) -> dict:
-        return self._api_request("POST", "/api/send", payload)
+    def _send_alert_via_api(
+        self, payload: dict, *, base_url: str | None = None
+    ) -> dict:
+        return self._api_request(
+            "POST",
+            "/api/send",
+            payload,
+            base_url=base_url,
+            update_base_url=False,
+        )
+
+    def _show_dispatch_outcome(
+        self, result: dict[str, Any], *, title: str, event_id: str
+    ) -> None:
+        channel_lines = []
+        for channel, outcome in result.get("channels", {}).items():
+            status = outcome.get("status", "error").upper()
+            detail = outcome.get("detail")
+            channel_lines.append(
+                f"{channel}: {status}" + (f" — {detail}" if detail else "")
+            )
+        channels_text = "\n".join(channel_lines) or "No hubo confirmación por canal."
+        route_text = (
+            "Despacho local; puede no figurar en el registro central."
+            if result.get("route") == "local"
+            else "El servidor aceptó el despacho; esto no confirma recepción o lectura en cada dispositivo."
+        )
+        message = (
+            f"Título: {title}\n"
+            f"ID: {result.get('message_id') or event_id}\n"
+            f"{channels_text}\n\n{route_text}"
+        )
+        status = result.get("status")
+        if status == "success":
+            messagebox.showinfo("Resultado del despacho", message, parent=self.root)
+        elif status == "partial":
+            messagebox.showwarning(
+                "Despacho parcial — no reintentar automáticamente",
+                message,
+                parent=self.root,
+            )
+        else:
+            messagebox.showerror("Despacho no confirmado", message, parent=self.root)
+
+    def _dispatch_alert_with_api(
+        self,
+        *,
+        label: str,
+        alert: AlertPayload,
+        config: AppConfig,
+        topics: list[str],
+        lan_ports: list[int],
+        send_lan: bool,
+        send_fcm: bool,
+        metadata: dict[str, str],
+        category: str,
+    ) -> None:
+        payload = self._build_send_payload(
+            title=alert.title,
+            message=alert.message,
+            topics=topics,
+            lan_ports=lan_ports,
+            send_lan=send_lan,
+            send_fcm=send_fcm,
+            message_id=alert.event_id,
+        )
+        api_base_url = self._get_api_base_url()
+
+        def display_result(result: dict[str, Any]) -> None:
+            self._after_send()
+            self._show_dispatch_outcome(
+                result, title=alert.title, event_id=alert.event_id
+            )
+
+        def api_worker() -> dict[str, Any]:
+            response = self._send_alert_via_api(payload, base_url=api_base_url)
+            outcome = _normalize_dispatch_outcome(
+                response, send_lan=send_lan, send_fcm=send_fcm
+            )
+            if outcome["status"] == "error":
+                details = "; ".join(
+                    f"{channel}: {value['detail'] or value['status']}"
+                    for channel, value in outcome["channels"].items()
+                )
+                raise RuntimeError(
+                    details or outcome["detail"] or "La API no confirmó el despacho."
+                )
+            outcome["route"] = "api"
+            return outcome
+
+        def local_worker() -> dict[str, Any]:
+            local_result = dispatch_alert(
+                alert,
+                config,
+                send_lan=send_lan,
+                send_fcm=send_fcm,
+                topics=topics,
+                lan_ports=lan_ports,
+                alert_metadata=metadata,
+            )
+            outcome = _normalize_dispatch_outcome(
+                local_result, send_lan=send_lan, send_fcm=send_fcm
+            )
+            outcome["route"] = "local"
+            if outcome["status"] == "error":
+                details = "; ".join(
+                    f"{channel}: {value['detail'] or value['status']}"
+                    for channel, value in outcome["channels"].items()
+                )
+                raise RuntimeError(details or "El despacho local no fue confirmado.")
+            return outcome
+
+        def handle_api_error(exc: Exception) -> None:
+            if isinstance(exc, ConnectionError) and category != "OPERATIONAL":
+                if messagebox.askyesno(
+                    "API inaccesible",
+                    f"No se pudo establecer conexión con la API para {label}.\n\n"
+                    "¿Desea intentar un despacho local? Puede quedar fuera del registro "
+                    "central. Esta opción no está disponible ante un timeout o rechazo "
+                    "de autenticación.",
+                    parent=self.root,
+                ):
+                    if not self._closing:
+                        self.root.after(
+                            0,
+                            lambda: self._run_action_in_background(
+                                f"{label} (despacho local)",
+                                local_worker,
+                                on_done=display_result,
+                            ),
+                        )
+                else:
+                    messagebox.showwarning(
+                        "No se realizó el fallback",
+                        "No se inició un despacho local. Verifique la conexión antes de "
+                        "decidir cómo continuar.",
+                        parent=self.root,
+                    )
+                return
+
+            if "TIMEOUT_ERROR" in str(exc):
+                message = (
+                    "La respuesta de la API agotó el tiempo de espera. El resultado es "
+                    "incierto: verifique Actividad antes de cualquier nuevo intento. "
+                    "No se hizo fallback ni reintento automático."
+                )
+            elif category == "OPERATIONAL" and isinstance(exc, ConnectionError):
+                message = (
+                    "Los avisos operativos requieren la API para validar el límite diario. "
+                    "No se realizó despacho local."
+                )
+            else:
+                message = f"No se confirmó el despacho: {exc}"
+            messagebox.showerror("Despacho no confirmado", message, parent=self.root)
+
+        self._run_action_in_background(
+            f"Envío {label}",
+            api_worker,
+            on_done=display_result,
+            on_error=handle_api_error,
+        )
 
     def _send_alert_to_role(self, role_key: str) -> None:
         if self._action_in_progress:
@@ -3641,84 +6083,111 @@ class AlertGui:
         role_map = {
             "estudiantes": (
                 "Estudiantes",
-                current_config.fcm_topic_students,
-                current_config.lan_port_estudiante,
+                [current_config.fcm_topic_students],
+                [current_config.lan_port_estudiante],
             ),
             "personal": (
                 "Personal",
-                current_config.fcm_topic_staff,
-                current_config.lan_port_personal,
+                [current_config.fcm_topic_staff],
+                [current_config.lan_port_personal],
             ),
             "familiar": (
                 "Familiar",
-                current_config.fcm_topic_families,
-                current_config.lan_port_familiar,
+                [current_config.fcm_topic_families],
+                [current_config.lan_port_familiar],
+            ),
+            "todos": (
+                "Toda la institución",
+                [
+                    current_config.fcm_topic_students,
+                    current_config.fcm_topic_staff,
+                    current_config.fcm_topic_families,
+                ],
+                [
+                    current_config.lan_port_estudiante,
+                    current_config.lan_port_personal,
+                    current_config.lan_port_familiar,
+                ],
             ),
         }
-        label, topic, port = role_map.get(
-            role_key,
-            (
-                "Estudiantes",
-                current_config.fcm_topic_students,
-                current_config.lan_port_estudiante,
-            ),
+        role = role_map.get(role_key)
+        if role is None:
+            logging.getLogger(__name__).error("Rol de despacho desconocido: %s", role_key)
+            messagebox.showerror(
+                "Destinatario inválido",
+                "No se pudo determinar el grupo destinatario. No se envió la alerta.",
+                parent=self.root,
+            )
+            return
+        label, topics, lan_ports = role
+        if not send_lan and not send_fcm:
+            messagebox.showwarning(
+                "Canales desactivados",
+                "Active LAN, FCM o ambos antes de emitir. No se envió la alerta.",
+                parent=self.root,
+            )
+            return
+
+        channels = "LAN + FCM" if send_lan and send_fcm else "LAN" if send_lan else "FCM"
+        confirmed = messagebox.askyesno(
+            "Confirmar despacho inmediato",
+            f"¿Emitir esta alerta ahora?\n\n"
+            f"Título: {alert.title}\n"
+            f"Destinatarios: {label}\n"
+            f"Canales: {channels}\n\n"
+            f"{alert.message}\n\n"
+            "El despacho puede no ser reversible.",
+            parent=self.root,
+        )
+        if not confirmed:
+            return
+
+        alert_metadata = self._build_alert_metadata()
+        alert_category = (self.alert_category_var.get() or "").strip().upper()
+        self._dispatch_alert_with_api(
+            label=label,
+            alert=alert,
+            config=current_config,
+            topics=topics,
+            lan_ports=lan_ports,
+            send_lan=send_lan,
+            send_fcm=send_fcm,
+            metadata=alert_metadata,
+            category=alert_category,
         )
 
-        def worker() -> None:
-            logging.getLogger(__name__).info("Iniciando envio de alertas para %s...", label)
-            payload = self._build_send_payload(
-                title=alert.title,
-                message=alert.message,
-                topics=[topic],
-                lan_ports=[port],
-                send_lan=send_lan,
-                send_fcm=send_fcm,
-                message_id=alert.event_id,
+    def _set_alert_mode(self, mode: str) -> None:
+        self._alert_mode = "scheduled" if mode == "scheduled" else "immediate"
+        scheduled = self._alert_mode == "scheduled"
+        self.compose_title_label.configure(
+            text="Programar alerta" if scheduled else "Envío inmediato"
+        )
+        self.compose_subtitle_label.configure(
+            text=(
+                "Redacta y revisa la alerta; elige fecha, hora y modalidades de despacho."
+                if scheduled
+                else "Redacta, revisa el alcance y emite una alerta en el momento."
             )
-            try:
-                results = self._send_alert_via_api(payload)
-                logging.getLogger(__name__).info("Resultado de envio (%s) [API]: %s", label, results)
-            except Exception as exc:
-                if "TIMEOUT_ERROR" in str(exc):
-                    self._show_async_error(
-                        "Servidor saturado",
-                        "El servidor esta tardando demasiado en responder debido a la red. "
-                        "Es muy probable que la alerta ya haya sido enviada exitosamente.\n\n"
-                        "Por seguridad, no se realizara un reintento automatico para evitar duplicados. "
-                        "Verifique la pestaña de Actividad."
-                    )
-                    logging.getLogger(__name__).warning("Envio (%s): Timeout de API detectado. Se cancela fallback para evitar duplicados.", label)
-                    return
+        )
 
-                if OPERATIONAL_LIMIT_MESSAGE in str(exc) or OPERATIONAL_LIMIT_PREFIX in str(exc):
-                    self._show_async_error("Límite diario", str(exc))
-                    logging.getLogger(__name__).warning("Envio cancelado: %s", exc)
-                    return
-                if (self.alert_category_var.get() or "").strip().upper() == "OPERATIONAL":
-                    self._show_async_error(
-                        "API requerida",
-                        "Los avisos operativos deben pasar por la API para validar el límite diario.",
-                    )
-                    logging.getLogger(__name__).warning(
-                        "Envio operativo cancelado: API no disponible para validar creditos (%s).",
-                        exc,
-                    )
-                    return
-                logging.getLogger(__name__).warning(
-                    "API no disponible, fallback a envio local (%s).", exc
-                )
-                results = dispatch_alert(
-                    alert,
-                    current_config,
-                    send_lan=send_lan,
-                    send_fcm=send_fcm,
-                    topics=[topic],
-                    lan_ports=[port],
-                    alert_metadata=self._build_alert_metadata(),
-                )
-                logging.getLogger(__name__).info("Resultado de envio (%s) [LOCAL]: %s", label, results)
+        if scheduled:
+            self.schedule_controls_frame.grid()
+            self.clear_crisis_button.grid_remove()
+            for controls in self._role_send_controls:
+                controls.pack_forget()
+        else:
+            self.schedule_controls_frame.grid_remove()
+            self.clear_crisis_button.grid()
+            for controls in self._role_send_controls:
+                if not controls.winfo_manager():
+                    controls.pack(fill="x", pady=(6, 0))
+        self._update_smart_send_button()
 
-        self._run_action_in_background(f"Envio {label}", worker, on_done=self._after_send)
+    def _submit_current_alert(self) -> None:
+        if self._alert_mode == "scheduled":
+            self._schedule_smart_alert()
+        else:
+            self._send_smart_alert()
 
     def _update_smart_send_button(self) -> None:
         p = self.target_personal_var.get()
@@ -3730,53 +6199,42 @@ class AlertGui:
             btn_p = self._target_toggle_buttons.get("personal")
             if btn_p:
                 btn_p.configure(
-                    text="☑️ 💼 PERSONAL" if p else "◻️ 💼 Personal",
-                    style="Personal.TButton" if p else "ChannelInactive.TButton"
+                    text="PERSONAL" if p else "Personal",
+                    style="PersonalSelected.TButton" if p else "ChannelInactive.TButton"
                 )
             btn_e = self._target_toggle_buttons.get("estudiantes")
             if btn_e:
                 btn_e.configure(
-                    text="☑️ 🎓 ESTUDIANTES" if e else "◻️ 🎓 Estudiantes",
-                    style="Estudiante.TButton" if e else "ChannelInactive.TButton"
+                    text="ESTUDIANTES" if e else "Estudiantes",
+                    style="EstudianteSelected.TButton" if e else "ChannelInactive.TButton"
                 )
             btn_f = self._target_toggle_buttons.get("familiar")
             if btn_f:
                 btn_f.configure(
-                    text="☑️ 👨‍👩‍👧 FAMILIA" if f else "◻️ 👨‍👩‍👧 Familia",
-                    style="Familiar.TButton" if f else "ChannelInactive.TButton"
+                    text="FAMILIA" if f else "Familia",
+                    style="FamiliarSelected.TButton" if f else "ChannelInactive.TButton"
                 )
 
         active_cat = (self.alert_category_var.get() or "OPERATIONAL").strip().upper()
         if active_cat == "EMERGENCY":
-            verb = "🔴 DISPARAR EMERGENCIA A"
             btn_style = "EmergencyActive.TButton"
         elif active_cat == "SIMULACRO":
-            verb = "🟣 INICIAR SIMULACRO EN"
             btn_style = "SimulacroActive.TButton"
         else:
-            verb = "🟠 EMITIR AVISO OPERATIVO A"
             btn_style = "OperationalActive.TButton"
 
         count = sum([p, e, f])
-        if count == 3:
-            label = f"{verb} TODOS LOS ROLES (3/3)"
-            sched_label = "Programar Envío para Todos los Roles (3/3)"
-        elif count == 2:
-            names = []
-            if p: names.append("Personal")
-            if e: names.append("Estudiantes")
-            if f: names.append("Familia")
-            label = f"{verb} {' Y '.join(names).upper()} (2/3)"
-            sched_label = f"Programar Envío a {' y '.join(names)} (2/3)"
-        elif count == 1:
-            if p: name = "PERSONAL"
-            elif e: name = "ESTUDIANTES"
-            else: name = "FAMILIAS Y TUTORES"
-            label = f"{verb} {name} (1/3)"
-            sched_label = f"Programar Envío a {name.title()} (1/3)"
+        if self._alert_mode == "scheduled":
+            label = f"GUARDAR Y PROGRAMAR · {count}/3 roles"
+            btn_style = "Accent.TButton"
+        elif count > 0:
+            label = f"EMITIR ALERTA AHORA · {count}/3 roles"
         else:
-            label = "⚠️ SELECCIONE AL MENOS 1 DESTINATARIO"
-            sched_label = "⚠️ Seleccione destinatarios para programar"
+            label = (
+                "Selecciona al menos un destinatario para programar"
+                if self._alert_mode == "scheduled"
+                else "SELECCIONE AL MENOS 1 DESTINATARIO"
+            )
 
         if hasattr(self, "smart_send_button"):
             self.smart_send_button.configure(text=label, style=btn_style if count > 0 else "Ghost.TButton")
@@ -3784,13 +6242,6 @@ class AlertGui:
                 self.smart_send_button.configure(state="disabled")
             elif not getattr(self, "_action_in_progress", False):
                 self.smart_send_button.configure(state="normal")
-
-        if hasattr(self, "smart_schedule_button"):
-            self.smart_schedule_button.configure(text=sched_label)
-            if count == 0:
-                self.smart_schedule_button.configure(state="disabled")
-            elif not getattr(self, "_action_in_progress", False):
-                self.smart_schedule_button.configure(state="normal")
 
     def _send_smart_alert(self) -> None:
         if self._action_in_progress:
@@ -3813,6 +6264,13 @@ class AlertGui:
         alert = self._build_alert()
         send_lan = self.enable_lan_var.get()
         send_fcm = self.enable_fcm_var.get()
+        if not send_lan and not send_fcm:
+            messagebox.showwarning(
+                "Canales desactivados",
+                "Active LAN, FCM o ambos antes de emitir. No se envió la alerta.",
+                parent=self.root,
+            )
+            return
 
         topics = []
         ports = []
@@ -3832,74 +6290,37 @@ class AlertGui:
             selected_names.append("Familia")
 
         label_str = ", ".join(selected_names)
+        channels = "LAN + FCM" if send_lan and send_fcm else "LAN" if send_lan else "FCM"
+        confirmed = messagebox.askyesno(
+            "Confirmar despacho inmediato",
+            f"¿Emitir esta alerta ahora?\n\n"
+            f"Título: {alert.title}\n"
+            f"Destinatarios: {label_str}\n"
+            f"Canales: {channels}\n\n"
+            f"{alert.message}\n\n"
+            "El despacho puede no ser reversible.",
+            parent=self.root,
+        )
+        if not confirmed:
+            return
 
-        def worker() -> None:
-            logging.getLogger(__name__).info("Iniciando envío de alertas para: %s...", label_str)
-            payload = self._build_send_payload(
-                title=alert.title,
-                message=alert.message,
-                topics=topics,
-                lan_ports=ports,
-                send_lan=send_lan,
-                send_fcm=send_fcm,
-                message_id=alert.event_id,
-            )
-            try:
-                results = self._send_alert_via_api(payload)
-                logging.getLogger(__name__).info("Resultado de envío (%s) [API]: %s", label_str, results)
-            except Exception as exc:
-                if "TIMEOUT_ERROR" in str(exc):
-                    self._show_async_error(
-                        "Servidor saturado",
-                        "El servidor está tardando demasiado en responder debido a la red. "
-                        "Es muy probable que la alerta ya haya sido enviada exitosamente.\n\n"
-                        "Por seguridad, no se realizará un reintento automático para evitar duplicados. "
-                        "Verifique la pestaña de Actividad."
-                    )
-                    logging.getLogger(__name__).warning("Envío (%s): Timeout de API detectado.", label_str)
-                    return
-
-                if OPERATIONAL_LIMIT_MESSAGE in str(exc) or OPERATIONAL_LIMIT_PREFIX in str(exc):
-                    self._show_async_error("Límite diario", str(exc))
-                    logging.getLogger(__name__).warning("Envío cancelado: %s", exc)
-                    return
-                if (self.alert_category_var.get() or "").strip().upper() == "OPERATIONAL":
-                    self._show_async_error(
-                        "API requerida",
-                        "Los avisos operativos deben pasar por la API para validar el límite diario.",
-                    )
-                    logging.getLogger(__name__).warning(
-                        "Envío operativo cancelado: API no disponible para validar créditos (%s).", exc
-                    )
-                    return
-                logging.getLogger(__name__).warning("API no disponible, fallback a envío local (%s).", exc)
-                results = dispatch_alert(
-                    alert,
-                    current_config,
-                    send_lan=send_lan,
-                    send_fcm=send_fcm,
-                    topics=topics,
-                    lan_ports=ports,
-                    alert_metadata=self._build_alert_metadata(),
-                )
-                logging.getLogger(__name__).info("Resultado de envío (%s) [LOCAL]: %s", label_str, results)
-
-        def on_done():
-            self._after_send()
-            channel_str = "LAN + FCM" if (send_lan and send_fcm) else ("LAN" if send_lan else ("FCM" if send_fcm else "Ninguno"))
-            messagebox.showinfo(
-                "✅ Transmisión Enviada",
-                f"🚀 Alerta enviada con éxito en vivo.\n\n"
-                f"📌 Título: {alert.title}\n"
-                f"📡 Canal: {channel_str}\n"
-                f"👥 Destinatarios: {label_str}\n\n"
-                f"ID Evento: {alert.event_id}",
-                parent=self.root,
-            )
-
-        self._run_action_in_background(f"Envío {label_str}", worker, on_done=on_done)
+        alert_metadata = self._build_alert_metadata()
+        alert_category = (self.alert_category_var.get() or "").strip().upper()
+        self._dispatch_alert_with_api(
+            label=label_str,
+            alert=alert,
+            config=current_config,
+            topics=topics,
+            lan_ports=ports,
+            send_lan=send_lan,
+            send_fcm=send_fcm,
+            metadata=alert_metadata,
+            category=alert_category,
+        )
 
     def _schedule_smart_alert(self) -> None:
+        if self._action_in_progress:
+            return
         try:
             current_config = self._build_current_config()
         except ValueError:
@@ -3913,7 +6334,6 @@ class AlertGui:
             messagebox.showwarning("Selección Requerida", "Seleccione al menos un rol destinatario para programar la alerta.")
             return
 
-        alert = self._build_alert()
         topics = []
         ports = []
         selected_names = []
@@ -3933,34 +6353,137 @@ class AlertGui:
 
         label_str = ", ".join(selected_names)
         send_all = (len(topics) == 3)
+        cloud_enabled = self.schedule_dispatch_mode_var.get() == "cloud"
 
         try:
-            payload = self._build_schedule_payload(topics, ports, send_all=send_all)
+            payload = self._build_schedule_payload(
+                topics,
+                ports,
+                send_all=send_all,
+                cloud_only=cloud_enabled,
+            )
         except ValueError as exc:
             messagebox.showerror("Programación inválida", str(exc))
             return
 
-        try:
-            response = self._api_request("POST", "/api/schedules", payload)
-        except RuntimeError as exc:
-            messagebox.showerror("API", str(exc))
-            return
-
-        if response.get("status") != "success":
-            messagebox.showerror("API", response.get("message", "No se pudo programar el envío"))
-            return
-
-        logging.getLogger(__name__).info("Envío programado para %s.", label_str)
-        self._refresh_schedules(silent=True)
-        self._refresh_operational_credits()
-        messagebox.showinfo(
-            "⏰ Envío Programado Exitoso",
-            f"La alerta se ha programado correctamente.\n\n"
-            f"📌 Título: {alert.title}\n"
-            f"👥 Destinatarios: {label_str}\n"
-            f"📅 Fecha/Hora: {self.schedule_date_var.get()} {self.schedule_time_var.get()}",
+        send_at = self._parse_schedule_datetime()
+        channels = []
+        if cloud_enabled:
+            channels.append("FCM vía Nube PHP")
+        elif self.enable_lan_var.get():
+            channels.append("LAN")
+        if not cloud_enabled and self.enable_fcm_var.get():
+            channels.append("FCM")
+        category = self._get_current_category_key()
+        api_base_url = self._get_api_base_url() if not cloud_enabled else None
+        title = payload["title"]
+        body = payload["body"]
+        preview = body if len(body) <= 180 else f"{body[:177]}..."
+        dispatch_description = (
+            "Nube PHP (solo FCM; depende del cron del hosting)"
+            if cloud_enabled
+            else "Local (Python)"
+        )
+        confirmed = messagebox.askyesno(
+            "Revisar programación",
+            "Se guardará la siguiente alerta:\n\n"
+            f"Título: {title}\n"
+            f"Categoría: {self._get_current_category_key()}\n"
+            f"Mensaje: {preview}\n"
+            f"Destinatarios: {label_str}\n"
+            f"Despachador/canal: {dispatch_description} · {' + '.join(channels)}\n"
+            f"Fecha y hora: {send_at.astimezone().strftime('%d/%m/%Y %H:%M')}\n"
+            "Se usará un solo despachador; no se crea una segunda cola.\n\n"
+            "¿Guardar y programar?",
             parent=self.root,
         )
+        if not confirmed:
+            return
+
+        cloud_targets = []
+        if e:
+            cloud_targets.append("estudiante")
+        if p:
+            cloud_targets.append("personal")
+        if f:
+            cloud_targets.append("familia")
+        cloud_payload = {
+            "title": title,
+            "message": body,
+            "category": category,
+            "targets": cloud_targets,
+            "send_at": send_at.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        def worker() -> dict:
+            if cloud_enabled:
+                cloud_result = self._create_cloud_schedule(cloud_payload)
+                return {"dispatch_mode": "cloud", "cloud": cloud_result}
+
+            response = self._api_request(
+                "POST",
+                "/api/schedules",
+                payload,
+                base_url=api_base_url,
+                update_base_url=False,
+            )
+            if response.get("status") != "success":
+                raise RuntimeError(
+                    response.get("message", "La API local no guardó la programación.")
+                )
+            return {
+                "local": response,
+                "dispatch_mode": "local",
+            }
+
+        def on_success(result: dict) -> None:
+            try:
+                if result["dispatch_mode"] == "cloud":
+                    cloud_id = result["cloud"]["schedule_id"]
+                    self._refresh_schedules(silent=True)
+                    messagebox.showinfo(
+                        "Programación en Nube PHP",
+                        f"La programación quedó confirmada en Nube PHP (ID {cloud_id}).\n\n"
+                        "Despachará por FCM si el cron del hosting está activo. "
+                        "No se creó una programación Python local. La cola remota aparecerá "
+                        "en la tabla combinada mientras siga pendiente y puede cancelarse "
+                        "seleccionando su fila.",
+                        parent=self.root,
+                    )
+                    return
+
+                self._refresh_schedules(silent=True)
+                self._refresh_operational_credits()
+                schedule = result["local"].get("data", {}).get("schedule", {})
+                schedule_id = schedule.get("schedule_id", "—")
+                messagebox.showinfo(
+                    "Alerta programada",
+                    f"La programación local #{schedule_id} se guardó correctamente.\n\n"
+                    f"{send_at.strftime('%d/%m/%Y %H:%M')} · {label_str}",
+                    parent=self.root,
+                )
+            finally:
+                self._set_action_busy(False)
+
+        def on_error(exc: Exception) -> None:
+            logging.getLogger(__name__).warning(
+                "No se pudo guardar la programación (%s)", type(exc).__name__
+            )
+            messagebox.showerror(
+                "No se pudo programar",
+                str(exc),
+                parent=self.root,
+            )
+            self._set_action_busy(False)
+
+        self._set_action_busy(True)
+        if not self._submit_ui_task(
+            "Crear programación",
+            worker,
+            on_success=on_success,
+            on_error=on_error,
+        ):
+            self._set_action_busy(False)
+            return
 
     def _send_alert_all(self) -> None:
         if self._action_in_progress:
@@ -3975,6 +6498,14 @@ class AlertGui:
         alert = self._build_alert()
         send_lan = self.enable_lan_var.get()
         send_fcm = self.enable_fcm_var.get()
+        if not send_lan and not send_fcm:
+            messagebox.showwarning(
+                "Canales desactivados",
+                "Active LAN, FCM o ambos antes de emitir. No se envió la alerta.",
+                parent=self.root,
+            )
+            return
+
         topics = [
             current_config.fcm_topic_students,
             current_config.fcm_topic_staff,
@@ -3985,61 +6516,33 @@ class AlertGui:
             current_config.lan_port_personal,
             current_config.lan_port_familiar,
         ]
-        def worker() -> None:
-            logging.getLogger(__name__).info("Iniciando envio de alertas para todos los roles...")
-            payload = self._build_send_payload(
-                title=alert.title,
-                message=alert.message,
-                topics=topics,
-                lan_ports=ports,
-                send_lan=send_lan,
-                send_fcm=send_fcm,
-                message_id=alert.event_id,
-            )
-            try:
-                results = self._send_alert_via_api(payload)
-                logging.getLogger(__name__).info("Resultado de envio (todos) [API]: %s", results)
-            except Exception as exc:
-                if "TIMEOUT_ERROR" in str(exc):
-                    self._show_async_error(
-                        "Servidor saturado",
-                        "El servidor esta tardando demasiado en responder debido a la red. "
-                        "Es muy probable que la alerta ya haya sido enviada exitosamente.\n\n"
-                        "Por seguridad, no se realizara un reintento automatico para evitar duplicados. "
-                        "Verifique la pestaña de Actividad."
-                    )
-                    logging.getLogger(__name__).warning("Envio (todos): Timeout de API detectado. Se cancela fallback para evitar duplicados.")
-                    return
+        channels = "LAN + FCM" if send_lan and send_fcm else "LAN" if send_lan else "FCM"
+        confirmed = messagebox.askyesno(
+            "Confirmar despacho inmediato",
+            f"¿Emitir esta alerta ahora a toda la institución?\n\n"
+            f"Título: {alert.title}\n"
+            f"Destinatarios: Estudiantes, Personal y Familia\n"
+            f"Canales: {channels}\n\n"
+            f"{alert.message}\n\n"
+            "El despacho puede no ser reversible.",
+            parent=self.root,
+        )
+        if not confirmed:
+            return
 
-                if OPERATIONAL_LIMIT_MESSAGE in str(exc) or OPERATIONAL_LIMIT_PREFIX in str(exc):
-                    self._show_async_error("Límite diario", str(exc))
-                    logging.getLogger(__name__).warning("Envio cancelado: %s", exc)
-                    return
-                if (self.alert_category_var.get() or "").strip().upper() == "OPERATIONAL":
-                    self._show_async_error(
-                        "API requerida",
-                        "Los avisos operativos deben pasar por la API para validar el límite diario.",
-                    )
-                    logging.getLogger(__name__).warning(
-                        "Envio operativo cancelado: API no disponible para validar creditos (%s).",
-                        exc,
-                    )
-                    return
-                logging.getLogger(__name__).warning(
-                    "API no disponible, fallback a envio local (%s).", exc
-                )
-                results = dispatch_alert(
-                    alert,
-                    current_config,
-                    send_lan=send_lan,
-                    send_fcm=send_fcm,
-                    topics=topics,
-                    lan_ports=ports,
-                    alert_metadata=self._build_alert_metadata(),
-                )
-                logging.getLogger(__name__).info("Resultado de envio (todos) [LOCAL]: %s", results)
-
-        self._run_action_in_background("Envio todos", worker, on_done=self._after_send)
+        alert_metadata = self._build_alert_metadata()
+        alert_category = (self.alert_category_var.get() or "").strip().upper()
+        self._dispatch_alert_with_api(
+            label="Toda la institución",
+            alert=alert,
+            config=current_config,
+            topics=topics,
+            lan_ports=ports,
+            send_lan=send_lan,
+            send_fcm=send_fcm,
+            metadata=alert_metadata,
+            category=alert_category,
+        )
 
     def _send_alert(self) -> None:
         self._send_alert_to_role("estudiantes")
@@ -4118,20 +6621,9 @@ class AlertGui:
         self._api_url_entry = ttk.Entry(api_frame, textvariable=self.api_base_url_var)
         self._api_url_entry.grid(row=3, column=0, columnspan=2, sticky="ew")
 
-        btn_detect_local = ttk.Button(api_frame, text="📡 Usar Localhost (127.0.0.1)", style="Ghost.TButton", command=self._fill_local_ip_api)
+        btn_detect_local = ttk.Button(api_frame, text="Usar Localhost (127.0.0.1)", style="Ghost.TButton", command=self._fill_local_ip_api)
         btn_detect_local.grid(row=3, column=2, sticky="w", padx=(8, 0))
         api_frame.columnconfigure(0, weight=1)
-
-    def _fill_local_ip_api(self) -> None:
-        self.api_base_url_var.set("http://127.0.0.1:8000")
-        if hasattr(self, "config") and self.config:
-            self.config.api_base_url = "http://127.0.0.1:8000"
-            try:
-                save_config(self.config, Path(self.config_path))
-            except Exception:
-                pass
-        self._set_status("URL de API interna configurada automáticamente a http://127.0.0.1:8000")
-        messagebox.showinfo("API Local Configurada", "Se ha establecido la URL de API interna en http://127.0.0.1:8000 exitosamente.")
 
         fcm_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
         fcm_frame.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 10))
@@ -4161,7 +6653,7 @@ class AlertGui:
 
         low_res_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
         low_res_frame.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        ttk.Label(low_res_frame, text="⚡ Modo de Bajos Recursos (Rendimiento)", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(low_res_frame, text="Modo de Bajos Recursos (Rendimiento)", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(
             low_res_frame,
             text="Optimiza el servidor para Netbooks del Gobierno / PCs con 4GB de RAM.",
@@ -4177,26 +6669,41 @@ class AlertGui:
 
         actions_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
         actions_frame.grid(row=6, column=0, columnspan=3, sticky="ew")
-        ttk.Button(actions_frame, text="Guardar configuracion", style="Accent.TButton", command=self._save_config).pack(
-            side="left", fill="x", expand=True
-        )
-        ttk.Button(actions_frame, text="Cargar configuracion", style="Ghost.TButton", command=self._load_config).pack(
-            side="left", fill="x", expand=True, padx=(10, 0)
-        )
+        config_buttons = [
+            ttk.Button(actions_frame, text="Guardar configuración", style="Accent.TButton", command=self._save_config),
+            ttk.Button(actions_frame, text="Depurar FCM", style="Ghost.TButton", command=self._open_fcm_topic_cleaner_dialog),
+            ttk.Button(actions_frame, text="Cargar configuración", style="Ghost.TButton", command=self._load_config),
+        ]
+        for column, button in enumerate(config_buttons):
+            button.grid(row=0, column=column, sticky="ew", padx=(0, 6) if column < 2 else 0)
+
+        def _reflow_config_actions(event: tk.Event) -> None:
+            compact = event.width < 720
+            columns = 1 if compact else 3
+            for column in range(3):
+                actions_frame.columnconfigure(column, weight=1 if column < columns else 0, uniform="config_actions" if not compact and column < columns else "")
+            for index, button in enumerate(config_buttons):
+                button.grid_configure(
+                    row=index if compact else 0,
+                    column=0 if compact else index,
+                    padx=0 if compact else (0, 6) if index < 2 else 0,
+                    pady=(0, 6) if compact and index < len(config_buttons) - 1 else 0,
+                )
+
+        actions_frame.bind("<Configure>", _reflow_config_actions)
 
         backup_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
         backup_frame.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(10, 0))
-        ttk.Label(backup_frame, text="Respaldo de Base de Datos Local", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(backup_frame, text="Respaldo de Base de Datos", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(
             backup_frame,
-            text="Exporta e importa copias de seguridad de la base de datos (app.db).",
+            text=(
+                "La base operativa es PostgreSQL. Realiza y verifica el respaldo con pg_dump "
+                "y pg_restore en el servidor de base de datos; esta interfaz no copia ni restaura "
+                "la base activa."
+            ),
             style="Muted.TLabel",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 6))
-
-        btn_box = ttk.Frame(backup_frame)
-        btn_box.grid(row=2, column=0, columnspan=3, sticky="ew")
-        ttk.Button(btn_box, text="📥 Exportar Respaldo (.db)", style="Ghost.TButton", command=self._export_db_backup).pack(side="left", fill="x", expand=True, padx=(0, 5))
-        ttk.Button(btn_box, text="📤 Importar / Restaurar (.db)", style="Ghost.TButton", command=self._import_db_backup).pack(side="left", fill="x", expand=True, padx=(5, 0))
+        ).grid(row=1, column=0, sticky="w")
         backup_frame.columnconfigure(0, weight=1)
 
         frame.columnconfigure(0, weight=1)
@@ -4207,48 +6714,23 @@ class AlertGui:
         self._toggle_fcm()
         self._update_detected_broadcast()
 
-    def _export_db_backup(self) -> None:
-        from pathlib import Path
-        db_path = Path("app.db")
-        if not db_path.exists():
-            messagebox.showerror("Error", "No se encontró el archivo de la base de datos 'app.db'.")
-            return
-        default_name = f"respaldo_angel_guardian_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
-        dest_path = filedialog.asksaveasfilename(
-            title="Exportar Respaldo de Base de Datos",
-            initialfile=default_name,
-            defaultextension=".db",
-            filetypes=[("Base de datos SQLite", "*.db"), ("Todos los archivos", "*.*")]
-        )
-        if dest_path:
+    def _fill_local_ip_api(self) -> None:
+        self.api_base_url_var.set("http://127.0.0.1:8000")
+        if hasattr(self, "config") and self.config:
+            self.config.api_base_url = "http://127.0.0.1:8000"
             try:
-                shutil.copy2(db_path, dest_path)
-                messagebox.showinfo("Respaldo Guardado", f"Copia de seguridad guardada exitosamente en:\n{dest_path}")
-            except Exception as e:
-                messagebox.showerror("Error de Exportación", f"No se pudo guardar el respaldo: {e}")
-
-    def _import_db_backup(self) -> None:
-        from pathlib import Path
-        src_path = filedialog.askopenfilename(
-            title="Importar / Restaurar Base de Datos",
-            filetypes=[("Base de datos SQLite", "*.db"), ("Todos los archivos", "*.*")]
+                save_config(self.config, Path(self.config_path))
+            except Exception:
+                logger.exception("No se pudo guardar la URL local de la API")
+        logger.info("URL de API interna configurada automáticamente a http://127.0.0.1:8000")
+        messagebox.showinfo(
+            "API Local Configurada",
+            "Se ha establecido la URL de API interna en http://127.0.0.1:8000 exitosamente.",
         )
-        if not src_path:
-            return
-        confirm = messagebox.askyesno(
-            "Confirmar Restauración",
-            "⚠️ ¿Está seguro de restaurar este respaldo?\n\nEsto sobrescribirá la base de datos local actual con los datos del respaldo seleccionado.\n\n¿Desea continuar?"
-        )
-        if confirm:
-            try:
-                db_path = Path("app.db")
-                shutil.copy2(src_path, db_path)
-                messagebox.showinfo("Restauración Completada", "La base de datos fue restaurada exitosamente.\n\nSe recomienda reiniciar el servidor para aplicar los cambios.")
-            except Exception as e:
-                messagebox.showerror("Error de Restauración", f"No se pudo restaurar la base de datos: {e}")
-
 
 def run_gui(config: AppConfig, config_path: str, api_base_url: str | None = None) -> None:
     root = tk.Tk()
     AlertGui(root, config, config_path, api_base_url=api_base_url)
+    root.deiconify()
+    root.lift()
     root.mainloop()
