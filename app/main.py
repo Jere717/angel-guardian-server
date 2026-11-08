@@ -4,6 +4,7 @@ import json
 import hashlib
 import hmac
 import logging
+import math
 import os
 import socket
 import threading
@@ -909,6 +910,81 @@ def _schedule_to_dict(schedule: models.ScheduledNotification) -> dict:
     }
 
 
+def _format_dispatch_channel(name: str, result: dict | None) -> str:
+    if not result:
+        return f"{name}=SIN_RESULTADO"
+
+    status = str(result.get("status") or "unknown").lower()
+    status_labels = {
+        "success": "ACEPTADO",
+        "partial": "PARCIAL",
+        "error": "ERROR",
+        "skipped": "NO_SOLICITADO",
+    }
+    label = status_labels.get(status, status.upper())
+    results = result.get("results") or result.get("targets") or []
+    if isinstance(results, list) and results and status in {"success", "partial"}:
+        unit = "tópico" if name == "FCM" else "destino"
+        if len(results) != 1:
+            unit += "s"
+        label += f" ({len(results)} {unit})"
+    detail = result.get("detail")
+    if detail and status in {"error", "partial"}:
+        label += f": {detail}"
+    return f"{name}={label}"
+
+
+def _get_dispatch_console_logger() -> logging.Logger:
+    dispatch_logger = logging.getLogger("angel_guardian.dispatch_console")
+    dispatch_logger.setLevel(logging.INFO)
+    dispatch_logger.propagate = False
+    if not dispatch_logger.handlers:
+        console_handler = next(
+            (
+                handler
+                for handler in logging.getLogger().handlers
+                if isinstance(handler, logging.StreamHandler)
+                and not isinstance(handler, logging.FileHandler)
+            ),
+            None,
+        )
+        if console_handler is None:
+            stream = sys.stdout if sys.stdout is not None else sys.stderr
+            console_handler = logging.StreamHandler(stream)
+            console_handler.setFormatter(
+                logging.Formatter("[%(levelname)s] %(message)s")
+            )
+        dispatch_logger.addHandler(console_handler)
+    return dispatch_logger
+
+
+def _log_dispatch_result(
+    dispatch_kind: str,
+    dispatch_reference: str | int | None,
+    title: str,
+    result: dict,
+) -> None:
+    status = str(result.get("status") or "error").lower()
+    result_label = {
+        "success": "OK",
+        "partial": "PARCIAL",
+        "error": "FALLIDO",
+    }.get(status, status.upper())
+    dispatch_logger = _get_dispatch_console_logger()
+    log_method = dispatch_logger.info if status == "success" else dispatch_logger.warning
+    log_method(
+        "[%s] RESULTADO=%s referencia=%s message_id=%s title=%r | %s | %s%s",
+        dispatch_kind,
+        result_label,
+        dispatch_reference if dispatch_reference is not None else "-",
+        result.get("message_id") or "-",
+        title,
+        _format_dispatch_channel("LAN", result.get("lan")),
+        _format_dispatch_channel("FCM", result.get("fcm")),
+        f" | detalle={result['detail']}" if result.get("detail") else "",
+    )
+
+
 def _send_notification(
     db: Session,
     title: str,
@@ -922,9 +998,13 @@ def _send_notification(
     alert_metadata: dict[str, str] | None = None,
     allow_existing_message: bool = False,
     persist_message_type: str | None = None,
+    dispatch_kind: str = "INMEDIATO",
+    dispatch_reference: str | int | None = None,
 ) -> dict:
     if not send_lan and not send_fcm:
-        return {"status": "error", "detail": "No hay canales habilitados para el envio"}
+        result = {"status": "error", "detail": "No hay canales habilitados para el envio"}
+        _log_dispatch_result(dispatch_kind, dispatch_reference, title, result)
+        return result
 
     clean_topics = _clean_topics(topics)
 
@@ -957,7 +1037,7 @@ def _send_notification(
             if send_fcm
             else {"status": "skipped", "detail": "sendFCM false"}
         )
-        return {
+        result = {
             "status": "error",
             "detail": "; ".join(
                 result["detail"]
@@ -969,6 +1049,8 @@ def _send_notification(
             "lan": lan_result,
             "fcm": fcm_result,
         }
+        _log_dispatch_result(dispatch_kind, dispatch_reference, title, result)
+        return result
 
     clean_metadata = {
         str(key): str(value)
@@ -990,7 +1072,7 @@ def _send_notification(
             "ALL_CLEAR_PARTIAL",
             "ALL_CLEAR_FAILED",
         }:
-            return {
+            result = {
                 "status": "error",
                 "detail": "El identificador ya pertenece a un mensaje que no admite reintento",
                 "message_db_id": message.id,
@@ -999,6 +1081,8 @@ def _send_notification(
                 "fcm": {"status": "skipped", "detail": "No se realizó el envío"},
                 "retry_rejected": True,
             }
+            _log_dispatch_result(dispatch_kind, dispatch_reference, title, result)
+            return result
         if message is not None and persist_message_type:
             message.message_type = persist_message_type
             db.add(message)
@@ -1042,14 +1126,6 @@ def _send_notification(
         )
     except Exception as exc:  # pragma: no cover - metadata only
         logger.warning("No se pudo guardar audiencia de mensaje %s: %s", message.message_id, exc)
-    logger.info(
-        "Alerta creada message_id=%s title=%s send_lan=%s send_fcm=%s",
-        message.message_id,
-        title,
-        send_lan,
-        send_fcm,
-    )
-
     # Sincronizar respaldo automático hacia tb_alerts en la Nube PHP
     if settings.hosting_sync_enabled and settings.hosting_base_url:
         def _async_backup_alert():
@@ -1193,6 +1269,7 @@ def _send_notification(
     }
     if detail:
         response["detail"] = detail
+    _log_dispatch_result(dispatch_kind, dispatch_reference, title, response)
     return response
 
 
@@ -1268,9 +1345,12 @@ def _process_scheduled_notification(schedule_id: int) -> None:
                 schedule.send_fcm,
                 schedule.lan_ports or [],
                 alert_metadata=alert_metadata,
+                dispatch_kind="PROGRAMADO",
+                dispatch_reference=schedule_id,
             )
             status = result.get("status")
             if status == "error":
+                persisted_status = models.SCHEDULE_STATUS_FAILED
                 if credit is not None:
                     crud.update_operational_credit(
                         db,
@@ -1284,6 +1364,11 @@ def _process_scheduled_notification(schedule_id: int) -> None:
                     result,
                 )
             elif status in {"success", "partial"}:
+                persisted_status = (
+                    models.SCHEDULE_STATUS_PARTIAL
+                    if status == "partial"
+                    else models.SCHEDULE_STATUS_SENT
+                )
                 if credit is not None:
                     crud.update_operational_credit(
                         db,
@@ -1307,6 +1392,7 @@ def _process_scheduled_notification(schedule_id: int) -> None:
                         utcnow(),
                     )
             else:
+                persisted_status = models.SCHEDULE_STATUS_FAILED
                 if credit is not None:
                     crud.update_operational_credit(
                         db,
@@ -1319,7 +1405,25 @@ def _process_scheduled_notification(schedule_id: int) -> None:
                     f"Estado de despacho inesperado: {status or 'sin estado'}",
                     result,
                 )
+            persisted_status = str(persisted_status).upper()
+            dispatch_logger = _get_dispatch_console_logger()
+            log_persisted = (
+                dispatch_logger.info
+                if persisted_status == models.SCHEDULE_STATUS_SENT.upper()
+                else dispatch_logger.warning
+            )
+            log_persisted(
+                "[PROGRAMADO] ESTADO_GUARDADO schedule_id=%s estado=%s message_id=%s",
+                schedule_id,
+                persisted_status,
+                getattr(schedule, "message_id", None) or result.get("message_id") or "-",
+            )
         except Exception as exc:  # pragma: no cover - external dependency
+            _get_dispatch_console_logger().exception(
+                "Excepcion durante el envio programado schedule_id=%s title=%r",
+                schedule_id,
+                schedule.title,
+            )
             if credit is not None:
                 crud.update_operational_credit(
                     db,
@@ -1327,6 +1431,10 @@ def _process_scheduled_notification(schedule_id: int) -> None:
                     models.OPERATIONAL_CREDIT_STATUS_RELEASED,
                 )
             crud.mark_schedule_failed(db, schedule, str(exc))
+            _get_dispatch_console_logger().error(
+                "[PROGRAMADO] ESTADO_GUARDADO schedule_id=%s estado=FAILED",
+                schedule_id,
+            )
 
 
 def _start_beacon() -> None:
@@ -1553,6 +1661,9 @@ def _ensure_schema_compatibility() -> None:
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_gatillador BOOLEAN DEFAULT FALSE",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS rank VARCHAR(50)", # v7.1.2: Soporte para cargos
         "ALTER TABLE devices ADD COLUMN IF NOT EXISTS is_authorized_gatillador BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE devices ADD COLUMN IF NOT EXISTS fcm_enabled BOOLEAN",
+        "ALTER TABLE devices ADD COLUMN IF NOT EXISTS fcm_updated_at TIMESTAMP WITH TIME ZONE",
+        "ALTER TABLE devices ADD COLUMN IF NOT EXISTS fcm_last_error TEXT",
         "ALTER TABLE reads ADD COLUMN IF NOT EXISTS status INTEGER",
         "ALTER TABLE reads ADD COLUMN IF NOT EXISTS location VARCHAR(60)",
         "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS status INTEGER",
@@ -1564,12 +1675,44 @@ def _ensure_schema_compatibility() -> None:
         "ALTER TABLE reading_confirmations ADD COLUMN IF NOT EXISTS battery INTEGER", # v7.4 Telemetría
         "ALTER TABLE messages ADD COLUMN IF NOT EXISTS category VARCHAR(32)", # v7.5.3
         "ALTER TABLE messages ADD COLUMN IF NOT EXISTS message_type VARCHAR(32)", # v7.5.3
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS source VARCHAR(40) NOT NULL DEFAULT 'server'",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS topics JSON NOT NULL DEFAULT '[]'",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS lan_ports JSON NOT NULL DEFAULT '[]'",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS send_lan BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS send_fcm BOOLEAN NOT NULL DEFAULT TRUE",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'scheduled'",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP WITH TIME ZONE",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS sending_started_at TIMESTAMP WITH TIME ZONE",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS sent_at TIMESTAMP WITH TIME ZONE",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS expired_at TIMESTAMP WITH TIME ZONE",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP WITH TIME ZONE",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS message_id VARCHAR(40)",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS last_error TEXT",
+        "ALTER TABLE scheduled_notifications ADD COLUMN IF NOT EXISTS result JSON",
+        "ALTER TABLE operational_alert_credits ADD COLUMN IF NOT EXISTS source_id VARCHAR(80)",
         "ALTER TABLE users ALTER COLUMN initial_grade TYPE VARCHAR(3)",
         "ALTER TABLE reads DROP CONSTRAINT IF EXISTS idx_reads_user_message",
         "ALTER TABLE reads DROP CONSTRAINT IF EXISTS reads_user_id_message_id_key",
         "CREATE INDEX IF NOT EXISTS idx_reads_user_message_v7 ON reads (user_id, message_id)",
         "CREATE TABLE IF NOT EXISTS geo_profiles (id SERIAL PRIMARY KEY, name VARCHAR(100) NOT NULL, is_active BOOLEAN DEFAULT FALSE, created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW())",
         "ALTER TABLE school_zones ADD COLUMN IF NOT EXISTS profile_id INTEGER REFERENCES geo_profiles(id) ON DELETE CASCADE",
+        "INSERT INTO geo_profiles (name, is_active) SELECT 'Mapa Principal', TRUE WHERE EXISTS (SELECT 1 FROM school_zones WHERE profile_id IS NULL) AND NOT EXISTS (SELECT 1 FROM geo_profiles WHERE is_active = TRUE)",
+        "UPDATE school_zones SET profile_id = (SELECT id FROM geo_profiles WHERE is_active = TRUE ORDER BY id LIMIT 1) WHERE profile_id IS NULL",
+        "ALTER TABLE school_zones ALTER COLUMN profile_id SET NOT NULL",
+        "CREATE INDEX IF NOT EXISTS ix_devices_fcm_enabled ON devices (fcm_enabled)",
+        "CREATE INDEX IF NOT EXISTS ix_devices_is_authorized_gatillador ON devices (is_authorized_gatillador)",
+        "CREATE INDEX IF NOT EXISTS ix_messages_category ON messages (category)",
+        "CREATE INDEX IF NOT EXISTS ix_messages_message_type ON messages (message_type)",
+        "CREATE INDEX IF NOT EXISTS ix_messages_source ON messages (source)",
+        "CREATE INDEX IF NOT EXISTS ix_reading_confirmations_uid ON reading_confirmations (uid)",
+        "CREATE INDEX IF NOT EXISTS ix_scheduled_notifications_category ON scheduled_notifications (category)",
+        "CREATE INDEX IF NOT EXISTS ix_scheduled_notifications_status ON scheduled_notifications (status)",
+        "CREATE INDEX IF NOT EXISTS ix_scheduled_notifications_scheduled_for ON scheduled_notifications (scheduled_for)",
+        "CREATE INDEX IF NOT EXISTS ix_scheduled_notifications_expires_at ON scheduled_notifications (expires_at)",
+        "CREATE INDEX IF NOT EXISTS ix_scheduled_notifications_message_id ON scheduled_notifications (message_id)",
+        "CREATE INDEX IF NOT EXISTS ix_operational_alert_credits_sender_key ON operational_alert_credits (sender_key)",
+        "CREATE INDEX IF NOT EXISTS ix_operational_alert_credits_source_id ON operational_alert_credits (source_id)",
+        "CREATE INDEX IF NOT EXISTS ix_school_zones_profile_id ON school_zones (profile_id)",
     ]
     try:
         with engine.begin() as connection:
@@ -2966,6 +3109,140 @@ def create_geo_profile(payload: dict, db: Session = Depends(get_db), token: str 
     db.add(profile)
     db.commit()
     return api_response("success", "Perfil creado", {"id": profile.id})
+
+def _validate_geojson_ring(ring: object) -> bool:
+    if not isinstance(ring, list) or len(ring) < 4:
+        return False
+    positions = []
+    for position in ring:
+        if not isinstance(position, list) or len(position) < 2:
+            return False
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            for value in position[:2]
+        ):
+            return False
+        positions.append(position[:2])
+    return positions[0] == positions[-1]
+
+
+def _validate_geojson_polygon(geometry: object) -> bool:
+    if not isinstance(geometry, dict):
+        return False
+    geometry_type = geometry.get("type")
+    coordinates = geometry.get("coordinates")
+    if not isinstance(coordinates, list):
+        return False
+    if geometry_type == "Polygon":
+        polygons = [coordinates]
+    elif geometry_type == "MultiPolygon":
+        polygons = coordinates
+    else:
+        return False
+    return bool(polygons) and all(
+        isinstance(rings, list)
+        and bool(rings)
+        and all(_validate_geojson_ring(ring) for ring in rings)
+        for rings in polygons
+    )
+
+
+def _validate_tactical_map(payload: object) -> tuple[str, list[dict]]:
+    if not isinstance(payload, dict) or payload.get("format") != "angel-guardian-map":
+        raise HTTPException(status_code=400, detail="El archivo no es un mapa Ángel Guardián válido.")
+    if payload.get("version") != 1:
+        raise HTTPException(status_code=400, detail="La versión del archivo de mapa no es compatible.")
+    profile = payload.get("profile")
+    zones = payload.get("zones")
+    if not isinstance(profile, dict) or not isinstance(zones, list) or len(zones) > 500:
+        raise HTTPException(status_code=400, detail="El perfil o la lista de zonas no son válidos.")
+    profile_name = profile.get("name")
+    if not isinstance(profile_name, str) or not profile_name.strip() or len(profile_name.strip()) > 100:
+        raise HTTPException(status_code=400, detail="El nombre del mapa debe tener entre 1 y 100 caracteres.")
+
+    validated_zones = []
+    for index, zone in enumerate(zones, start=1):
+        if not isinstance(zone, dict):
+            raise HTTPException(status_code=400, detail=f"La zona {index} no tiene un formato válido.")
+        name = zone.get("name")
+        is_master = zone.get("is_master")
+        coordinates = zone.get("coordinates")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+            raise HTTPException(status_code=400, detail=f"El nombre de la zona {index} no es válido.")
+        if not isinstance(is_master, bool) or not _validate_geojson_polygon(coordinates):
+            raise HTTPException(status_code=400, detail=f"La geometría o el tipo de la zona {index} no es válido.")
+        validated_zones.append(
+            {
+                "name": name.strip(),
+                "is_master": is_master,
+                "coordinates": coordinates,
+            }
+        )
+    return profile_name.strip(), validated_zones
+
+
+@app.get("/api/v1/geo/profiles/{profile_id}/export")
+def export_geo_profile(
+    profile_id: int,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+):
+    profile = db.query(models.GeoProfile).filter(models.GeoProfile.id == profile_id).one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Perfil de mapa no encontrado.")
+    zones = db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == profile_id).all()
+    return api_response(
+        "success",
+        "Perfil de mapa exportado",
+        {
+            "format": "angel-guardian-map",
+            "version": 1,
+            "profile": {"name": profile.name},
+            "zones": [
+                {
+                    "name": zone.name,
+                    "is_master": zone.is_master_perimeter,
+                    "coordinates": zone.coordinates,
+                }
+                for zone in zones
+            ],
+        },
+    )
+
+
+@app.post("/api/v1/geo/profiles/import")
+def import_geo_profile(
+    payload: dict,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+) -> dict:
+    profile_name, zones_data = _validate_tactical_map(payload)
+    try:
+        db.query(models.GeoProfile).update({models.GeoProfile.is_active: False})
+        profile = models.GeoProfile(name=profile_name, is_active=True)
+        db.add(profile)
+        db.flush()
+        for zone_data in zones_data:
+            db.add(
+                models.SchoolZone(
+                    profile_id=profile.id,
+                    name=zone_data["name"],
+                    is_master_perimeter=zone_data["is_master"],
+                    coordinates=zone_data["coordinates"],
+                )
+            )
+        db.commit()
+        return api_response(
+            "success",
+            "Mapa importado como un perfil nuevo",
+            {"id": profile.id, "name": profile.name, "zones": len(zones_data)},
+        )
+    except Exception:
+        db.rollback()
+        logger.exception("No se pudo importar el perfil de mapa")
+        raise HTTPException(status_code=500, detail="No se pudo importar el perfil de mapa.") from None
 
 @app.post("/api/v1/geo/profiles/{profile_id}/activate")
 def activate_geo_profile(profile_id: int, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):

@@ -122,6 +122,9 @@
             maxZoom: 22,
             minZoom: 5
         }).setView(defaultCenter, 18);
+        const tacticalZonesLayer = L.featureGroup().addTo(map);
+        let lastTacticalZonesSnapshot = null;
+        let lastTacticalZonesRefresh = 0;
 
         // Mapa Base Satelital de Alta Calidad (maxNativeZoom 18 evita error de API Key al escalar libremente a zoom 22)
         L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
@@ -346,7 +349,15 @@
 
         async function loadZones(initialResp) {
             const data = await initialResp.json();
-            data.data.zones.forEach(z => {
+            renderTacticalZones(data.data.zones || [], true);
+            lastTacticalZonesRefresh = Date.now();
+        }
+
+        function renderTacticalZones(zones, fitMap = false) {
+            const snapshot = JSON.stringify(zones);
+            if (snapshot === lastTacticalZonesSnapshot) return;
+            tacticalZonesLayer.clearLayers();
+            zones.forEach(z => {
                 const isMaster = z.is_master_perimeter;
                 const color = isMaster ? '#EF4444' : '#F59E0B'; // Naranja para zonas internas
                 const style = {
@@ -355,7 +366,7 @@
                     fillOpacity: isMaster ? 0 : 0.08,
                     dashArray: isMaster ? '10, 10' : '0'
                 };
-                const layer = L.geoJSON(z.coordinates, { style: style }).addTo(map);
+                const layer = L.geoJSON(z.coordinates, { style: style }).addTo(tacticalZonesLayer);
 
                 // Aplicar etiquetas legibles
                 layer.bindTooltip(z.name, {
@@ -364,12 +375,28 @@
                     className: 'zone-label' + (isMaster ? ' zone-label-master' : '')
                 });
 
-                if (isMaster) map.fitBounds(layer.getBounds());
+                if (fitMap && isMaster) map.fitBounds(layer.getBounds());
             });
+            lastTacticalZonesSnapshot = snapshot;
+        }
+
+        async function refreshTacticalZones() {
+            lastTacticalZonesRefresh = Date.now();
+            const response = await fetch(getApiUrl('geo/zones'), {
+                headers: { 'Authorization': 'Bearer ' + AG_TOKEN }
+            });
+            if (!response.ok) return;
+            const data = await response.json();
+            if (data.status === 'success') {
+                renderTacticalZones(data.data.zones || []);
+            }
         }
 
         async function updateLoop() {
             try {
+                if (Date.now() - lastTacticalZonesRefresh >= 30000) {
+                    await refreshTacticalZones();
+                }
                 // --- PROCESAMIENTO ROBUSTO v7.6.8 ---
                 let data, alertsData;
 

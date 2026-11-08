@@ -124,6 +124,11 @@ LOW_RESOURCE_MODE=true|false
 TRIGGER_AUTH_TOKEN=...
 ```
 
+En **Configuración** puedes exportar o importar un paquete ZIP con `config.json`,
+`quick_messages.json` y `test_quick_messages.json`. El paquete contiene secretos de
+configuración; guárdalo de forma privada. Las credenciales Firebase indicadas por
+`firebase_credentials_path` no se incluyen y deben copiarse por separado.
+
 Si ejecutas la GUI/dispatcher local con `app/config.py`, también puedes sobrescribirlo con `SAE_LOW_RESOURCE_MODE=true|false`.
 
 ---
@@ -325,11 +330,31 @@ completo, pendiente o en curso no se vuelve a despachar.
 
 ## Respaldo de Base de Datos
 
-La conexión operativa utiliza PostgreSQL. La sección de configuración de la GUI no ofrece
-copias SQLite como si fueran respaldos del servidor. Realiza copias con `pg_dump` y verifica
-restauraciones con `pg_restore` en un entorno separado. Programa y comprueba respaldos
-automáticos en el servidor de base de datos; no consideres una copia exitosa hasta validar una
-restauración.
+La sección **Configuración** permite exportar la base operativa con `pg_dump` en formato
+custom y valida el archivo con `pg_restore --list`. Para importar, verifica primero el archivo,
+crea y valida un respaldo de seguridad de la base destino y luego restaura los objetos del
+archivo en una sola transacción. Si la base destino no está vacía, los objetos incluidos en el
+respaldo pueden ser eliminados o reemplazados; los objetos que no estén en el archivo pueden
+permanecer. La operación necesita `pg_dump` y `pg_restore` instalados y permisos PostgreSQL
+suficientes. Evita escrituras desde otras instancias durante la restauración.
+
+Antes de reinstalar Ubuntu, exporta el `.dump` a un medio externo. Conserva también el paquete
+ZIP de configuración y las credenciales Firebase en un lugar seguro. La restauración desde la
+GUI no sustituye a un plan de respaldo automático ni a una prueba periódica de recuperación en
+una instancia separada.
+
+## Respaldo de mapas tácticos
+
+En **Situación geográfica** abre el editor y usa **Respaldo del mapa táctico** para exportar
+el perfil seleccionado a un archivo `.agmap.json` o importar uno. La importación crea un perfil
+nuevo y lo activa; los perfiles ya existentes y sus zonas se conservan. El formato incluye el
+nombre del perfil y las geometrías de sus zonas, y se valida antes de guardarlo. El editor vuelve
+a cargar el perfil importado inmediatamente; el mapa táctico abierto actualiza sus zonas en un
+máximo aproximado de 30 segundos, sin reiniciar el servidor.
+
+Al importar un paquete de configuración se actualizan inmediatamente los controles y plantillas
+de la GUI, pero los servicios que cargan settings al iniciar requieren reiniciar el servidor para
+usar valores nuevos. Tras restaurar PostgreSQL, reinicia el servidor antes de continuar operando.
 
 ## Crear y actualizar la aplicación Windows
 

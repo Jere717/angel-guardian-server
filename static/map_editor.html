@@ -8,16 +8,13 @@
     <meta name="description" content="Configurador de Mapas y Perímetros - Sistema Ángel Guardián">
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css" />
-    <link rel="stylesheet" href="css/tactical.css">
     <link rel="stylesheet" href="css/editor.css">
 </head>
 <body>
 
     <div id="loginScreen" style="display:none;">
         <div class="login-card">
-            <div class="brand-mark" role="img" aria-label="Ángel Guardián">
-                <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 4 40 10v12c0 10-6.5 17-16 22C14.5 39 8 32 8 22V10l16-6Z"/><path d="m16 24 5 5 11-12"/></svg>
-            </div>
+            <div style="font-size: 40px; margin-bottom: 20px;">🛡️</div>
             <h3>SISTEMA ÁNGEL</h3>
             <p>OPERATIONAL SHIELD CONFIG v5.9</p>
             <input type="password" id="tokenInput" class="search-box" style="text-align:center; font-size:20px;" placeholder="TOKEN" onkeyup="if(event.key==='Enter') attemptLogin()"/>
@@ -26,10 +23,11 @@
         </div>
     </div>
 
-    <div class="sidebar" id="mapSidebar">
+    <div class="sidebar">
         <div class="sidebar-header">
             <div class="tac-badge">TAC-ED</div>
             <h2>Configurador</h2>
+            <button class="sidebar-toggle" id="sidebarToggle" onclick="toggleSidebar()" style="display:none;">☰</button>
         </div>
 
         <div class="section-title">Mapa de Operaciones</div>
@@ -40,8 +38,8 @@
         <div id="cloudBridge" style="display:none;">
             <div class="cloud-bridge-title">Puente Nube-Local</div>
             <div class="cloud-bridge-buttons">
-                <button class="btn-outline" onclick="syncPushToCloud()">SUBIR</button>
-                <button class="btn-outline" onclick="syncPullFromCloud()">BAJAR</button>
+                <button class="btn-outline" onclick="syncPushToCloud()">📤 SUBIR</button>
+                <button class="btn-outline" onclick="syncPullFromCloud()">📥 BAJAR</button>
             </div>
         </div>
 
@@ -50,8 +48,8 @@
             <input type="hidden" id="editingId" value="" />
             <input type="text" id="zoneName" placeholder="Identificador (ej: Sector A)" />
             <select id="zoneType">
-                <option value="true">PREDIO MAESTRO</option>
-                <option value="false">ZONA INTERNA</option>
+                <option value="true">🛡️ PREDIO MAESTRO</option>
+                <option value="false">📍 ZONA INTERNA</option>
             </select>
 
             <div id="vertexEditor" style="display:none;">
@@ -60,7 +58,7 @@
                 <button class="btn-outline" style="font-size:9px; margin-top:10px;" onclick="applyManualCoords()">Sincronizar Manualmente</button>
             </div>
 
-            <button id="btnSaveZone" class="btn-blue" onclick="saveCurrentShape()">GUARDAR CAMBIOS</button>
+            <button id="btnSaveZone" class="btn-blue" onclick="saveCurrentShape()">💾 GUARDAR CAMBIOS</button>
             <button id="btnCancelEdit" class="btn-outline" style="display:none; color:var(--tactical-red); border-color:var(--tactical-red);" onclick="cancelEditing()">DESCARTAR</button>
         </div>
 
@@ -68,27 +66,17 @@
             <div class="section-title">Zonas Registradas</div>
             <div id="zoneList" class="zone-list"></div>
 
+            <div id="mapBackupSection" style="display:none;">
+                <div class="section-title">Respaldo del mapa táctico</div>
+                <button class="btn-outline" onclick="exportMap()">📤 EXPORTAR PERFIL A ARCHIVO</button>
+                <button class="btn-outline" onclick="document.getElementById('mapImportFile').click()">📥 IMPORTAR COMO NUEVO PERFIL</button>
+                <input id="mapImportFile" type="file" accept=".json,application/json" style="display:none" onchange="importMap(this.files[0]); this.value='';" />
+            </div>
+
             <div class="section-title">Sistema</div>
-            <button class="btn-outline" onclick="exportMap()">EXPORTAR</button>
             <button class="btn-outline logout-btn" onclick="logout()">CERRAR TERMINAL</button>
         </div>
     </div>
-
-    <button
-        class="sidebar-toggle"
-        id="sidebarToggle"
-        type="button"
-        onclick="toggleSidebar()"
-        aria-expanded="false"
-        aria-controls="mapSidebar"
-        aria-label="Abrir configurador"
-        title="Abrir configurador"
-    >
-        <span class="map-control-icon" aria-hidden="true">
-            <svg class="menu-icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
-            <svg class="close-icon" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
-        </span>
-    </button>
 
     <div id="map"></div>
 
@@ -108,17 +96,13 @@
         const map = L.map('map', {
             zoomControl: false,
             attributionControl: false,
-            zoomSnap: 0.25,
-            zoomDelta: 0.5,
-            wheelPxPerZoomLevel: 160,
-            maxZoom: 22,
+            maxZoom: 18,
             minZoom: 5
         }).setView(defaultCenter, 18);
 
-        // Mapa Base Satelital (maxNativeZoom 18 evita error de API Key al escalar a zoom 22)
+        // Mapa Base Satelital de Alta Calidad
         L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-            maxNativeZoom: 18,
-            maxZoom: 22,
+            maxZoom: 18,
             attribution: 'Esri, Maxar'
         }).addTo(map);
 
@@ -126,21 +110,10 @@
         L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', {
             pane: 'shadowPane',
             opacity: 0.6,
-            maxNativeZoom: 18,
-            maxZoom: 22
+            maxZoom: 18
         }).addTo(map);
 
         L.control.zoom({ position: 'bottomright' }).addTo(map);
-
-        // --- CONTROL DE ZOOM DE PRECISIÓN FINA CON CTRL + SCROLL ---
-        document.getElementById('map').addEventListener('wheel', function (e) {
-            if (e.ctrlKey) {
-                e.preventDefault();
-                e.stopPropagation();
-                const zoomStep = e.deltaY < 0 ? 0.25 : -0.25;
-                map.setZoom(map.getZoom() + zoomStep, { animate: true });
-            }
-        }, { passive: false });
 
         const drawnItems = new L.FeatureGroup();
         map.addLayer(drawnItems);
@@ -177,12 +150,14 @@
             // Actualizar UI de entorno
             const syncStatus = document.getElementById('syncStatus');
             if (isLocal) {
-                syncStatus.innerText = " MODO: LOCAL (ESCUELA)";
+                syncStatus.innerText = "🌐 MODO: LOCAL (ESCUELA)";
                 syncStatus.style.color = "var(--accent-blue)";
                 document.getElementById('cloudBridge').style.display = 'block';
+                document.getElementById('mapBackupSection').style.display = 'block';
             } else {
-                syncStatus.innerText = " MODO: NUBE (REMOTO)";
+                syncStatus.innerText = "☁️ MODO: NUBE (REMOTO)";
                 syncStatus.style.color = "var(--tactical-green)";
+                document.getElementById('mapBackupSection').style.display = 'none';
             }
 
             try {
@@ -242,7 +217,9 @@
                     layer.zoneData = z;
                     drawnItems.addLayer(layer);
 
-                    layer.bindTooltip(z.name, { permanent: true, direction: 'center', className: 'zone-label' + (z.is_master_perimeter ? ' zone-label-master' : '') });
+                    const zoneLabel = document.createElement('span');
+                    zoneLabel.textContent = z.name;
+                    layer.bindTooltip(zoneLabel, { permanent: true, direction: 'center', className: 'zone-label' + (z.is_master_perimeter ? ' zone-label-master' : '') });
                 });
             } catch (e) { console.error(e); }
         }
@@ -253,13 +230,20 @@
             zonesData.forEach(z => {
                 const item = document.createElement('div');
                 item.className = 'zone-item';
-                item.innerHTML = `
-                    <span class="zone-name">${z.is_master_perimeter ? '' : ''} ${z.name}</span>
-                    <div>
-                        <button class="edit-btn" onclick="editZone(${z.id})">EDITAR</button>
-                        <button class="delete-btn" onclick="deleteZone(${z.id})">BORRAR</button>
-                    </div>
-                `;
+                const zoneName = document.createElement('span');
+                zoneName.className = 'zone-name';
+                zoneName.textContent = `${z.is_master_perimeter ? '🛡️' : '📍'} ${z.name}`;
+                const actions = document.createElement('div');
+                const editButton = document.createElement('button');
+                editButton.className = 'edit-btn';
+                editButton.textContent = 'EDITAR';
+                editButton.addEventListener('click', () => editZone(z.id));
+                const deleteButton = document.createElement('button');
+                deleteButton.className = 'delete-btn';
+                deleteButton.textContent = 'BORRAR';
+                deleteButton.addEventListener('click', () => deleteZone(z.id));
+                actions.append(editButton, deleteButton);
+                item.append(zoneName, actions);
                 container.appendChild(item);
             });
             if (zonesData.length === 0) container.innerHTML = '<div style="font-size:9px; color:var(--text-muted); text-align:center; padding:20px;">SIN ZONAS CONFIGURADAS</div>';
@@ -347,7 +331,9 @@
             openEditor(zone);
             // Cerrar sidebar automáticamente en móvil
             if (window.innerWidth <= 768) {
-                setSidebarOpen(false);
+                const sidebar = document.querySelector('.sidebar');
+                sidebar.classList.remove('sidebar-visible');
+                document.getElementById('sidebarToggle').textContent = '☰';
             }
         }
 
@@ -369,9 +355,9 @@
                     body: JSON.stringify(localConfig.data)
                 });
 
-                if (respCloud.ok) alert(" SINCRO NUBE EXITOSA");
-                else alert(" FALLO AL SUBIR");
-            } catch (e) { alert(" ERROR DE COMUNICACIÓN"); }
+                if (respCloud.ok) alert("✅ SINCRO NUBE EXITOSA");
+                else alert("❌ FALLO AL SUBIR");
+            } catch (e) { alert("❌ ERROR DE COMUNICACIÓN"); }
         }
 
         async function syncPullFromCloud() {
@@ -390,34 +376,92 @@
                     body: JSON.stringify({ zones: cloudZones.data.zones })
                 });
 
-                if (respLocal.ok) { alert(" SINCRO LOCAL EXITOSA"); loadProfiles(); }
-                else alert(" FALLO AL IMPORTAR");
-            } catch (e) { alert(" ERROR DE COMUNICACIÓN"); }
+                if (respLocal.ok) { alert("✅ SINCRO LOCAL EXITOSA"); loadProfiles(); }
+                else alert("❌ FALLO AL IMPORTAR");
+            } catch (e) { alert("❌ ERROR DE COMUNICACIÓN"); }
         }
 
-        function exportMap() {
-            const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(zonesData));
-            const downloadAnchorNode = document.createElement('a');
-            downloadAnchorNode.setAttribute("href",     dataStr);
-            downloadAnchorNode.setAttribute("download", "angel_guardian_map.json");
-            document.body.appendChild(downloadAnchorNode);
-            downloadAnchorNode.click();
-            downloadAnchorNode.remove();
+        async function exportMap() {
+            if (!selectedProfileId) { alert("Selecciona un perfil de mapa."); return; }
+            try {
+                const resp = await fetch(getApiUrl(`geo/profiles/${selectedProfileId}/export`), {
+                    headers: { 'Authorization': 'Bearer ' + AG_TOKEN }
+                });
+                const result = await resp.json();
+                if (!resp.ok || result.status !== 'success') {
+                    throw new Error(result.detail || result.message || "No se pudo exportar el perfil.");
+                }
+                const profileName = result.data.profile.name || "mapa";
+                const safeName = profileName.normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+                    .replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'mapa';
+                const blob = new Blob([JSON.stringify(result.data, null, 2)], { type: 'application/json' });
+                const objectUrl = URL.createObjectURL(blob);
+                const downloadAnchorNode = document.createElement('a');
+                downloadAnchorNode.href = objectUrl;
+                downloadAnchorNode.download = `angel_guardian_${safeName}.agmap.json`;
+                document.body.appendChild(downloadAnchorNode);
+                downloadAnchorNode.click();
+                downloadAnchorNode.remove();
+                window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+            } catch (e) {
+                alert("Error al exportar el mapa: " + e.message);
+            }
         }
 
-        function setSidebarOpen(isOpen) {
-            const sidebar = document.getElementById('mapSidebar');
-            const toggle = document.getElementById('sidebarToggle');
-            sidebar.classList.toggle('sidebar-visible', isOpen);
-            toggle.setAttribute('aria-expanded', String(isOpen));
-            toggle.setAttribute('aria-label', isOpen ? 'Cerrar configurador' : 'Abrir configurador');
-            toggle.title = isOpen ? 'Cerrar configurador' : 'Abrir configurador';
-            requestAnimationFrame(() => map.invalidateSize({ pan: false }));
+        async function importMap(file) {
+            if (!file) return;
+            if (file.size > 5 * 1024 * 1024) {
+                alert("El archivo supera el límite de 5 MB.");
+                return;
+            }
+            let mapConfig;
+            try {
+                mapConfig = JSON.parse(await file.text());
+            } catch (e) {
+                alert("El archivo no contiene JSON válido.");
+                return;
+            }
+            if (mapConfig.format !== 'angel-guardian-map' || mapConfig.version !== 1) {
+                alert("El archivo no es un mapa Ángel Guardián compatible.");
+                return;
+            }
+            const mapName = mapConfig.profile && mapConfig.profile.name
+                ? mapConfig.profile.name : "Mapa importado";
+            if (!confirm(
+                `Se importará "${mapName}" como un perfil nuevo y quedará activo. ` +
+                "Los perfiles existentes se conservarán. ¿Continuar?"
+            )) return;
+
+            try {
+                const resp = await fetch(getApiUrl('geo/profiles/import'), {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': 'Bearer ' + AG_TOKEN
+                    },
+                    body: JSON.stringify(mapConfig)
+                });
+                const result = await resp.json();
+                if (!resp.ok || result.status !== 'success') {
+                    throw new Error(result.detail || result.message || "No se pudo importar el mapa.");
+                }
+                selectedProfileId = result.data.id;
+                await loadProfiles();
+                alert(`✅ Perfil "${result.data.name}" importado con ${result.data.zones} zonas.`);
+            } catch (e) {
+                alert("Error al importar el mapa: " + e.message);
+            }
         }
 
         function toggleSidebar() {
-            const isOpen = document.getElementById('mapSidebar').classList.contains('sidebar-visible');
-            setSidebarOpen(!isOpen);
+            const sidebar = document.querySelector('.sidebar');
+            if (sidebar.classList.contains('sidebar-visible')) {
+                sidebar.classList.remove('sidebar-visible');
+                document.getElementById('sidebarToggle').textContent = '☰';
+            } else {
+                sidebar.classList.add('sidebar-visible');
+                document.getElementById('sidebarToggle').textContent = '✕';
+            }
         }
 
         function logout() { localStorage.removeItem('ag_token'); location.reload(); }

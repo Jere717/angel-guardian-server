@@ -33,7 +33,7 @@ class ActivationService:
             return {
                 "status": "error",
                 "message": "Usuario no encontrado",
-                "retryable": is_remote_sync,
+                "retryable": False,
             }
         if not user.active:
             return {
@@ -94,6 +94,9 @@ class ActivationService:
                             "category": "SISTEMA",        # CATEGORÍA CORRECTA
                             "user_name": user.name,
                             "user_role": user.role,
+                            "rank": user.rank or user.role,
+                            "is_gatillador": "true" if user.is_gatillador else "false",
+                            "is_authorized": "true" if user.is_gatillador else "false",
                             "uid": user.uid
                         }
                     )

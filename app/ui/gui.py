@@ -14,15 +14,22 @@ from zoneinfo import ZoneInfo
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from app.config import AppConfig, load_config, save_config
+from app.config import AppConfig, load_config, load_test_quick_messages, save_config
 from app.dispatcher import dispatch_alert
 from app.logging_utils import configure_logging
 from app.models import AlertPayload, generate_event_id
+from app.services.config_backup import export_config_bundle, import_config_bundle
+from app.services.database_backup import export_database, import_database
 from app.services.fcm import FcmSender
 from app.ui.icons import create_icon, set_icon_color
 from app.ui.system_tray import SystemTray
 from app.ui.theme import apply_theme
-from app.utils import resolve_broadcast_address_with_source, get_ip_local
+from app.utils import (
+    get_user_data_dir,
+    load_settings,
+    resolve_broadcast_address_with_source,
+    get_ip_local,
+)
 
 TITLE_LIMIT = 38
 MESSAGE_BODY_LIMIT = 500
@@ -270,7 +277,6 @@ class AlertGui:
         self._apply_initial_config()
         self._configure_logging()
         self._dashboard_ready = True
-        self._refresh_readings_data()
         self._system_tray = SystemTray(
             self.root,
             on_open=self._restore_from_tray,
@@ -312,8 +318,34 @@ class AlertGui:
         self._set_schedule_in(5)
         for delay_ms in (250, 1500, 4000):
             self.root.after(delay_ms, self._refresh_operational_credits)
-        self.root.after(200, lambda: self._refresh_schedules(silent=True))
         self._start_schedule_auto_refresh()
+
+    def _populate_from_config(self) -> None:
+        self.title_var.set(self.config.default_title)
+        self.topic_students_var.set(self.config.fcm_topic_students)
+        self.topic_staff_var.set(self.config.fcm_topic_staff)
+        self.topic_families_var.set(self.config.fcm_topic_families)
+        self.lan_port_estudiante_var.set(str(self.config.lan_port_estudiante))
+        self.lan_port_personal_var.set(str(self.config.lan_port_personal))
+        self.lan_port_familiar_var.set(str(self.config.lan_port_familiar))
+        self.broadcast_var.set(self.config.broadcast_address)
+        self.credentials_var.set(self.config.firebase_credentials_path)
+        self.api_base_url_var.set(self.config.api_base_url or self.api_base_url_default)
+        self.enable_lan_var.set(self.config.enable_lan)
+        self.enable_fcm_var.set(self.config.enable_fcm)
+        self.low_resource_var.set(self.config.low_resource_mode)
+        self.use_default_title_var.set(self.config.use_default_title)
+        self.message_text.delete("1.0", "end")
+        self.message_text.insert("1.0", self.config.default_message)
+        self.message_text.edit_modified(False)
+        self._last_title = self.title_var.get()
+        self._last_message = self._get_message_text()
+        self._update_payload_bytes()
+        self._toggle_lan()
+        self._toggle_fcm()
+        self._toggle_title()
+        self._sync_category_buttons()
+        self._refresh_quick_messages_combo()
 
     def _init_vars(self) -> None:
         self.event_id_var = tk.StringVar()
@@ -342,8 +374,7 @@ class AlertGui:
         self.schedule_dispatch_mode_var = tk.StringVar(value="local")
         self.schedule_date_var = tk.StringVar()
         self.schedule_time_var = tk.StringVar()
-        self.schedule_filter_var = tk.StringVar(value="todos")
-        self._alert_mode = "immediate"
+        self.schedule_filter_var = tk.StringVar(value="Todos los Estados")
         self._title_updating = False
         self._event_id_auto = True
         self._event_id_updating = False
@@ -389,6 +420,7 @@ class AlertGui:
         self._ui_result_queue: queue.Queue[tuple[str, Any, Exception | None, Callable[[Any], None] | None, Callable[[Exception], None] | None]] = queue.Queue()
         self._ui_result_job: str | None = None
         self._closing = False
+        self._database_operation_lock = threading.Lock()
         self._readings_request_in_flight = False
         self._readings_request_generation = 0
         self._forensic_request_in_flight = False
@@ -583,11 +615,15 @@ class AlertGui:
         # --- INICIALIZACIÓN DE VISTAS ---
         home_view = self._create_view("home", scrollable=True, padding=18)
         self._build_home_view(home_view)
-        self._views["send"] = self._views["home"]
-        self._views["readings"] = self._views["home"]
+
+        send_view = self._create_view("send", scrollable=True, padding=18)
+        self._build_send_view(send_view)
 
         schedule_view = self._create_view("schedule", scrollable=True, padding=18)
         self._build_schedule_view(schedule_view)
+
+        readings_view = self._create_view("readings", scrollable=True, padding=18)
+        self._build_readings_view(readings_view)
 
         config_view = self._create_view("config", scrollable=True, padding=18)
         self._build_config_view(config_view)
@@ -627,7 +663,6 @@ class AlertGui:
                 [
                     ("home", "home", "Centro de operaciones"),
                     ("send", "alert", "Centro de despacho"),
-                    ("schedule_create", "calendar", "Programar alerta"),
                     ("schedule", "schedule", "Programaciones y seguimiento"),
                 ],
             ),
@@ -674,53 +709,33 @@ class AlertGui:
                 self._nav_icons[key] = icon
 
     def _show_view(self, key: str) -> None:
-        view_key = "home" if key in {"send", "schedule_create", "readings"} else key
-        view = self._views.get(view_key)
+        view = self._views.get(key)
         if not view:
             return
         view.tkraise()
-        self._current_view = view_key
+        self._current_view = key
         self._active_nav_key = key
-        self._scroll_canvas = self._view_canvases.get(view_key)
+        self._scroll_canvas = self._view_canvases.get(key)
         for nav_key, button in self._nav_buttons.items():
             style = "NavActive.TButton" if nav_key == key else "Nav.TButton"
             button.configure(style=style)
             icon_color = self.colors["nav_active_fg"] if nav_key == key else self.colors["nav_inactive_fg"]
             set_icon_color(self._nav_icons[nav_key], icon_color)
-        if key in {"send", "schedule_create"}:
+        if key == "send":
             if self._dashboard_ready:
                 self.root.after(50, self._refresh_operational_credits)
-                self._refresh_readings_data()
-                self._refresh_schedules(silent=True)
-                if key == "send":
-                    self.root.after(100, lambda: self._scroll_home_to(self._home_compose_panel))
-                elif key == "schedule_create":
-                    self.root.after(100, lambda: self._scroll_home_to(self._home_schedule_panel))
-        elif view_key == "schedule":
+            self._stop_readings_auto_refresh()
+        elif key == "schedule":
             self._refresh_schedules(silent=True)
             self._stop_readings_auto_refresh()
-        elif view_key in {"readings", "home"}:
+        elif key == "readings":
             if self._dashboard_ready:
                 self._refresh_readings_data()
-                self._refresh_schedules(silent=True)
-                if key == "readings":
-                    self.root.after(100, lambda: self._scroll_home_to(self._home_readings_panel))
-        elif view_key == "audit":
+        elif key == "audit":
             self._stop_readings_auto_refresh()
             self._refresh_forensic_data()
         else:
             self._stop_readings_auto_refresh()
-    def _scroll_home_to(self, widget: ttk.Widget) -> None:
-        canvas = self._view_canvases.get("home")
-        if canvas is None or not widget.winfo_exists():
-            return
-        canvas.update_idletasks()
-        bounds = canvas.bbox("all")
-        if not bounds:
-            return
-        total_height = max(bounds[3] - bounds[1], 1)
-        fraction = (widget.winfo_y() - bounds[1]) / total_height
-        canvas.yview_moveto(max(0.0, min(fraction, 1.0)))
 
     def _create_scrollable_view(
         self, parent: ttk.Frame
@@ -771,24 +786,17 @@ class AlertGui:
         ttk.Label(heading, text=inst_title, style="PageTitle.TLabel").pack(anchor="w")
         ttk.Label(heading, text=inst_subtitle, style="PageMuted.TLabel").pack(anchor="w")
 
-        workspace = ttk.Frame(frame, style="Main.TFrame")
-        workspace.pack(fill="x", pady=(0, 12))
-        workspace.columnconfigure(0, weight=1, uniform="operations")
-        workspace.columnconfigure(1, weight=1, uniform="operations")
-
-        compose_panel = ttk.Frame(workspace, padding=14, style="Panel.TFrame")
-        self._home_compose_panel = compose_panel
-        ttk.Label(compose_panel, text="DESPACHO INMEDIATO", style="PageSection.TLabel").pack(
-            anchor="w"
-        )
+        quick_panel = ttk.Frame(frame, padding=14, style="Panel.TFrame")
+        quick_panel.pack(fill="x")
+        ttk.Label(quick_panel, text="ACCIONES RÁPIDAS", style="PageSection.TLabel").pack(anchor="w")
         ttk.Label(
-            compose_panel,
-            text="Redacta el aviso, revisa canales y destinatarios antes de emitirlo.",
+            quick_panel,
+            text="Acciones inmediatas predefinidas. Para redactar o programar un aviso, abre el Centro de despacho.",
             style="Muted.TLabel",
             wraplength=520,
             justify="left",
         ).pack(anchor="w", pady=(3, 10))
-        quick_actions = ttk.Frame(compose_panel, style="Panel.TFrame")
+        quick_actions = ttk.Frame(quick_panel, style="Panel.TFrame")
         quick_actions.pack(fill="x", pady=(0, 10))
         quick_action_defs = (
             ("EMITIR EMERGENCIA", "EmergencyActive.TButton", "EMERGENCY"),
@@ -824,99 +832,6 @@ class AlertGui:
                 )
 
         quick_actions.bind("<Configure>", reflow_quick_actions)
-        compose_content = ttk.Frame(compose_panel, style="Panel.TFrame")
-        compose_content.pack(fill="x", expand=True)
-        details = ttk.Frame(compose_content, padding=10, style="Card.TFrame")
-        details.pack(fill="x", pady=(0, 8))
-        self._build_left(details)
-        targets = ttk.Frame(compose_content, padding=10, style="Card.TFrame")
-        targets.pack(fill="x")
-        self._build_targets(targets, include_schedule_controls=False)
-
-        operations_readings_panel = ttk.Frame(workspace, padding=14, style="Panel.TFrame")
-        self._home_readings_panel = operations_readings_panel
-        ttk.Label(
-            operations_readings_panel,
-            text="LECTURAS DEL DÍA",
-            style="PageSection.TLabel",
-        ).pack(
-            anchor="w"
-        )
-        ttk.Label(
-            operations_readings_panel,
-            text="Seguimiento por rol y alerta. Una confirmación no acredita por sí sola la entrega.",
-            style="Muted.TLabel",
-            wraplength=520,
-            justify="left",
-        ).pack(anchor="w", pady=(3, 10))
-        readings_content = ttk.Frame(operations_readings_panel, style="Panel.TFrame")
-        readings_content.pack(fill="both", expand=True)
-        self._build_readings_dashboard(readings_content)
-
-        workspace_layout = {"compact": None}
-
-        def apply_workspace_layout(width: int) -> None:
-            compact = width < 1050
-            if workspace_layout["compact"] == compact:
-                return
-            workspace_layout["compact"] = compact
-            workspace.columnconfigure(0, weight=1, uniform="" if compact else "operations")
-            workspace.columnconfigure(1, weight=0 if compact else 1, uniform="" if compact else "operations")
-            compose_panel.grid_configure(
-                row=0, column=0, sticky="nsew", padx=0 if compact else (0, 6),
-                pady=(0, 10) if compact else 0,
-            )
-            operations_readings_panel.grid_configure(
-                row=1 if compact else 0, column=0 if compact else 1, sticky="nsew",
-                padx=0 if compact else (6, 0), pady=0,
-            )
-
-        def reflow_workspace(event: tk.Event) -> None:
-            apply_workspace_layout(event.width)
-
-        compose_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        operations_readings_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        workspace.bind("<Configure>", reflow_workspace)
-        workspace.after_idle(lambda: apply_workspace_layout(workspace.winfo_width()))
-
-        self._home_schedule_panel = ttk.Frame(frame, padding=14, style="Panel.TFrame")
-        self._home_schedule_panel.pack(fill="x", pady=(0, 12))
-        ttk.Label(
-            self._home_schedule_panel,
-            text="AJUSTES DE ENVÍO PROGRAMADO",
-            style="PageSection.TLabel",
-        ).pack(anchor="w")
-        ttk.Label(
-            self._home_schedule_panel,
-            text=(
-                "La alerta usa el texto y los destinatarios/topics definidos en Envío inmediato. "
-                "Aquí solo ajustas cuándo y por qué servicio se despacha."
-            ),
-            style="Muted.TLabel",
-            wraplength=1000,
-            justify="left",
-        ).pack(anchor="w", pady=(3, 10))
-        self.schedule_controls_frame = ttk.Frame(
-            self._home_schedule_panel, padding=10, style="Card.TFrame"
-        )
-        self.schedule_controls_frame.pack(fill="x", pady=(0, 10))
-        self._build_schedule_controls(self.schedule_controls_frame)
-        schedule_actions = ttk.Frame(self._home_schedule_panel, style="Panel.TFrame")
-        schedule_actions.pack(fill="x", pady=(0, 10))
-        self.schedule_submit_button = ttk.Button(
-            schedule_actions,
-            text="PROGRAMAR ALERTA",
-            style="Accent.TButton",
-            command=self._schedule_smart_alert,
-        )
-        self.schedule_submit_button.pack(side="left")
-        self._register_action_button(self.schedule_submit_button)
-        self._home_schedule_history_panel = ttk.Frame(frame, padding=14, style="Panel.TFrame")
-        self._home_schedule_history_panel.pack(fill="both", pady=(0, 12))
-        self._build_schedule_list(
-            self._home_schedule_history_panel,
-            show_future_radar=False,
-        )
 
     def _start_dashboard_auto_refresh(self) -> None:
         self._stop_dashboard_auto_refresh()
@@ -1435,16 +1350,14 @@ class AlertGui:
         heading = ttk.Frame(frame, style="Main.TFrame")
         heading.pack(fill="x", pady=(0, 14))
         ttk.Label(heading, text="OPERACIONES · ALERTAS", style="PageEyebrow.TLabel").pack(anchor="w")
-        self.compose_title_label = ttk.Label(
-            heading, text="Envío inmediato", style="PageTitle.TLabel"
+        ttk.Label(heading, text="Centro de despacho", style="PageTitle.TLabel").pack(
+            anchor="w", pady=(2, 1)
         )
-        self.compose_title_label.pack(anchor="w", pady=(2, 1))
-        self.compose_subtitle_label = ttk.Label(
+        ttk.Label(
             heading,
             text="Redacta, revisa el alcance y emite una alerta en el momento.",
             style="PageMuted.TLabel",
-        )
-        self.compose_subtitle_label.pack(anchor="w")
+        ).pack(anchor="w")
         main = ttk.Frame(frame, style="Main.TFrame")
         main.pack(fill="both", expand=True)
 
@@ -1452,7 +1365,7 @@ class AlertGui:
         self._build_left(details)
 
         targets = ttk.Frame(main, padding=18, style="Panel.TFrame")
-        self._build_targets(targets)
+        self._build_targets(targets, include_schedule_controls=False)
 
         def _on_send_resize(event: tk.Event) -> None:
             width = event.width
@@ -1468,6 +1381,30 @@ class AlertGui:
                 targets.grid(row=0, column=1, sticky="nsew", padx=(8, 0), pady=0)
 
         main.bind("<Configure>", _on_send_resize)
+
+        schedule_panel = ttk.Frame(frame, padding=18, style="Panel.TFrame")
+        schedule_panel.pack(fill="x", pady=(12, 0))
+        ttk.Label(schedule_panel, text="PROGRAMAR ENVÍO", style="PageSection.TLabel").pack(
+            anchor="w"
+        )
+        ttk.Label(
+            schedule_panel,
+            text="Usa el mismo mensaje y destinatarios configurados arriba; selecciona cuándo y dónde despacharlo.",
+            style="Muted.TLabel",
+            wraplength=900,
+            justify="left",
+        ).pack(anchor="w", pady=(3, 10))
+        self.schedule_controls_frame = ttk.Frame(schedule_panel, padding=10, style="Card.TFrame")
+        self.schedule_controls_frame.pack(fill="x", pady=(0, 10))
+        self._build_schedule_controls(self.schedule_controls_frame)
+        self.schedule_submit_button = ttk.Button(
+            schedule_panel,
+            text="PROGRAMAR ALERTA",
+            style="Accent.TButton",
+            command=self._schedule_smart_alert,
+        )
+        self.schedule_submit_button.pack(anchor="w")
+        self._register_action_button(self.schedule_submit_button)
 
     def _build_schedule_view(self, frame: ttk.Frame) -> None:
         self._build_page_heading(
@@ -2022,6 +1959,31 @@ class AlertGui:
             live_card.grid_configure(row=1 if compact else 0, column=0 if compact else 1, padx=0 if compact else (8, 0), pady=0)
 
         content.bind("<Configure>", _reflow_map_cards)
+
+        map_backup_card = ttk.Frame(frame, padding=20, style="Panel.TFrame")
+        map_backup_card.pack(fill="x", pady=(14, 0))
+        ttk.Label(
+            map_backup_card,
+            text="Respaldo de mapas tácticos",
+            style="Section.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            map_backup_card,
+            text=(
+                "Desde el editor puedes exportar el perfil seleccionado a un archivo "
+                ".agmap.json e importar una copia como un perfil nuevo. Los mapas "
+                "existentes se conservan."
+            ),
+            style="Muted.TLabel",
+            wraplength=760,
+            justify="left",
+        ).pack(anchor="w", pady=(8, 12))
+        ttk.Button(
+            map_backup_card,
+            text="Abrir editor para exportar o importar mapas",
+            style="Ghost.TButton",
+            command=self._open_map_editor,
+        ).pack(anchor="w", fill="x")
 
         ttk.Label(
             frame,
@@ -2991,7 +2953,7 @@ class AlertGui:
             date_is_current = query_date == self.readings_date_var.get().strip()
             request_is_current = generation == self._readings_request_generation
             if not request_is_current or not date_is_current:
-                if self._current_view in {"home", "readings"}:
+                if self._current_view == "readings":
                     self._refresh_readings_data()
                 return
 
@@ -3002,7 +2964,7 @@ class AlertGui:
                     "No se pudieron renderizar las confirmaciones de lectura"
                 )
                 refresh_seconds = READINGS_REFRESH_IDLE_SECONDS
-            if self._current_view in {"home", "readings"}:
+            if self._current_view == "readings":
                 self._readings_refresh_job = self.root.after(
                     refresh_seconds * 1000,
                     self._refresh_readings_data,
@@ -3011,13 +2973,13 @@ class AlertGui:
         def on_error(exc: Exception) -> None:
             self._readings_request_in_flight = False
             if generation != self._readings_request_generation:
-                if self._current_view in {"home", "readings"}:
+                if self._current_view == "readings":
                     self._refresh_readings_data()
                 return
             logging.getLogger(__name__).warning(
                 "Consulta de lecturas falló (%s)", type(exc).__name__
             )
-            if self._current_view in {"home", "readings"}:
+            if self._current_view == "readings":
                 self._readings_refresh_job = self.root.after(
                     READINGS_REFRESH_IDLE_SECONDS * 1000,
                     self._refresh_readings_data,
@@ -5216,7 +5178,6 @@ class AlertGui:
             return
 
         logging.getLogger(__name__).info("Envio programado para %s.", label)
-        self._refresh_schedules(silent=True)
         self._refresh_operational_credits()
 
     def _schedule_alert_all(self) -> None:
@@ -5262,7 +5223,6 @@ class AlertGui:
             return
 
         logging.getLogger(__name__).info("Envio programado para todos los roles.")
-        self._refresh_schedules(silent=True)
         self._refresh_operational_credits()
 
     def _send_global_all_clear(self) -> None:
@@ -5368,6 +5328,18 @@ class AlertGui:
         if not trees:
             return
 
+        selections = []
+        for tree in trees:
+            selected_keys = set()
+            for item_id in tree.selection():
+                values = tree.item(item_id, "values")
+                if len(values) >= 2:
+                    selected_keys.add((str(values[0]), str(values[1])))
+            selections.append((tree, selected_keys))
+            children = tree.get_children()
+            if children:
+                tree.delete(*children)
+
         def timestamp_key(item: dict) -> datetime:
             raw_value = item.get("send_at") or item.get("scheduled_for") or ""
             try:
@@ -5381,7 +5353,19 @@ class AlertGui:
                 parsed = parsed.replace(tzinfo=source_timezone)
             return parsed.astimezone(timezone.utc)
 
-        items_sorted = sorted(items, key=timestamp_key)
+        unique_items = []
+        seen_schedule_keys = set()
+        for item in items:
+            schedule_id = item.get("schedule_id") or item.get("id")
+            source = item.get("_source", "python")
+            if schedule_id is not None:
+                key = (source, str(schedule_id))
+                if key in seen_schedule_keys:
+                    continue
+                seen_schedule_keys.add(key)
+            unique_items.append(item)
+
+        items_sorted = sorted(unique_items, key=timestamp_key)
         now = datetime.now().astimezone()
         upcoming_cutoff = now + timedelta(hours=24)
         status_counts = {
@@ -5479,9 +5463,14 @@ class AlertGui:
                     tree.insert("", "end", values=row_vals, tags=(tag,))
                 else:
                     tree.insert("", "end", values=row_vals)
-
             if raw_status == "scheduled":
                 future_items.append(schedule)
+
+        for tree, selected_keys in selections:
+            for item_id in tree.get_children():
+                values = tree.item(item_id, "values")
+                if len(values) >= 2 and (str(values[0]), str(values[1])) in selected_keys:
+                    tree.selection_add(item_id)
 
         summary = (
             "En el filtro actual: "
@@ -5546,7 +5535,7 @@ class AlertGui:
         self._schedules_request_in_flight = True
 
         def refresh_again_if_pending() -> None:
-            if self._schedules_refresh_pending and self._current_view in {"home", "schedule"}:
+            if self._schedules_refresh_pending and self._current_view == "schedule":
                 self._schedules_refresh_pending = False
                 self._refresh_schedules(silent=True)
 
@@ -5584,10 +5573,10 @@ class AlertGui:
             if self._closing:
                 return
             if query != self._build_schedule_query():
-                if self._current_view in {"home", "schedule"}:
+                if self._current_view == "schedule":
                     self._refresh_schedules(silent=True)
                 return
-            if self._current_view in {"home", "schedule"}:
+            if self._current_view == "schedule":
                 items, _cloud_items, cloud_error = result
                 self._render_schedule_items(items, cloud_error)
             refresh_again_if_pending()
@@ -5666,7 +5655,7 @@ class AlertGui:
         self._stop_schedule_auto_refresh()
 
         def tick() -> None:
-            if self._current_view in {"home", "schedule"}:
+            if self._current_view == "schedule":
                 self._refresh_schedules(silent=True)
             self._schedule_refresh_job = self.root.after(
                 SCHEDULE_AUTO_REFRESH_SECONDS * 1000,
@@ -5685,10 +5674,7 @@ class AlertGui:
 
     def _cancel_selected_schedule(self) -> None:
         trees = getattr(self, "_schedule_trees", [])
-        if self._current_view == "home":
-            tree = trees[0] if trees else None
-        else:
-            tree = trees[-1] if trees else self._schedule_tree
+        tree = trees[-1] if trees else self._schedule_tree
         if tree is None:
             return
         selected = tree.selection()
@@ -6156,38 +6142,8 @@ class AlertGui:
             category=alert_category,
         )
 
-    def _set_alert_mode(self, mode: str) -> None:
-        self._alert_mode = "scheduled" if mode == "scheduled" else "immediate"
-        scheduled = self._alert_mode == "scheduled"
-        self.compose_title_label.configure(
-            text="Programar alerta" if scheduled else "Envío inmediato"
-        )
-        self.compose_subtitle_label.configure(
-            text=(
-                "Redacta y revisa la alerta; elige fecha, hora y modalidades de despacho."
-                if scheduled
-                else "Redacta, revisa el alcance y emite una alerta en el momento."
-            )
-        )
-
-        if scheduled:
-            self.schedule_controls_frame.grid()
-            self.clear_crisis_button.grid_remove()
-            for controls in self._role_send_controls:
-                controls.pack_forget()
-        else:
-            self.schedule_controls_frame.grid_remove()
-            self.clear_crisis_button.grid()
-            for controls in self._role_send_controls:
-                if not controls.winfo_manager():
-                    controls.pack(fill="x", pady=(6, 0))
-        self._update_smart_send_button()
-
     def _submit_current_alert(self) -> None:
-        if self._alert_mode == "scheduled":
-            self._schedule_smart_alert()
-        else:
-            self._send_smart_alert()
+        self._send_smart_alert()
 
     def _update_smart_send_button(self) -> None:
         p = self.target_personal_var.get()
@@ -6224,17 +6180,11 @@ class AlertGui:
             btn_style = "OperationalActive.TButton"
 
         count = sum([p, e, f])
-        if self._alert_mode == "scheduled":
-            label = f"GUARDAR Y PROGRAMAR · {count}/3 roles"
-            btn_style = "Accent.TButton"
-        elif count > 0:
-            label = f"EMITIR ALERTA AHORA · {count}/3 roles"
-        else:
-            label = (
-                "Selecciona al menos un destinatario para programar"
-                if self._alert_mode == "scheduled"
-                else "SELECCIONE AL MENOS 1 DESTINATARIO"
-            )
+        label = (
+            f"EMITIR ALERTA AHORA · {count}/3 roles"
+            if count > 0
+            else "SELECCIONE AL MENOS 1 DESTINATARIO"
+        )
 
         if hasattr(self, "smart_send_button"):
             self.smart_send_button.configure(text=label, style=btn_style if count > 0 else "Ghost.TButton")
@@ -6439,7 +6389,6 @@ class AlertGui:
             try:
                 if result["dispatch_mode"] == "cloud":
                     cloud_id = result["cloud"]["schedule_id"]
-                    self._refresh_schedules(silent=True)
                     messagebox.showinfo(
                         "Programación en Nube PHP",
                         f"La programación quedó confirmada en Nube PHP (ID {cloud_id}).\n\n"
@@ -6451,7 +6400,6 @@ class AlertGui:
                     )
                     return
 
-                self._refresh_schedules(silent=True)
                 self._refresh_operational_credits()
                 schedule = result["local"].get("data", {}).get("schedule", {})
                 schedule_id = schedule.get("schedule_id", "—")
@@ -6568,6 +6516,220 @@ class AlertGui:
         self._populate_from_config()
         logging.getLogger(__name__).info("Configuracion cargada desde %s", self.config_path)
 
+    def _export_config_bundle(self) -> None:
+        destination = filedialog.asksaveasfilename(
+            title="Exportar configuración y plantillas",
+            defaultextension=".zip",
+            filetypes=[("Paquete de configuración", "*.zip")],
+            initialfile="angel_guardian_configuracion.zip",
+            parent=self.root,
+        )
+        if not destination:
+            return
+        try:
+            current_config = self._build_current_config()
+            save_config(current_config, self.config_path)
+            self.config = current_config
+            load_test_quick_messages(
+                Path(self.config_path).parent / "test_quick_messages.json"
+            )
+        except Exception as exc:
+            messagebox.showerror(
+                "No se pudo preparar la configuración",
+                str(exc),
+                parent=self.root,
+            )
+            return
+
+        def exported(path: Path) -> None:
+            messagebox.showinfo(
+                "Configuración exportada",
+                f"Se guardaron config.json, quick_messages.json y "
+                f"test_quick_messages.json en:\n{path}\n\n"
+                "El paquete contiene secretos de configuración. Protege el archivo. "
+                "Las credenciales Firebase se deben copiar por separado.",
+                parent=self.root,
+            )
+
+        self._submit_ui_task(
+            "export-config",
+            lambda: export_config_bundle(self.config_path, destination),
+            on_success=exported,
+            on_error=lambda exc: messagebox.showerror(
+                "Error al exportar configuración", str(exc), parent=self.root
+            ),
+        )
+
+    def _import_config_bundle(self) -> None:
+        filename = filedialog.askopenfilename(
+            title="Importar paquete de configuración",
+            filetypes=[("Paquete de configuración", "*.zip")],
+            parent=self.root,
+        )
+        if not filename:
+            return
+        confirmed = messagebox.askyesno(
+            "Reemplazar configuración",
+            "Se reemplazarán config.json, quick_messages.json y "
+            "test_quick_messages.json de esta instalación.\n\n"
+            "La configuración puede contener tokens o claves. Continúa solo si "
+            "confías en el archivo seleccionado.",
+            parent=self.root,
+        )
+        if not confirmed:
+            return
+
+        destination_dir = Path(self.config_path).resolve().parent
+
+        def imported(config_path: Path) -> None:
+            try:
+                self.config_path = str(config_path)
+                self.config = load_config(self.config_path)
+                self._populate_from_config()
+            except Exception as exc:
+                messagebox.showerror(
+                    "Configuración importada con error",
+                    f"Los archivos se copiaron, pero no se pudo cargar la configuración:\n{exc}",
+                    parent=self.root,
+                )
+                return
+            messagebox.showinfo(
+                "Configuración importada",
+                "Se cargaron la configuración y las plantillas de mensajes en la interfaz. "
+                "Los cambios de servicios y conexiones se aplicarán al reiniciar el servidor.",
+                parent=self.root,
+            )
+
+        self._submit_ui_task(
+            "import-config",
+            lambda: import_config_bundle(filename, destination_dir),
+            on_success=imported,
+            on_error=lambda exc: messagebox.showerror(
+                "Error al importar configuración", str(exc), parent=self.root
+            ),
+        )
+
+    def _database_url_for_backup(self) -> str:
+        return load_settings().database_url
+
+    def _submit_database_operation(
+        self,
+        label: str,
+        worker: Callable[[], Any],
+        *,
+        on_success: Callable[[Any], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        if not self._database_operation_lock.acquire(blocking=False):
+            messagebox.showwarning(
+                "Operación en curso",
+                "Espera a que termine el respaldo o la restauración PostgreSQL actual.",
+                parent=self.root,
+            )
+            return
+
+        def run() -> Any:
+            try:
+                return worker()
+            finally:
+                self._database_operation_lock.release()
+
+        if not self._submit_ui_task(
+            label,
+            run,
+            on_success=on_success,
+            on_error=on_error,
+        ):
+            self._database_operation_lock.release()
+
+    def _export_database_backup(self) -> None:
+        destination = filedialog.asksaveasfilename(
+            title="Exportar respaldo PostgreSQL",
+            defaultextension=".dump",
+            filetypes=[("Respaldo PostgreSQL", "*.dump"), ("Todos los archivos", "*.*")],
+            initialfile=f"angel_guardian_{datetime.now().strftime('%Y%m%d_%H%M%S')}.dump",
+            parent=self.root,
+        )
+        if not destination:
+            return
+        try:
+            database_url = self._database_url_for_backup()
+        except Exception as exc:
+            messagebox.showerror(
+                "No se pudo leer PostgreSQL", str(exc), parent=self.root
+            )
+            return
+
+        def exported(path: Path) -> None:
+            messagebox.showinfo(
+                "Respaldo completado",
+                f"El respaldo PostgreSQL fue creado y verificado:\n{path}\n\n"
+                "Copia este archivo fuera del equipo antes de reinstalar Ubuntu.",
+                parent=self.root,
+            )
+
+        self._submit_database_operation(
+            "export-postgresql",
+            lambda: export_database(database_url, destination),
+            on_success=exported,
+            on_error=lambda exc: messagebox.showerror(
+                "Error al exportar PostgreSQL", str(exc), parent=self.root
+            ),
+        )
+
+    def _import_database_backup(self) -> None:
+        archive = filedialog.askopenfilename(
+            title="Selecciona el respaldo PostgreSQL",
+            filetypes=[("Respaldo PostgreSQL", "*.dump"), ("Todos los archivos", "*.*")],
+            parent=self.root,
+        )
+        if not archive:
+            return
+        confirmed = messagebox.askyesno(
+            "Restaurar base PostgreSQL",
+            "La restauración reemplazará los objetos que coincidan con el respaldo "
+            "en la base configurada. Puede eliminar o sobrescribir datos existentes. "
+            "Los objetos que no estén en el archivo podrían permanecer.\n\n"
+            "Antes de continuar se creará y verificará un respaldo de la base actual. "
+            "No envíes alertas ni realices sincronizaciones durante la operación; evita también "
+            "escrituras de otros servidores o clientes. Al terminar debes reiniciar el servidor.\n\n"
+            "¿Continuar?",
+            parent=self.root,
+        )
+        if not confirmed:
+            return
+
+        try:
+            database_url = self._database_url_for_backup()
+        except Exception as exc:
+            messagebox.showerror(
+                "No se pudo leer PostgreSQL", str(exc), parent=self.root
+            )
+            return
+        backup_dir = get_user_data_dir() / "backups"
+        safety_backup = backup_dir / (
+            f"pre_restore_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.dump"
+        )
+
+        def imported(path: Path) -> None:
+            messagebox.showinfo(
+                "Restauración completada",
+                "La base se restauró correctamente.\n\n"
+                f"Respaldo previo a la restauración:\n{path}\n\n"
+                "Detén y vuelve a iniciar el servidor antes de seguir operando para "
+                "renovar conexiones y estados en memoria.",
+                parent=self.root,
+            )
+
+        self._submit_database_operation(
+            "import-postgresql",
+            lambda: import_database(database_url, archive, safety_backup),
+            on_success=imported,
+            on_error=lambda exc: messagebox.showerror(
+                "Error al restaurar PostgreSQL", str(exc), parent=self.root
+            ),
+        )
+
     def _build_right(self, frame: ttk.Frame) -> None:
         self._credentials_entry = None
         self._browse_button = None
@@ -6673,21 +6835,27 @@ class AlertGui:
             ttk.Button(actions_frame, text="Guardar configuración", style="Accent.TButton", command=self._save_config),
             ttk.Button(actions_frame, text="Depurar FCM", style="Ghost.TButton", command=self._open_fcm_topic_cleaner_dialog),
             ttk.Button(actions_frame, text="Cargar configuración", style="Ghost.TButton", command=self._load_config),
+            ttk.Button(actions_frame, text="Exportar paquete", style="Ghost.TButton", command=self._export_config_bundle),
+            ttk.Button(actions_frame, text="Importar paquete", style="Ghost.TButton", command=self._import_config_bundle),
         ]
-        for column, button in enumerate(config_buttons):
-            button.grid(row=0, column=column, sticky="ew", padx=(0, 6) if column < 2 else 0)
 
         def _reflow_config_actions(event: tk.Event) -> None:
             compact = event.width < 720
             columns = 1 if compact else 3
-            for column in range(3):
-                actions_frame.columnconfigure(column, weight=1 if column < columns else 0, uniform="config_actions" if not compact and column < columns else "")
+            rows = (len(config_buttons) + columns - 1) // columns
+            for column in range(len(config_buttons)):
+                actions_frame.columnconfigure(
+                    column,
+                    weight=1 if column < columns else 0,
+                    uniform="config_actions" if not compact and column < columns else "",
+                )
             for index, button in enumerate(config_buttons):
+                row, column = divmod(index, columns)
                 button.grid_configure(
-                    row=index if compact else 0,
-                    column=0 if compact else index,
-                    padx=0 if compact else (0, 6) if index < 2 else 0,
-                    pady=(0, 6) if compact and index < len(config_buttons) - 1 else 0,
+                    row=row,
+                    column=column,
+                    padx=(0, 6) if column < columns - 1 else 0,
+                    pady=(0, 6) if row < rows - 1 else 0,
                 )
 
         actions_frame.bind("<Configure>", _reflow_config_actions)
@@ -6698,13 +6866,27 @@ class AlertGui:
         ttk.Label(
             backup_frame,
             text=(
-                "La base operativa es PostgreSQL. Realiza y verifica el respaldo con pg_dump "
-                "y pg_restore en el servidor de base de datos; esta interfaz no copia ni restaura "
-                "la base activa."
+                "El respaldo usa pg_dump y se verifica antes de guardarlo. La restauración "
+                "crea primero un respaldo de seguridad de la base actual y reemplaza los objetos "
+                "incluidos en el archivo."
             ),
             style="Muted.TLabel",
-        ).grid(row=1, column=0, sticky="w")
+            wraplength=760,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ttk.Button(
+            backup_frame,
+            text="Exportar PostgreSQL",
+            style="Ghost.TButton",
+            command=self._export_database_backup,
+        ).grid(row=2, column=0, sticky="ew", padx=(0, 6))
+        ttk.Button(
+            backup_frame,
+            text="Importar / restaurar PostgreSQL",
+            style="Ghost.TButton",
+            command=self._import_database_backup,
+        ).grid(row=2, column=1, sticky="ew")
         backup_frame.columnconfigure(0, weight=1)
+        backup_frame.columnconfigure(1, weight=1)
 
         frame.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)

@@ -667,6 +667,14 @@ class SyncService:
                                 activation_id,
                                 res.get("message", "error local"),
                             )
+                        elif res.get("message") == "Usuario no encontrado":
+                            logger.warning(
+                                "Activación remota %s descartada y reconocida: "
+                                "UID/DNI %s no existe en la base local.",
+                                activation_id,
+                                identifier,
+                            )
+                            processed_act_ids.append(activation_id)
                         else:
                             logger.warning(f"❌ FALLO local para {identifier}: {res.get('message')}")
                             processed_act_ids.append(activation_id)

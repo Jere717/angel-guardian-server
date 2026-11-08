@@ -246,7 +246,7 @@ class ServerDispatchTests(unittest.TestCase):
         self.assertEqual(len(matching_routes), 1)
         self.assertEqual(matching_routes[0].endpoint.__name__, "import_geo_config")
 
-    def test_remote_activation_without_local_user_remains_retryable(self):
+    def test_remote_activation_without_local_user_is_not_retryable(self):
         with (
             patch("app.services.activation_service.utils.load_settings"),
             patch("app.services.activation_service.crud.get_user_by_uid", return_value=None),
@@ -263,7 +263,7 @@ class ServerDispatchTests(unittest.TestCase):
             )
 
         self.assertEqual(result["status"], "error")
-        self.assertTrue(result["retryable"])
+        self.assertFalse(result["retryable"])
 
     def test_database_connection_failure_does_not_switch_to_another_database(self):
         failed_engine = MagicMock()
@@ -608,6 +608,24 @@ class ServerDispatchTests(unittest.TestCase):
 
         mark_partial.assert_called_once()
         mark_sent.assert_not_called()
+
+
+class ScheduleRenderTests(unittest.TestCase):
+    def test_empty_schedule_result_clears_rows_without_render_error(self):
+        tree = MagicMock()
+        tree.selection.return_value = ()
+        tree.get_children.return_value = ("stale-row",)
+        tree.item.return_value = ()
+
+        gui = object.__new__(AlertGui)
+        gui._schedule_trees = [tree]
+        gui._schedule_summary_vars = []
+        gui._schedule_future_texts = []
+        gui.schedule_filter_var = _Value("Todos los Estados")
+
+        gui._render_schedule_items([])
+
+        tree.delete.assert_called_once_with("stale-row")
 
 
 class ScheduleStateTests(unittest.TestCase):

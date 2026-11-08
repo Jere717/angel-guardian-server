@@ -510,12 +510,21 @@ function receive_activation_request() {
         $stMark = $pdo->prepare("INSERT INTO tb_activations_used (uid, code, device_uuid, used_at) VALUES (?, ?, ?, NOW()) ON DUPLICATE KEY UPDATE used_at = NOW()");
         $stMark->execute([$uid, $code, $uuid]);
 
+        // Obtener el rol y privilegio real de la cuenta desde tb_users_status
+        $stUserRole = $pdo->prepare("SELECT first_name, last_name, role, is_gatillador FROM tb_users_status WHERE uid = ?");
+        $stUserRole->execute([$uid]);
+        $userRow = $stUserRole->fetch();
+
+        $real_role = ($userRow && !empty($userRow['role'])) ? $userRow['role'] : ($input['role'] ?? 'estudiante');
+        $is_gatillador_user = ($userRow && (int)($userRow['is_gatillador'] ?? 0) === 1) || (strtolower($real_role) === 'gatillador');
+
         // Guardar la solicitud con processed = 0 para que la PC local del Servidor la absorba en su radar
         $sql = "INSERT INTO tb_activations (id, uid, code, device_uuid, fcm_token, role, received_at, processed)
                 VALUES (?, ?, ?, ?, ?, ?, NOW(), 0)
                 ON DUPLICATE KEY UPDATE
                 code = VALUES(code),
                 fcm_token = VALUES(fcm_token),
+                role = VALUES(role),
                 received_at = NOW(),
                 processed = 0";
 
@@ -526,69 +535,46 @@ function receive_activation_request() {
             $code,
             $uuid,
             $input['fcm_token'] ?? '',
-            $input['role'] ?? 'estudiante'
+            $real_role
         ]);
 
         // Si auto_approve está activado (por defecto en el QR), registrar inmediatamente el dispositivo en tb_devices_status
         if ($auto_approve) {
+            $is_auth = $is_gatillador_user ? 1 : 0;
             $stDev = $pdo->prepare("INSERT INTO tb_devices_status (device_uuid, uid, device_name, active, is_authorized)
-                                    VALUES (?, ?, ?, 1, 1)
-                                    ON DUPLICATE KEY UPDATE active = 1, is_authorized = 1");
+                                    VALUES (?, ?, ?, 1, ?)
+                                    ON DUPLICATE KEY UPDATE active = 1, is_authorized = ?");
             $stDev->execute([
                 $uuid,
                 $uid,
-                $input['device_name'] ?? 'Dispositivo Móvil'
+                $input['device_name'] ?? 'Dispositivo Móvil',
+                $is_auth,
+                $is_auth
             ]);
 
             // Enviar notificación FCM de Bienvenida y Activación Exitosa desde la Nube
             $fcm_token = $input['fcm_token'] ?? '';
-            if (!empty($fcm_token)) {
+            if (!empty($fcm_token) && $fcm_token !== 'PENDING_TOKEN') {
                 try {
-                    $stU = $pdo->prepare("SELECT first_name, role FROM tb_users_status WHERE uid = ?");
-                    $stU->execute([$uid]);
-                    $userRow = $stU->fetch();
                     $first_name = $userRow['first_name'] ?? 'Usuario';
-                    $role_disp = ucfirst($userRow['role'] ?? 'estudiante');
 
                     $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
                     if (file_exists($service_account_file)) {
-                        $access_token = get_fcm_access_token($service_account_file);
-                        $project_id = json_decode(file_get_contents($service_account_file), true)['project_id'];
-                        $fcm_url = "https://fcm.googleapis.com/v1/projects/$project_id/messages:send";
-
                         $fcm_payload = [
-                            'message' => [
-                                'token' => $fcm_token,
-                                'data' => [
-                                    'message_id' => 'ACT-WELCOME-' . $uid,
-                                    'title' => '¡Sincronización Exitosa!',
-                                    'message' => "Bienvenido al sistema institucional, $first_name.",
-                                    'category' => 'SYSTEM',
-                                    'type' => 'ACTIVATION_SUCCESS',
-                                    'user_name' => $first_name,
-                                    'user_role' => $role_disp,
-                                    'uid' => $uid,
-                                    'sent_time' => date('c')
-                                ],
-                                'android' => ['priority' => 'high']
-                            ]
+                            'message_id' => 'ACT-WELCOME-' . $uid,
+                            'type' => 'ACTIVATION_SUCCESS',
+                            'category' => 'SISTEMA',
+                            'title' => '¡Sincronización Exitosa!',
+                            'message' => "Bienvenido al sistema institucional, $first_name.",
+                            'uid' => $uid,
+                            'user_name' => $first_name,
+                            'user_role' => $real_role,
+                            'is_gatillador' => $is_gatillador_user ? 'true' : 'false',
+                            'is_authorized' => $is_gatillador_user ? 'true' : 'false'
                         ];
-
-                        $ch = curl_init();
-                        curl_setopt($ch, CURLOPT_URL, $fcm_url);
-                        curl_setopt($ch, CURLOPT_POST, true);
-                        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($fcm_payload));
-                        curl_setopt($ch, CURLOPT_HTTPHEADER, [
-                            'Authorization: Bearer ' . $access_token,
-                            'Content-Type: application/json'
-                        ]);
-                        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-                        curl_exec($ch);
-                        curl_close($ch);
+                        send_fcm_v1_message($fcm_token, '¡Sincronización Exitosa!', "Bienvenido al sistema institucional, $first_name.", $fcm_payload, $service_account_file);
                     }
-                } catch (Exception $e) {
-                    log_api("Error enviando FCM bienvenida nube: " . $e->getMessage(), 'WARNING');
-                }
+                } catch (Exception $e) { log_api("Error FCM bienvenida Nube: " . $e->getMessage(), 'WARNING'); }
             }
         }
 
@@ -746,7 +732,8 @@ function create_cloud_schedule() {
             send_at DATETIME NOT NULL,
             processed TINYINT(1) NOT NULL DEFAULT 0,
             created_at DATETIME NOT NULL,
-            processed_at DATETIME DEFAULT NULL
+            processed_at DATETIME DEFAULT NULL,
+            INDEX idx_send_processed (processed, send_at)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
         $stmt = $pdo->prepare("INSERT INTO tb_cloud_schedules (title, message, category, targets, send_at, processed, created_at) VALUES (?, ?, ?, ?, ?, 0, NOW())");
@@ -814,7 +801,8 @@ function process_cloud_schedules() {
             send_at DATETIME NOT NULL,
             processed TINYINT(1) NOT NULL DEFAULT 0,
             created_at DATETIME NOT NULL,
-            processed_at DATETIME DEFAULT NULL
+            processed_at DATETIME DEFAULT NULL,
+            INDEX idx_send_processed (processed, send_at)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
         $lock_stmt = $pdo->query("SELECT GET_LOCK('angel_guardian_cloud_schedule_processor', 0)");
@@ -1470,7 +1458,7 @@ function purge_old_records() {
         $st2->execute([$days]);
         $deleted_conf = $st2->rowCount();
 
-        $st3 = $pdo->prepare("DELETE FROM tb_alerts WHERE synced = TRUE AND created_at < DATE_SUB(NOW(), INTERVAL ? DAY)");
+        $st3 = $pdo->prepare("DELETE FROM tb_alerts WHERE processed = TRUE AND created_at < DATE_SUB(NOW(), INTERVAL ? DAY)");
         $st3->execute([$days]);
         $deleted_alerts = $st3->rowCount();
 
