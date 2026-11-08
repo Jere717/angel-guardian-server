@@ -20,7 +20,18 @@ def _connection_arguments(database_url: str) -> tuple[list[str], dict[str, str]]
     if not url.database:
         raise ValueError("La URL de PostgreSQL no especifica el nombre de la base.")
 
-    arguments = ["--dbname", url.set(password=None).render_as_string(hide_password=True)]
+    host = url.host or "127.0.0.1"
+    port = str(url.port or 5432)
+    username = url.username or "angel_guardian_user"
+    dbname = url.database
+
+    arguments = [
+        "--host", host,
+        "--port", port,
+        "--username", username,
+        "--dbname", dbname,
+    ]
+
     environment = os.environ.copy()
     if url.password:
         environment["PGPASSWORD"] = url.password

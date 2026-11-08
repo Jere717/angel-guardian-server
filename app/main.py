@@ -3764,11 +3764,14 @@ def get_today_readings(
         today_start = local_today_start.astimezone(timezone.utc)
         today_end = local_today_end.astimezone(timezone.utc)
         
-        # Obtener mensajes de la fecha
+        # Obtener mensajes operativos y emergencias de la fecha (excluyendo comandos internos del sistema)
         messages = (
             db.query(models.Message)
             .filter(models.Message.created_at >= today_start)
             .filter(models.Message.created_at < today_end)
+            .filter(~models.Message.category.in_(["SYSTEM", "SISTEMA", "HEARTBEAT"]))
+            .filter(~models.Message.message_id.like("ACT-%"))
+            .filter(~models.Message.message_id.like("ROLE_%"))
             .order_by(models.Message.created_at.desc())
             .all()
         )
