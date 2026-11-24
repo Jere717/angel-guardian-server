@@ -11,7 +11,7 @@ class ActivationService:
         normalized = (role or "").strip().lower()
         if normalized == "estudiante": return settings.fcm_topic_students
         if normalized == "personal": return settings.fcm_topic_staff
-        if normalized == "familia": return settings.fcm_topic_families
+        if normalized in ("familia", "familiar", "familias"): return settings.fcm_topic_families
         return settings.fcm_topic_students
 
     @staticmethod

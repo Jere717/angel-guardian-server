@@ -193,13 +193,13 @@ DEFAULT_TEST_QUICK_MESSAGES = {
 }
 
 
-def detect_low_hardware() -> bool:
-    """Detecta automáticamente si la PC tiene 5.5 GB de RAM o menos (Netbooks de 4GB RAM)."""
+def get_physical_ram_gb() -> float:
+    """Devuelve la cantidad total de memoria RAM física instalada en la PC en GB."""
     try:
         import os
         if hasattr(os, "sysconf") and "SC_PAGE_SIZE" in os.sysconf_names:
             ram_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-            return (ram_bytes / (1024 ** 3)) <= 5.5
+            return round(ram_bytes / (1024 ** 3), 1)
     except Exception:
         pass
     try:
@@ -217,10 +217,79 @@ def detect_low_hardware() -> bool:
         mem = MEMORYSTATUSEX()
         mem.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
-            return (mem.ullTotalPhys / (1024 ** 3)) <= 5.5
+            return round(mem.ullTotalPhys / (1024 ** 3), 1)
     except Exception:
         pass
-    return False
+    return 8.0
+
+
+def resolve_ram_profile(profile_key: str = "auto") -> dict:
+    """
+    Resuelve los parámetros de rendimiento según el perfil de RAM elegido o la detección automática.
+    """
+    key = str(profile_key or "auto").strip().lower()
+    ram_gb = get_physical_ram_gb()
+
+    if key == "auto":
+        if ram_gb <= 5.5:
+            effective_key = "4gb"
+        elif ram_gb <= 9.5:
+            effective_key = "8gb"
+        elif ram_gb <= 13.5:
+            effective_key = "12gb"
+        else:
+            effective_key = "16gb"
+    else:
+        effective_key = key if key in {"4gb", "8gb", "12gb", "16gb"} else "8gb"
+
+    profiles = {
+        "4gb": {
+            "key": "4gb",
+            "label": "4GB (Ultra Ahorro)",
+            "auto_refresh_seconds": 120,
+            "readings_refresh_seconds": 120,
+            "sync_interval_seconds": 90,
+            "batch_chunk_size": 20,
+            "low_resource_mode": True,
+        },
+        "8gb": {
+            "key": "8gb",
+            "label": "8GB (Ahorro Ligero)",
+            "auto_refresh_seconds": 45,
+            "readings_refresh_seconds": 45,
+            "sync_interval_seconds": 45,
+            "batch_chunk_size": 50,
+            "low_resource_mode": False,
+        },
+        "12gb": {
+            "key": "12gb",
+            "label": "12GB (Rendimiento Óptimo)",
+            "auto_refresh_seconds": 20,
+            "readings_refresh_seconds": 20,
+            "sync_interval_seconds": 25,
+            "batch_chunk_size": 100,
+            "low_resource_mode": False,
+        },
+        "16gb": {
+            "key": "16gb",
+            "label": "16GB+ (Máximo Rendimiento)",
+            "auto_refresh_seconds": 10,
+            "readings_refresh_seconds": 10,
+            "sync_interval_seconds": 15,
+            "batch_chunk_size": 250,
+            "low_resource_mode": False,
+        },
+    }
+
+    resolved = dict(profiles.get(effective_key, profiles["8gb"]))
+    resolved["detected_ram_gb"] = ram_gb
+    resolved["selected_key"] = key
+    return resolved
+
+
+def detect_low_hardware() -> bool:
+    """Detecta automáticamente si la PC tiene 5.5 GB de RAM o menos (Netbooks de 4GB RAM)."""
+    return get_physical_ram_gb() <= 5.5
 
 
 DEFAULT_CONFIG = {
@@ -229,6 +298,7 @@ DEFAULT_CONFIG = {
     "fcm_topic_students": "alerts_estudiante",
     "fcm_topic_staff": "alerts_personal",
     "fcm_topic_families": "alerts_familiar",
+    "ram_profile": "auto",
     "lan_port": 5005,
     "lan_port_estudiante": 5005,
     "lan_port_personal": 5006,

@@ -273,6 +273,7 @@ class AlertGui:
         self._init_vars()
         self._build_styles()
         self._build_layout()
+        self._bind_tactical_hotkeys()
         self._start_ui_result_pump()
         self._apply_initial_config()
         self._configure_logging()
@@ -281,6 +282,8 @@ class AlertGui:
             self.root,
             on_open=self._restore_from_tray,
             on_compose_alert=self._open_alert_composer_from_tray,
+            on_open_map=lambda: self._open_view_from_tray("maps"),
+            on_open_readings=lambda: self._open_view_from_tray("readings"),
             on_exit=self._confirm_exit_from_tray,
         )
         self.root.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
@@ -540,6 +543,11 @@ class AlertGui:
         if not self._closing:
             self.root.after(100, lambda: self._show_view("send"))
 
+    def _open_view_from_tray(self, view_name: str) -> None:
+        self._restore_from_tray()
+        if not self._closing:
+            self.root.after(100, lambda: self._show_view(view_name))
+
     def _confirm_exit_from_tray(self) -> None:
         if self._closing:
             return
@@ -573,6 +581,11 @@ class AlertGui:
         style = ttk.Style()
         self.colors, self.fonts = apply_theme(style, self.root)
         self.root.configure(background=self.colors["bg"])
+
+        style.configure("StatusOk.TButton", background=self.colors.get("lan_soft", "#163526"), foreground=self.colors.get("lan", "#16A34A"), font=self.fonts["small_bold"])
+        style.configure("StatusHelp.TButton", background=self.colors.get("operational_soft", "#3A2D1D"), foreground=self.colors.get("operational", "#D97706"), font=self.fonts["small_bold"])
+        style.configure("StatusRisk.TButton", background=self.colors.get("emergency_soft", "#3A1D2A"), foreground=self.colors.get("emergency", "#DC2626"), font=self.fonts["small_bold"])
+        style.configure("StatusAll.TButton", background=self.colors.get("accent_soft", "#142D52"), foreground=self.colors.get("accent_glow", "#60A5FA"), font=self.fonts["small_bold"])
 
     def _build_layout(self) -> None:
         main_container = ttk.Frame(self.root, style="Main.TFrame")
@@ -832,6 +845,29 @@ class AlertGui:
                 )
 
         quick_actions.bind("<Configure>", reflow_quick_actions)
+
+        # --- TARJETA DE CIERRE DE CRISIS GLOBAL ("ALL CLEAR") ---
+        all_clear_card = ttk.Frame(frame, padding=14, style="AllClearCard.TFrame")
+        all_clear_card.pack(fill="x", pady=(12, 0))
+
+        ac_hdr = ttk.Frame(all_clear_card, style="AllClearCard.TFrame")
+        ac_hdr.pack(fill="x")
+        ttk.Label(ac_hdr, text="🟢 CIERRE Y FINALIZACIÓN DE EMERGENCIA", style="PageSection.TLabel", foreground=self.colors["lan"]).pack(side="left")
+
+        ttk.Label(
+            all_clear_card,
+            text="Emite el comunicado oficial de 'Todo Despejado / Fin de Alerta' a toda la institución.",
+            style="Muted.TLabel",
+            wraplength=520,
+            justify="left",
+        ).pack(anchor="w", pady=(3, 10))
+
+        ttk.Button(
+            all_clear_card,
+            text="🟢 DESPACHAR CIERRE DE CRISIS (TODO DESPEJADO)",
+            style="OperationalActive.TButton",
+            command=lambda: self._send_global_all_clear(),
+        ).pack(anchor="w")
 
     def _start_dashboard_auto_refresh(self) -> None:
         self._stop_dashboard_auto_refresh()
@@ -1450,11 +1486,16 @@ class AlertGui:
         ttk.Label(date_controls, text="Fecha", style="Muted.TLabel").pack(side="left")
         self.audit_date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
         date_entry = ttk.Entry(date_controls, textvariable=self.audit_date_var, width=12)
-        date_entry.pack(side="left", padx=(6, 6))
+        date_entry.pack(side="left", padx=(6, 4))
 
-        ttk.Button(date_controls, text="", width=3, style="Ghost.TButton", command=lambda: self._step_audit_date(-1)).pack(side="left", padx=(0, 4))
+        ttk.Button(date_controls, text="📅", width=3, style="Ghost.TButton", command=lambda: self._open_calendar_picker(self.audit_date_var, on_select=self._refresh_forensic_data)).pack(side="left", padx=(0, 6))
+
+        date_entry.bind("<Return>", lambda _e: self._refresh_forensic_data())
+        date_entry.bind("<FocusOut>", lambda _e: self._refresh_forensic_data())
+
+        ttk.Button(date_controls, text="< Ant.", width=6, style="Ghost.TButton", command=lambda: self._step_audit_date(-1)).pack(side="left", padx=(0, 4))
         ttk.Button(date_controls, text="Hoy", style="Ghost.TButton", command=lambda: [self.audit_date_var.set(datetime.now().strftime("%Y-%m-%d")), self._refresh_forensic_data()]).pack(side="left", padx=(0, 4))
-        ttk.Button(date_controls, text="", width=3, style="Ghost.TButton", command=lambda: self._step_audit_date(1)).pack(side="left")
+        ttk.Button(date_controls, text="Sig. >", width=6, style="Ghost.TButton", command=lambda: self._step_audit_date(1)).pack(side="left")
 
         ttk.Label(role_controls, text="Rol", style="Muted.TLabel").pack(side="left")
         self.audit_role_filter_var = tk.StringVar(value="todos")
@@ -1498,12 +1539,15 @@ class AlertGui:
         columns = ("timestamp", "type", "actor", "status", "students", "sector")
         self.audit_tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="browse", height=14)
 
-        self.audit_tree.heading("timestamp", text="Hora Exacta")
-        self.audit_tree.heading("type", text="Evento")
-        self.audit_tree.heading("actor", text="Usuario / Emisor")
-        self.audit_tree.heading("status", text="Estado")
-        self.audit_tree.heading("students", text="Alumnos")
-        self.audit_tree.heading("sector", text="Sector / Aula")
+        for col, text in [
+            ("timestamp", "Hora Exacta ⇅"),
+            ("type", "Evento ⇅"),
+            ("actor", "Usuario / Emisor ⇅"),
+            ("status", "Estado ⇅"),
+            ("students", "Alumnos ⇅"),
+            ("sector", "Sector / Aula ⇅")
+        ]:
+            self.audit_tree.heading(col, text=text, command=lambda _c=col: self._sort_tree_column(self.audit_tree, _c, False))
 
         self.audit_tree.column("timestamp", width=110, anchor="center")
         self.audit_tree.column("type", width=100, anchor="center")
@@ -1615,7 +1659,7 @@ class AlertGui:
             on_error=on_error,
         )
 
-    def _render_forensic_data(self, data: dict) -> None:
+    def _render_forensic_data(self, data: dict, reset_page: bool = True) -> None:
         self._forensic_cache = data
         events = data.get("events", [])
         role_filter = self.audit_role_filter_var.get().strip().lower()
@@ -1623,12 +1667,31 @@ class AlertGui:
         for item in self.audit_tree.get_children():
             self.audit_tree.delete(item)
 
+        filtered_events = []
         for ev in events:
             if role_filter != "todos":
                 ev_role = (ev.get("role") or "").lower()
                 if ev.get("type") == "TACTICAL_REPORT" and ev_role != role_filter:
                     continue
+            filtered_events.append(ev)
 
+        import math
+        page_size = 100
+        total_events = len(filtered_events)
+        total_pages = max(1, math.ceil(total_events / page_size))
+
+        if reset_page or not hasattr(self, "_forensic_page"):
+            self._forensic_page = 1
+        if self._forensic_page > total_pages:
+            self._forensic_page = total_pages
+        if self._forensic_page < 1:
+            self._forensic_page = 1
+
+        start_idx = (self._forensic_page - 1) * page_size
+        end_idx = min(start_idx + page_size, total_events)
+        page_events = filtered_events[start_idx:end_idx]
+
+        for ev in page_events:
             ts_display = self._format_timestamp_local(ev.get("timestamp"), only_time=True)
             ev_type = "DISPARO" if ev.get("type") == "ALERT_TRIGGER" else "REPORTE"
             actor = ev.get("user_name") or ev.get("actor") or "Mando Central"
@@ -1640,10 +1703,13 @@ class AlertGui:
             event_tag = "alert" if ev.get("type") == "ALERT_TRIGGER" else "report"
             self.audit_tree.insert("", "end", values=row_vals, tags=(event_tag,))
 
+        self._reapply_sort_state(self.audit_tree)
+
         t_initial = data.get("total_students_initial", 0)
         t_final = data.get("total_students_final", 0)
         diff_str = f"({t_final - t_initial:+d})" if t_initial != t_final else "(Sin diferencias)"
-        self.lbl_audit_totals.configure(text=f"Alumnos Total: Inicial = {t_initial}    Final = {t_final}  {diff_str}")
+        page_info = f"    [Pág. {self._forensic_page}/{total_pages} - Mostrando {start_idx + (1 if total_events > 0 else 0)}-{end_idx} de {total_events}]" if total_events > 0 else ""
+        self.lbl_audit_totals.configure(text=f"Alumnos Total: Inicial = {t_initial}    Final = {t_final}  {diff_str}{page_info}")
 
     def _trigger_quick_panic_alert(self, category: str) -> None:
         messages = self.config.quick_messages.get(category, [])
@@ -1658,15 +1724,105 @@ class AlertGui:
             }
             default_title, default_msg = fallbacks.get(category, ("ALERTA GENERAL", "Alerta general"))
 
-        if category == "EMERGENCY":
-            self.enable_lan_var.set(True)
-            self.enable_fcm_var.set(True)
-        elif not self.enable_lan_var.get() and not self.enable_fcm_var.get():
+        if category != "EMERGENCY" and not self.enable_lan_var.get() and not self.enable_fcm_var.get():
             messagebox.showwarning(
                 "Canales Desactivados",
                 "Tanto la red LAN como la Nube FCM están desactivadas en la configuración.\n\nActive al menos una vía de emisión en la pestaña 'Enviar' o 'Configuración'."
             )
             return
+
+        if category in ("EMERGENCY", "SIMULACRO"):
+            self._show_panic_confirmation_modal(category, default_title, default_msg)
+        else:
+            self._execute_panic_dispatch(category, default_title, default_msg)
+
+    def _show_panic_confirmation_modal(self, category: str, default_title: str, default_msg: str) -> None:
+        modal = tk.Toplevel(self.root)
+        modal.title("⚠️ ESCUDO DE CONFIRMACIÓN TÁCTICA")
+        modal.geometry("480x280")
+        modal.resizable(False, False)
+        modal.transient(self.root)
+        modal.grab_set()
+
+        category_colors = {
+            "EMERGENCY": "#DC2626",
+            "SIMULACRO": "#7C3AED",
+            "OPERATIONAL": "#D97706"
+        }
+        accent_color = category_colors.get(category, "#DC2626")
+
+        frame = ttk.Frame(modal, padding=20, style="Panel.TFrame")
+        frame.pack(fill="both", expand=True)
+
+        category_titles = {
+            "EMERGENCY": "🚨 DISPARO DE EMERGENCIA GENERAL",
+            "SIMULACRO": "🟣 DISPARO DE SIMULACRO INSTITUCIONAL",
+            "OPERATIONAL": "🔵 AVISO URGENTE"
+        }
+
+        ttk.Label(
+            frame,
+            text=category_titles.get(category, "DISPARO DE ALERTA"),
+            style="PageTitle.TLabel",
+            foreground=accent_color,
+            font=("JetBrains Mono", 11, "bold")
+        ).pack(anchor="w", pady=(0, 6))
+
+        ttk.Label(
+            frame,
+            text=f"Título: {default_title}\n\n¿Confirma la emisión inmediata a TODA la institución?",
+            style="PageMuted.TLabel",
+            wraplength=440,
+            justify="left"
+        ).pack(anchor="w", pady=(0, 15))
+
+        count_var = tk.IntVar(value=3)
+        lbl_timer = ttk.Label(
+            frame,
+            text="DISPARO AUTOMÁTICO EN 3 SEGUNDOS...",
+            style="PageSection.TLabel",
+            font=("JetBrains Mono", 10, "bold"),
+            foreground=accent_color
+        )
+        lbl_timer.pack(anchor="center", pady=(0, 15))
+
+        cancelled = [False]
+
+        def cancel_panic():
+            cancelled[0] = True
+            modal.destroy()
+
+        def confirm_panic():
+            cancelled[0] = True
+            modal.destroy()
+            self._execute_panic_dispatch(category, default_title, default_msg)
+
+        btn_frame = ttk.Frame(frame, style="Panel.TFrame")
+        btn_frame.pack(fill="x")
+
+        btn_cancel = ttk.Button(btn_frame, text="🛑 CANCELAR DISPARO", style="EmergencyActive.TButton", command=cancel_panic)
+        btn_cancel.pack(side="left", fill="x", expand=True, padx=(0, 5))
+
+        btn_now = ttk.Button(btn_frame, text="⚡ DISPARAR AHORA", style="OperationalActive.TButton", command=confirm_panic)
+        btn_now.pack(side="right", fill="x", expand=True, padx=(5, 0))
+
+        def update_timer():
+            if cancelled[0]:
+                return
+            c = count_var.get()
+            if c <= 1:
+                confirm_panic()
+            else:
+                count_var.set(c - 1)
+                lbl_timer.config(text=f"DISPARO AUTOMÁTICO EN {c - 1} SEGUNDOS...")
+                modal.after(1000, update_timer)
+
+        modal.after(1000, update_timer)
+
+    def _execute_panic_dispatch(self, category: str, default_title: str, default_msg: str) -> None:
+        if category == "EMERGENCY":
+            self.enable_lan_var.set(True)
+            self.enable_fcm_var.set(True)
 
         self.alert_category_var.set(category)
         self.title_var.set(default_title)
@@ -2030,6 +2186,25 @@ class AlertGui:
         self.root.bind_all("<ButtonPress-1>", self._on_global_mouse_press, add="+")
         self.root.bind_all("<ButtonRelease-1>", self._on_global_mouse_release, add="+")
 
+    def _bind_tactical_hotkeys(self) -> None:
+        self.root.bind("<Control-Shift-E>", lambda e: self._show_view("send"))
+        self.root.bind("<Control-Shift-e>", lambda e: self._show_view("send"))
+        self.root.bind("<Control-Shift-S>", lambda e: self._show_view("schedule"))
+        self.root.bind("<Control-Shift-s>", lambda e: self._show_view("schedule"))
+        self.root.bind("<Control-m>", lambda e: self._show_view("maps"))
+        self.root.bind("<Control-M>", lambda e: self._show_view("maps"))
+        self.root.bind("<F5>", lambda e: self._refresh_current_view())
+
+    def _refresh_current_view(self) -> None:
+        if self._current_view == "readings":
+            self._fetch_readings()
+        elif self._current_view == "activity":
+            self._refresh_activity_log()
+        elif self._current_view == "audit":
+            self._refresh_forensic_data()
+        elif self._current_view == "home":
+            self._refresh_operational_dashboard()
+
     def _widget_under_pointer(self, event: tk.Event) -> tk.Widget | None:
         x_root = getattr(event, "x_root", None)
         y_root = getattr(event, "y_root", None)
@@ -2054,6 +2229,29 @@ class AlertGui:
                 return True
             current = getattr(current, "master", None)
         return False
+
+    def _sort_tree_column(self, tree: ttk.Treeview, col: str, reverse: bool = False) -> None:
+        if not hasattr(self, "_tree_sort_states"):
+            self._tree_sort_states = {}
+        self._tree_sort_states[tree] = {"column": col, "reverse": reverse}
+
+        l = [(tree.set(k, col), k) for k in tree.get_children('')]
+        try:
+            l.sort(key=lambda t: float(t[0].replace("%", "").strip()), reverse=reverse)
+        except ValueError:
+            l.sort(key=lambda t: t[0].lower(), reverse=reverse)
+
+        for index, (val, k) in enumerate(l):
+            tree.move(k, '', index)
+
+        tree.heading(col, command=lambda _c=col: self._sort_tree_column(tree, _c, not reverse))
+
+    def _reapply_sort_state(self, tree: ttk.Treeview) -> None:
+        if not hasattr(self, "_tree_sort_states"):
+            return
+        state = self._tree_sort_states.get(tree)
+        if state:
+            self._sort_tree_column(tree, state["column"], state["reverse"])
 
     def _scroll_treeview(self, tree: ttk.Treeview, event: tk.Event) -> None:
         if getattr(event, "num", None) == 4:
@@ -2191,15 +2389,45 @@ class AlertGui:
             row=1, column=2, padx=(2, 0)
         )
 
+        # --- BARRA DE BORRADORES POR AUDIENCIA ---
+        draft_bar = ttk.Frame(frame, padding=6, style="Card.TFrame")
+        draft_bar.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+        ttk.Label(draft_bar, text="📝 Borrador por Tópico:", style="Section.TLabel").pack(side="left", padx=(0, 6))
+
+        self._gui_draft_buttons = {}
+        draft_roles = [
+            ("todos", "🌐 Todos"),
+            ("estudiante", "🎓 Estudiantes"),
+            ("personal", "🏫 Personal"),
+            ("familiar", "👨‍👩‍👧 Familias"),
+        ]
+        for r_key, r_label in draft_roles:
+            btn = ttk.Button(
+                draft_bar,
+                text=r_label,
+                style="Ghost.TButton",
+                command=lambda r=r_key: self._switch_gui_draft_context(r)
+            )
+            btn.pack(side="left", padx=2)
+            self._gui_draft_buttons[r_key] = btn
+
         # --- TÍTULO DE LA ALERTA ---
         title_header = ttk.Frame(frame, style="Toolbar.TFrame")
-        title_header.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        title_header.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(4, 0))
         ttk.Label(title_header, text="Título de la Alerta").pack(side="left")
+
+        ttk.Button(
+            title_header,
+            text="❌ Limpiar Título",
+            style="Ghost.TButton",
+            command=self._clear_title_input,
+        ).pack(side="right", padx=(6, 0))
+
         self.title_count_label = ttk.Label(title_header, text=f"{0}/{TITLE_LIMIT}", style="Muted.TLabel")
         self.title_count_label.pack(side="right")
 
         self.title_entry = ttk.Entry(frame, textvariable=self.title_var)
-        self.title_entry.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        self.title_entry.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(4, 0))
 
         self.use_default_title_check = ttk.Checkbutton(
             frame,
@@ -2207,17 +2435,23 @@ class AlertGui:
             variable=self.use_default_title_var,
             command=self._toggle_title,
         )
-        self.use_default_title_check.grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 10))
+        self.use_default_title_check.grid(row=7, column=0, columnspan=3, sticky="w", pady=(4, 6))
 
         # --- CUERPO DEL MENSAJE ---
         message_header = ttk.Frame(frame, style="Toolbar.TFrame")
-        message_header.grid(row=7, column=0, columnspan=3, sticky="ew")
+        message_header.grid(row=8, column=0, columnspan=3, sticky="ew")
         ttk.Label(message_header, text="Mensaje").pack(side="left")
         ttk.Button(
             message_header,
-            text="Limpiar",
+            text="Limpiar Borrador",
             style="Ghost.TButton",
-            command=self._clear_message,
+            command=self._clear_gui_draft,
+        ).pack(side="right", padx=(4, 0))
+        ttk.Button(
+            message_header,
+            text="⭐ Guardar Plantilla",
+            style="Ghost.TButton",
+            command=self._save_current_draft_as_quick_message,
         ).pack(side="right")
 
         self.message_text = scrolledtext.ScrolledText(
@@ -2244,9 +2478,28 @@ class AlertGui:
         self._limit_hint_label = ttk.Label(frame, text="", style="Muted.TLabel")
         self._limit_hint_label.grid(row=10, column=0, columnspan=3, sticky="w")
 
+        # --- TARJETA DE VISTA PREVIA NOTIFICACIÓN MÓVIL ANDROID ---
+        preview_card = ttk.Frame(frame, padding=10, style="Card.TFrame")
+        preview_card.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        preview_card.columnconfigure(0, weight=1)
+
+        prev_hdr = ttk.Frame(preview_card, style="Card.TFrame")
+        prev_hdr.pack(fill="x")
+        ttk.Label(prev_hdr, text="📱 VISTA PREVIA EN CELULAR ANDROID", style="Muted.TLabel", font=("JetBrains Mono", 8, "bold")).pack(side="left")
+
+        self.preview_body_lbl = ttk.Label(
+            preview_card,
+            text="🚨 Título de la Alerta\nCuerpo de la notificación de ejemplo...",
+            style="Muted.TLabel",
+            wraplength=420,
+            justify="left",
+            font=("Segoe UI", 9, "italic")
+        )
+        self.preview_body_lbl.pack(anchor="w", pady=(4, 0))
+
         # --- OPCIONES AVANZADAS (COLLAPSIBLE / OCULTO POR DEFECTO) ---
         adv_card = ttk.Frame(frame, style="Card.TFrame", padding=6)
-        adv_card.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        adv_card.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(10, 0))
 
         self._adv_open_var = tk.BooleanVar(value=False)
 
@@ -2704,6 +2957,111 @@ class AlertGui:
         send_hint.pack(fill="x")
         self._role_send_controls.append(direct_action_frame)
 
+    def _open_calendar_picker(self, target_var: tk.StringVar, on_select=None) -> None:
+        """
+        Diálogo de calendario visual para seleccionar año, mes y día de forma intuitiva.
+        """
+        dialog = tk.Toplevel(self.root)
+        dialog.title("📅 Seleccionar Fecha")
+        dialog.geometry("340x360")
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        try:
+            curr_dt = datetime.strptime(target_var.get().strip(), "%Y-%m-%d")
+        except Exception:
+            curr_dt = datetime.now()
+
+        view_year = tk.IntVar(value=curr_dt.year)
+        view_month = tk.IntVar(value=curr_dt.month)
+
+        header = ttk.Frame(dialog, padding=10, style="Panel.TFrame")
+        header.pack(fill="x")
+
+        nav_month = ttk.Frame(header)
+        nav_month.pack(fill="x", pady=(0, 4))
+
+        lbl_title = ttk.Label(nav_month, text="", font=self.fonts["section"], anchor="center")
+
+        def _update_calendar_grid():
+            y = view_year.get()
+            m = view_month.get()
+            month_names = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
+            lbl_title.configure(text=f"{month_names[m - 1]} {y}")
+
+            for w in grid_frame.winfo_children():
+                w.destroy()
+
+            days_header = ["Lu", "Ma", "Mi", "Ju", "Vi", "Sá", "Do"]
+            for idx, dname in enumerate(days_header):
+                lbl = ttk.Label(grid_frame, text=dname, font=self.fonts["small_bold"], anchor="center", foreground=self.colors["muted"])
+                lbl.grid(row=0, column=idx, sticky="nsew", pady=(0, 4))
+
+            import calendar
+            cal = calendar.monthcalendar(y, m)
+            today_str = datetime.now().strftime("%Y-%m-%d")
+
+            for r_idx, week in enumerate(cal, start=1):
+                for c_idx, day_num in enumerate(week):
+                    if day_num == 0:
+                        continue
+                    date_str = f"{y:04d}-{m:02d}-{day_num:02d}"
+                    is_today = (date_str == today_str)
+                    is_selected = (date_str == target_var.get().strip())
+
+                    btn_style = "Accent.TButton" if is_selected else ("Ghost.TButton" if is_today else "TButton")
+
+                    def _select_day(ds=date_str):
+                        target_var.set(ds)
+                        dialog.destroy()
+                        if on_select:
+                            on_select()
+
+                    btn = ttk.Button(grid_frame, text=str(day_num), width=3, style=btn_style, command=_select_day)
+                    btn.grid(row=r_idx, column=c_idx, padx=2, pady=2, sticky="nsew")
+
+            for col in range(7):
+                grid_frame.columnconfigure(col, weight=1)
+
+        def _step_month(delta: int):
+            m = view_month.get() + delta
+            y = view_year.get()
+            if m < 1:
+                m = 12; y -= 1
+            elif m > 12:
+                m = 1; y += 1
+            view_month.set(m)
+            view_year.set(y)
+            _update_calendar_grid()
+
+        def _step_year(delta: int):
+            view_year.set(view_year.get() + delta)
+            _update_calendar_grid()
+
+        ttk.Button(nav_month, text="<<", width=3, style="Ghost.TButton", command=lambda: _step_year(-1)).pack(side="left", padx=2)
+        ttk.Button(nav_month, text="<", width=3, style="Ghost.TButton", command=lambda: _step_month(-1)).pack(side="left", padx=2)
+        ttk.Button(nav_month, text=">>", width=3, style="Ghost.TButton", command=lambda: _step_year(1)).pack(side="right", padx=2)
+        ttk.Button(nav_month, text=">", width=3, style="Ghost.TButton", command=lambda: _step_month(1)).pack(side="right", padx=2)
+        lbl_title.pack(side="left", expand=True, fill="x")
+
+        grid_frame = ttk.Frame(dialog, padding=10)
+        grid_frame.pack(fill="both", expand=True)
+
+        footer = ttk.Frame(dialog, padding=8)
+        footer.pack(fill="x", side="bottom")
+
+        def _select_today():
+            target_var.set(datetime.now().strftime("%Y-%m-%d"))
+            dialog.destroy()
+            if on_select:
+                on_select()
+
+        ttk.Button(footer, text="Hoy", style="Accent.TButton", command=_select_today).pack(side="left")
+        ttk.Button(footer, text="Cerrar", style="Ghost.TButton", command=dialog.destroy).pack(side="right")
+
+        _update_calendar_grid()
+
     def _build_readings_dashboard(self, frame: ttk.Frame) -> None:
         """Panel para visualizar lecturas de alertas por fecha"""
         header = ttk.Frame(frame, style="Toolbar.TFrame")
@@ -2718,11 +3076,16 @@ class AlertGui:
         ttk.Label(date_controls, text="Fecha", style="Muted.TLabel").pack(side="left", padx=(0, 4))
         self.readings_date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
         date_entry = ttk.Entry(date_controls, textvariable=self.readings_date_var, width=12)
-        date_entry.pack(side="left", padx=(0, 6))
+        date_entry.pack(side="left", padx=(0, 4))
 
-        ttk.Button(date_controls, text="", width=3, style="Ghost.TButton", command=lambda: self._step_readings_date(-1)).pack(side="left", padx=(0, 4))
+        ttk.Button(date_controls, text="📅", width=3, style="Ghost.TButton", command=lambda: self._open_calendar_picker(self.readings_date_var, on_select=self._refresh_readings_data)).pack(side="left", padx=(0, 6))
+
+        date_entry.bind("<Return>", lambda _e: self._refresh_readings_data())
+        date_entry.bind("<FocusOut>", lambda _e: self._refresh_readings_data())
+
+        ttk.Button(date_controls, text="< Ant.", width=6, style="Ghost.TButton", command=lambda: self._step_readings_date(-1)).pack(side="left", padx=(0, 4))
         ttk.Button(date_controls, text="Hoy", style="Ghost.TButton", command=lambda: [self.readings_date_var.set(datetime.now().strftime("%Y-%m-%d")), self._refresh_readings_data()]).pack(side="left", padx=(0, 4))
-        ttk.Button(date_controls, text="", width=3, style="Ghost.TButton", command=lambda: self._step_readings_date(1)).pack(side="left")
+        ttk.Button(date_controls, text="Sig. >", width=6, style="Ghost.TButton", command=lambda: self._step_readings_date(1)).pack(side="left")
 
         ttk.Button(
             action_controls,
@@ -2745,6 +3108,44 @@ class AlertGui:
 
         header.bind("<Configure>", _reflow_readings_toolbar)
 
+        # --- BARRA TÁCTICA ANCHA DE CONTROL DE ANCHO COMPLETO (MESA DE MANDO) ---
+        status_filter_bar = ttk.Frame(frame, padding=8, style="Card.TFrame")
+        status_filter_bar.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+
+        # 1. Filtros por Estado de Crisis
+        ttk.Label(status_filter_bar, text="🔍 Estado:", style="Section.TLabel").pack(side="left", padx=(0, 4))
+
+        self.readings_status_filter_var = tk.StringVar(value="todos")
+
+        def _set_readings_filter(status_code: str):
+            self.readings_status_filter_var.set(status_code)
+            self._apply_readings_status_filter()
+
+        ttk.Button(status_filter_bar, text="🟢 Estoy bien", style="StatusOk.TButton", command=lambda: _set_readings_filter("1")).pack(side="left", padx=3)
+        ttk.Button(status_filter_bar, text="🟠 Necesito ayuda", style="StatusHelp.TButton", command=lambda: _set_readings_filter("2")).pack(side="left", padx=3)
+        ttk.Button(status_filter_bar, text="🔴 Estoy en riesgo", style="StatusRisk.TButton", command=lambda: _set_readings_filter("3")).pack(side="left", padx=3)
+        ttk.Button(status_filter_bar, text="👥 Todos los lectores", style="StatusAll.TButton", command=lambda: _set_readings_filter("todos")).pack(side="left", padx=3)
+
+        # 2. Filtro por Curso / Año
+        ttk.Label(status_filter_bar, text="🎓 Curso:", style="Section.TLabel").pack(side="left", padx=(12, 4))
+        self.readings_grade_filter_var = tk.StringVar(value="Todos")
+        grade_combo = ttk.Combobox(
+            status_filter_bar,
+            textvariable=self.readings_grade_filter_var,
+            values=["Todos", "1A", "2A", "3A", "4A", "5A", "6A", "7A", "Egresados"],
+            state="readonly",
+            width=10
+        )
+        grade_combo.pack(side="left", padx=(0, 12))
+        grade_combo.bind("<<ComboboxSelected>>", lambda _e: self._apply_readings_status_filter())
+
+        # 3. Buscador en Tiempo Real por Nombre / DNI
+        ttk.Label(status_filter_bar, text="🔎 Buscar:", style="Section.TLabel").pack(side="left", padx=(0, 4))
+        self.readings_search_var = tk.StringVar()
+        search_entry = ttk.Entry(status_filter_bar, textvariable=self.readings_search_var, width=16)
+        search_entry.pack(side="left")
+        self.readings_search_var.trace_add("write", lambda *_: self._apply_readings_status_filter())
+
         self._readings_role_views = {}
         self._readings_alert_label_map = {}
         self._readings_alert_label_by_id = {}
@@ -2752,9 +3153,9 @@ class AlertGui:
         self._readings_alert_label_by_id_by_role = {}
 
         content = ttk.Frame(frame, style="Card.TFrame")
-        content.grid(row=1, column=0, sticky="nsew")
+        content.grid(row=2, column=0, sticky="nsew")
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(1, weight=1)
+        frame.rowconfigure(2, weight=1)
 
         role_defs = [
             {
@@ -2839,15 +3240,21 @@ class AlertGui:
                 justify="left",
             ).grid(row=8, column=0, columnspan=2, sticky="w")
 
-            columns = ("DNI", "Nombre", "Curso", "Hora", "Batería")
+            columns = ("DNI", "Nombre", "Curso", "Hora", "Batería", "Estado")
             tree = ttk.Treeview(card, columns=columns, show="headings", height=8)
-            tree.column("DNI", anchor="center", width=68, minwidth=58, stretch=False)
-            tree.column("Nombre", anchor="w", width=110, minwidth=85, stretch=True)
-            tree.column("Curso", anchor="center", width=45, minwidth=38, stretch=False)
-            tree.column("Hora", anchor="center", width=55, minwidth=48, stretch=False)
-            tree.column("Batería", anchor="center", width=60, minwidth=52, stretch=False)
+            tree.column("DNI", anchor="center", width=58, minwidth=48, stretch=False)
+            tree.column("Nombre", anchor="w", width=95, minwidth=75, stretch=True)
+            tree.column("Curso", anchor="center", width=40, minwidth=32, stretch=False)
+            tree.column("Hora", anchor="center", width=48, minwidth=42, stretch=False)
+            tree.column("Batería", anchor="center", width=52, minwidth=45, stretch=False)
+            tree.column("Estado", anchor="center", width=105, minwidth=85, stretch=False)
             for col_name in columns:
-                tree.heading(col_name, text="Batería" if col_name == "Batería" else col_name)
+                tree.heading(col_name, text=col_name)
+
+            # --- TAGS CROMÁTICOS PARA FILAS COLOREADAS POR ESTADO ---
+            tree.tag_configure("status_ok", background="#142D52", foreground="#F1F5F9")
+            tree.tag_configure("status_help", background="#3A2D1D", foreground="#F59E0B")
+            tree.tag_configure("status_risk", background="#3A1D2A", foreground="#EF4444")
 
             scrollbar = ttk.Scrollbar(card, orient="vertical", command=tree.yview)
             tree.configure(yscroll=scrollbar.set)
@@ -3022,9 +3429,26 @@ class AlertGui:
             if message_id:
                 self._readings_alert_label_by_id[message_id] = label
 
-            targets = [self._normalize_role_key(role) for role in alert.get("targets", []) if role]
-            targets = [role for role in targets if role]
-            if not targets:
+            raw_targets = alert.get("targets", [])
+            if isinstance(raw_targets, str):
+                try:
+                    import json
+                    raw_targets = json.loads(raw_targets)
+                except Exception:
+                    raw_targets = [raw_targets]
+            if not isinstance(raw_targets, (list, tuple)):
+                raw_targets = [raw_targets] if raw_targets else []
+
+            targets = []
+            has_all_targets = False
+            for t in raw_targets:
+                norm = self._normalize_role_key(str(t))
+                if norm == "todos":
+                    has_all_targets = True
+                elif norm and norm not in targets:
+                    targets.append(norm)
+
+            if has_all_targets or not targets:
                 targets = ["estudiante", "personal", "familiar"]
 
             for role in targets:
@@ -3106,11 +3530,15 @@ class AlertGui:
     @staticmethod
     def _normalize_role_key(value: str | None) -> str | None:
         normalized = (value or "").strip().lower()
+        if normalized.startswith("alerts_"):
+            normalized = normalized[7:]
         aliases = {
             "estudiante": "estudiante",
             "estudiantes": "estudiante",
             "alumno": "estudiante",
             "alumnos": "estudiante",
+            "student": "estudiante",
+            "students": "estudiante",
             "personal": "personal",
             "staff": "personal",
             "docente": "personal",
@@ -3118,6 +3546,13 @@ class AlertGui:
             "familiar": "familiar",
             "familia": "familiar",
             "familias": "familiar",
+            "family": "familiar",
+            "families": "familiar",
+            "tutor": "familiar",
+            "tutores": "familiar",
+            "todos": "todos",
+            "all": "todos",
+            "*": "todos",
         }
         return aliases.get(normalized)
 
@@ -3156,6 +3591,10 @@ class AlertGui:
         self._user_totals_cache_at = now_ts
         return dict(counts)
 
+    def _apply_readings_status_filter(self) -> None:
+        for role_key in ("estudiante", "personal", "familiar"):
+            self._update_role_readings(role_key)
+
     def _update_role_readings(self, role_key: str) -> None:
         view = self._readings_role_views.get(role_key)
         if not view:
@@ -3184,12 +3623,35 @@ class AlertGui:
         view["body_var"].set(alert.get("body", "-"))
 
         readers = []
+        status_filter = getattr(self, "readings_status_filter_var", None) and self.readings_status_filter_var.get()
+        grade_filter = getattr(self, "readings_grade_filter_var", None) and self.readings_grade_filter_var.get()
+        search_query = getattr(self, "readings_search_var", None) and self.readings_search_var.get().strip().lower()
+
         for user in alert.get("users", []):
             role = self._normalize_role_key(user.get("role"))
             if role != role_key:
                 continue
             if not user.get("read_at"):
                 continue
+
+            # Filtro Mesa de Mando por código de status (1: OK, 2: Auxilio, 3: Riesgo)
+            if status_filter and status_filter != "todos":
+                st_code = str(user.get("status_code", 1))
+                if st_code != status_filter:
+                    continue
+
+            # Filtro por Curso/Año
+            if grade_filter and grade_filter != "Todos":
+                u_grade = str(user.get("grade") or "").strip()
+                if u_grade.lower() != grade_filter.lower():
+                    continue
+
+            # Buscador por DNI o Nombre
+            if search_query:
+                haystack = f"{user.get('dni','')} {user.get('first_name','')} {user.get('last_name','')} {user.get('name','')}".lower()
+                if search_query not in haystack:
+                    continue
+
             readers.append(user)
 
         readers.sort(key=lambda u: u.get("read_at") or "")
@@ -3208,7 +3670,20 @@ class AlertGui:
             bat_val = user.get("battery")
             bat_str = f"{bat_val}% " if (bat_val is not None and bat_val != "") else "-"
 
-            tree.insert("", "end", values=(dni, name, grade, hora, bat_str))
+            st_code = str(user.get("status_code", 1))
+            if st_code == "2":
+                st_txt = "🟠 NECESITO AYUDA"
+                tag_name = "status_help"
+            elif st_code == "3":
+                st_txt = "🔴 ESTOY EN RIESGO"
+                tag_name = "status_risk"
+            else:
+                st_txt = "🟢 ESTOY BIEN"
+                tag_name = "status_ok"
+
+            tree.insert("", "end", values=(dni, name, grade, hora, bat_str, st_txt), tags=(tag_name,))
+
+            tree.insert("", "end", values=(dni, name, grade, hora, bat_str, st_txt))
 
         total_users = self._readings_role_totals.get(role_key, 0)
         count_var = view.get("count_var")
@@ -3227,7 +3702,23 @@ class AlertGui:
             percentage.set(f"{value}%")
 
     def _build_log(self, frame: ttk.Frame) -> None:
-        ttk.Label(frame, text="Actividad reciente", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        hdr = ttk.Frame(frame, style="Toolbar.TFrame")
+        hdr.grid(row=0, column=0, sticky="ew")
+        ttk.Label(hdr, text="Actividad reciente", style="Section.TLabel").pack(side="left")
+
+        log_filter_bar = ttk.Frame(hdr, style="Toolbar.TFrame")
+        log_filter_bar.pack(side="right")
+
+        self.log_filter_var = tk.StringVar(value="todos")
+
+        def _set_log_filter(level: str):
+            self.log_filter_var.set(level)
+
+        ttk.Button(log_filter_bar, text="🔴 Errores", style="Ghost.TButton", command=lambda: _set_log_filter("error")).pack(side="left", padx=2)
+        ttk.Button(log_filter_bar, text="🟠 Advertencias", style="Ghost.TButton", command=lambda: _set_log_filter("warning")).pack(side="left", padx=2)
+        ttk.Button(log_filter_bar, text="🔵 Info", style="Ghost.TButton", command=lambda: _set_log_filter("info")).pack(side="left", padx=2)
+        ttk.Button(log_filter_bar, text="📋 Todos", style="Ghost.TButton", command=lambda: _set_log_filter("todos")).pack(side="left", padx=2)
+
         self.log_text = scrolledtext.ScrolledText(
             frame,
             height=8,
@@ -3312,6 +3803,15 @@ class AlertGui:
         action_frame = ttk.Frame(left_card, style="Toolbar.TFrame")
         action_frame.pack(fill="x", pady=(0, 8))
 
+        dispatch_now_btn = ttk.Button(
+            action_frame,
+            text="⚡ Despachar Ahora",
+            style="Accent.TButton",
+            command=self._guard_action(self._dispatch_selected_schedule_now),
+        )
+        dispatch_now_btn.pack(side="left", padx=(0, 6))
+        self._register_action_button(dispatch_now_btn)
+
         cancel_selected = ttk.Button(
             action_frame,
             text="Cancelar Seleccionado",
@@ -3330,6 +3830,14 @@ class AlertGui:
         cancel_all.pack(side="left", padx=(6, 0))
         self._register_action_button(cancel_all)
 
+        purge_old = ttk.Button(
+            action_frame,
+            text="🧹 Purgar Finalizadas Antiguas",
+            style="Ghost.TButton",
+            command=self._guard_action(self._purge_old_schedules_dialog),
+        )
+        purge_old.pack(side="left", padx=(6, 0))
+
         tree_frame = ttk.Frame(left_card, style="Panel.TFrame")
         tree_frame.pack(fill="both", expand=True)
         tree_frame.rowconfigure(0, weight=1)
@@ -3337,9 +3845,16 @@ class AlertGui:
 
         columns = ("origin", "id", "status", "send_at", "cloud_mode", "targets", "title")
         tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=12)
-        tree.heading("origin", text="Origen")
-        tree.heading("id", text="ID")
-        tree.heading("status", text="Estado")
+        for col, text in [
+            ("origin", "Origen ⇅"),
+            ("id", "ID ⇅"),
+            ("status", "Estado ⇅"),
+            ("send_at", "Fecha/Hora ⇅"),
+            ("cloud_mode", "Despacho ⇅"),
+            ("targets", "Destinos ⇅"),
+            ("title", "Título ⇅")
+        ]:
+            tree.heading(col, text=text, command=lambda _c=col, _t=tree: self._sort_tree_column(_t, _c, False))
         tree.heading("send_at", text="Fecha/Hora")
         tree.heading("cloud_mode", text="Despacho")
         tree.heading("targets", text="Destinos")
@@ -3708,11 +4223,7 @@ class AlertGui:
         return base
 
     def _title_with_channel(self, title: str, channel: str) -> str:
-        tag = f"({channel})"
-        base = title.strip() if title else "Alerta Escolar"
-        if tag not in base:
-            base = f"{base} {tag}".strip()
-        return base
+        return title.strip() if title else "Alerta Escolar"
 
     def _set_message_text(self, value: str) -> None:
         if getattr(self, "message_text", None) is None:
@@ -3729,10 +4240,6 @@ class AlertGui:
     def _current_payload(self) -> tuple[str, str]:
         title = self._resolve_title_for_payload()
         message = self._get_message_text()
-        if self.enable_fcm_var.get():
-            title = self._title_with_channel(title, "FCM")
-        elif self.enable_lan_var.get():
-            title = self._title_with_channel(title, "LAN")
         return title, message
 
     def _payload_size(self, title: str, message: str) -> tuple[int, int]:
@@ -3779,6 +4286,13 @@ class AlertGui:
         )
         color = self.colors["warning"] if used_chars >= MESSAGE_BODY_LIMIT else self.colors["muted"]
         label.configure(foreground=color, text=text)
+
+        if hasattr(self, "preview_body_lbl") and self.preview_body_lbl:
+            t_str = title.strip() or "Alerta General"
+            m_str = message.strip() or "Contenido de la notificación..."
+            if len(m_str) > 110:
+                m_str = m_str[:110] + "..."
+            self.preview_body_lbl.configure(text=f"🚨 {t_str}\n{m_str}")
 
     def _is_text_custom_edited(self) -> bool:
         current_title = self.title_var.get().strip()
@@ -3838,10 +4352,10 @@ class AlertGui:
         self.config.quick_messages[cat] = sanitized
 
         target_groups = [
-            ("TODOS", "  TODOS ", ""),
-            ("PERSONAL", "  PERSONAL ", ""),
-            ("ESTUDIANTES", "  ESTUDIANTES ", ""),
-            ("FAMILIA", "  FAMILIAS ", ""),
+            ("TODOS", "━━━ TODOS ━━━", ""),
+            ("PERSONAL", "━━━ PERSONAL ━━━", ""),
+            ("ESTUDIANTES", "━━━ ESTUDIANTES ━━━", ""),
+            ("FAMILIA", "━━━ FAMILIAS ━━━", ""),
         ]
 
         combobox_values = []
@@ -3871,7 +4385,7 @@ class AlertGui:
             test_qm = load_test_quick_messages(Path(self.config_path).parent / "test_quick_messages.json")
             test_msgs = test_qm.get(cat, [])
             if test_msgs:
-                combobox_values.append("  PLANTILLAS DE PRUEBA / ENSAYO ")
+                combobox_values.append("━━━ PLANTILLAS DE PRUEBA ━━━")
                 for tm in test_msgs:
                     formatted_item = f"    [{tm.get('target', 'TODOS')}] {tm.get('title', '')}"
                     combobox_values.append(formatted_item)
@@ -3890,31 +4404,44 @@ class AlertGui:
         msgs = self.config.quick_messages.get(cat, [])
         selected_raw = self.quick_message_var.get()
 
-        if selected_raw.startswith("") or "" in selected_raw or "sin plantillas" in selected_raw:
-            messagebox.showwarning("Selección Requerida", "Seleccione una plantilla válida para marcarla como predeterminada.")
+        if not selected_raw or selected_raw.startswith("━━━") or "sin plantillas" in selected_raw:
+            messagebox.showwarning("Selección Requerida", "Seleccione una plantilla válida de la lista para marcarla como predeterminada.", parent=self.root)
             return
-
-        target_msg = getattr(self, "_item_template_map", {}).get(selected_raw)
         if not target_msg:
-            clean_title = selected_raw.replace(" ", "").replace("• ", "").strip()
+            clean_title = selected_raw.strip().lstrip("1234567890. ").strip()
             for m in msgs:
-                if m.get("title", "").strip() == clean_title:
+                if m.get("title", "").strip() == clean_title or clean_title in m.get("title", ""):
                     target_msg = m
                     break
 
-        if not target_msg or target_msg not in msgs:
-            messagebox.showwarning("Selección Requerida", "Seleccione un mensaje rápido oficial válido de la lista para predeterminado.")
+        if not target_msg:
+            messagebox.showwarning("Selección Requerida", "Seleccione un mensaje rápido oficial válido de la lista para marcarlo como predeterminado.", parent=self.root)
             return
 
-        target_idx = msgs.index(target_msg)
+        target_idx = None
+        for idx, m in enumerate(msgs):
+            if m.get("title") == target_msg.get("title") and m.get("body") == target_msg.get("body"):
+                target_idx = idx
+                break
+
+        if target_idx is None:
+            messagebox.showwarning("Selección Requerida", "No se encontró la plantilla en la lista oficial de esta categoría.", parent=self.root)
+            return
 
         if target_idx == 0:
-            messagebox.showinfo("Predeterminado", f"El mensaje '{target_msg.get('title')}' ya es el predeterminado para acceso rápido en {cat}.")
+            messagebox.showinfo("Predeterminado", f"El mensaje '{target_msg.get('title')}' ya es el predeterminado para acceso rápido en {cat}.", parent=self.root)
             return
 
         default_msg = msgs.pop(target_idx)
         msgs.insert(0, default_msg)
         self.config.quick_messages[cat] = msgs
+
+        try:
+            save_config(self.config, Path(self.config_path))
+            self._refresh_quick_messages_combo()
+            messagebox.showinfo("Predeterminado Guardado", f"⭐ La plantilla [{default_msg.get('title')}] fue marcada como PREDETERMINADA (#1) para {cat} y configurada en los accesos rápidos de la Portada.", parent=self.root)
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo guardar la plantilla predeterminada: {e}", parent=self.root)
 
         self._save_config()
         self._refresh_quick_messages_combo()
@@ -4203,250 +4730,278 @@ class AlertGui:
     def _open_fcm_topic_cleaner_dialog(self) -> None:
         dialog = tk.Toplevel(self.root)
         dialog.configure(background=self.colors["bg"])
-        dialog.title("Depurador Masivo de Tópicos FCM - Ángel Guardián")
-        dialog.geometry("740x560")
+        dialog.title("Purga y Mantenimiento de Tokens FCM Inactivos")
+        dialog.geometry("640x460")
         dialog.transient(self.root)
         dialog.grab_set()
 
         header = ttk.Frame(dialog, padding=16)
         header.pack(fill="x")
-        ttk.Label(header, text="Depurador Masivo de Tópicos y Suscripciones FCM", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(header, text="🧹 Purga de Dispositivos y Tokens Obsoletos", style="Section.TLabel").pack(anchor="w")
         ttk.Label(
             header,
-            text="Desuscribe en masa a grupos de usuarios de canales erróneos o antiguos (ej: remover 'alerts_estudiante' a un Familiar), asegurando su canal oficial por rol.",
+            text="Permite limpiar dispositivos con tokens FCM inválidos, vacíos o sin actividad prolongada. (Nota: Si un usuario vuelve a abrir la app, su celular se auto-registra de inmediato sin perder datos).",
             style="Muted.TLabel",
-            wraplength=700,
+            wraplength=600,
             justify="left"
         ).pack(anchor="w", pady=(2, 0))
 
         content = ttk.Frame(dialog, padding=(16, 0, 16, 16))
         content.pack(fill="both", expand=True)
 
-        card_group = ttk.Frame(content, padding=12, style="Panel.TFrame")
-        card_group.pack(fill="x", pady=(0, 10))
+        card_opts = ttk.Frame(content, padding=12, style="Panel.TFrame")
+        card_opts.pack(fill="x", pady=(0, 10))
 
-        ttk.Label(card_group, text="1. Seleccione el Grupo Target de Usuarios:", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
+        purge_empty_var = tk.BooleanVar(value=True)
+        purge_stale_var = tk.BooleanVar(value=True)
 
-        target_mode_var = tk.StringVar(value="familiar")
+        chk_empty = ttk.Checkbutton(card_opts, text="Eliminar dispositivos sin token FCM o con token inválido", variable=purge_empty_var)
+        chk_empty.pack(anchor="w", pady=4)
 
-        r_fam = ttk.Radiobutton(card_group, text="Todas las Familias (alerts_familiar)", value="familiar", variable=target_mode_var)
-        r_fam.pack(anchor="w", pady=2)
+        box_stale = ttk.Frame(card_opts)
+        box_stale.pack(fill="x", pady=4)
+        chk_stale = ttk.Checkbutton(box_stale, text="Eliminar dispositivos sin actividad por más de:", variable=purge_stale_var)
+        chk_stale.pack(side="left")
 
-        r_staff = ttk.Radiobutton(card_group, text="Todo el Personal / Docentes (alerts_personal)", value="personal", variable=target_mode_var)
-        r_staff.pack(anchor="w", pady=2)
+        days_var = tk.StringVar(value="180 Días (6 Meses)")
+        days_combo = ttk.Combobox(
+            box_stale,
+            textvariable=days_var,
+            values=["60 Días (2 Meses)", "90 Días (3 Meses)", "180 Días (6 Meses)", "365 Días (1 Año)"],
+            state="readonly",
+            width=20
+        )
+        days_combo.pack(side="left", padx=(8, 0))
 
-        r_est = ttk.Radiobutton(card_group, text="Todos los Estudiantes (alerts_estudiante)", value="estudiante", variable=target_mode_var)
-        r_est.pack(anchor="w", pady=2)
+        status_lbl_var = tk.StringVar(value="Listo para iniciar purga de mantenimiento.")
+        ttk.Label(content, textvariable=status_lbl_var, font=self.fonts["body_bold"], foreground=self.colors["accent"]).pack(anchor="w", pady=(8, 8))
 
-        r_all = ttk.Radiobutton(card_group, text="TODOS LOS DISPOSITIVOS ACTIVOS", value="all", variable=target_mode_var)
-        r_all.pack(anchor="w", pady=2)
-
-        card_topics = ttk.Frame(content, padding=12, style="Panel.TFrame")
-        card_topics.pack(fill="x", pady=(0, 10))
-
-        ttk.Label(card_topics, text="2. Configuración de Canales FCM:", style="Section.TLabel").pack(anchor="w", pady=(0, 6))
-
-        box_keep = ttk.Frame(card_topics)
-        box_keep.pack(fill="x", pady=(0, 8))
-        ttk.Label(box_keep, text="Canal Oficial a Conservar:", style="Muted.TLabel").pack(side="left", padx=(0, 8))
-        keep_topic_var = tk.StringVar(value="alerts_familiar")
-        keep_combo = ttk.Combobox(box_keep, textvariable=keep_topic_var, values=["alerts_familiar", "alerts_personal", "alerts_estudiante"], width=22)
-        keep_combo.pack(side="left")
-
-        ttk.Label(card_topics, text="Marque los Canales Erróneos/Antiguos a DESUSCRIBIR:", style="Muted.TLabel").pack(anchor="w", pady=(4, 4))
-
-        remove_est_var = tk.BooleanVar(value=True)
-        remove_ests_var = tk.BooleanVar(value=True)
-        remove_staff_var = tk.BooleanVar(value=False)
-        remove_fam_var = tk.BooleanVar(value=False)
-
-        chk_est = ttk.Checkbutton(card_topics, text="alerts_estudiante (Estudiantes singular)", variable=remove_est_var)
-        chk_est.pack(anchor="w")
-
-        chk_ests = ttk.Checkbutton(card_topics, text="alerts_estudiantes (Estudiantes plural antiguo)", variable=remove_ests_var)
-        chk_ests.pack(anchor="w")
-
-        chk_staff = ttk.Checkbutton(card_topics, text="alerts_personal (Personal / Docentes)", variable=remove_staff_var)
-        chk_staff.pack(anchor="w")
-
-        chk_fam = ttk.Checkbutton(card_topics, text="alerts_familia / alerts_familiar (Familias)", variable=remove_fam_var)
-        chk_fam.pack(anchor="w")
-
-        def _on_target_change(*_args):
-            mode = target_mode_var.get()
-            if mode == "familiar":
-                keep_topic_var.set("alerts_familiar")
-                remove_est_var.set(True)
-                remove_ests_var.set(True)
-                remove_staff_var.set(True)
-                remove_fam_var.set(False)
-            elif mode == "personal":
-                keep_topic_var.set("alerts_personal")
-                remove_est_var.set(True)
-                remove_ests_var.set(True)
-                remove_staff_var.set(False)
-                remove_fam_var.set(False)
-            elif mode == "estudiante":
-                keep_topic_var.set("alerts_estudiante")
-                remove_est_var.set(False)
-                remove_ests_var.set(True)
-                remove_staff_var.set(True)
-                remove_fam_var.set(True)
-
-        target_mode_var.trace_add("write", _on_target_change)
-        _on_target_change()
-
-        status_lbl_var = tk.StringVar(value="Listo para iniciar depuración.")
-        ttk.Label(content, textvariable=status_lbl_var, font=self.fonts["body_bold"], foreground=self.colors["accent"]).pack(anchor="w", pady=(4, 8))
-
-        def _execute_cleanup():
-            mode = target_mode_var.get()
-            to_remove = []
-            if remove_est_var.get(): to_remove.append("alerts_estudiante")
-            if remove_ests_var.get(): to_remove.append("alerts_estudiantes")
-            if remove_staff_var.get(): to_remove.append("alerts_personal")
-            if remove_fam_var.get():
-                to_remove.append("alerts_familia")
-                to_remove.append("alerts_familiar")
-
-            topic_keep = keep_topic_var.get().strip()
-
+        def _execute_purge():
             confirm = messagebox.askyesno(
-                "Confirmar Depuración Masiva FCM",
-                f"¿Está seguro de iniciar la limpieza de canales para el grupo [{mode.upper()}]?\n\n"
-                f"Canales a desuscribir: {', '.join(to_remove) if to_remove else 'Ninguno'}\n"
-                f"Canal a conservar: [{topic_keep}]\n\n"
-                f"Esta acción enviará órdenes de desuscripción a los servidores de Google Firebase.",
+                "Confirmar Purga de Tokens",
+                "¿Está seguro de iniciar la limpieza de dispositivos obsoletos en la base de datos?",
                 parent=dialog
             )
             if not confirm:
                 return
 
-            status_lbl_var.set("Obteniendo tokens de dispositivos de la base de datos...")
+            status_lbl_var.set("Analizando base de datos local y ejecutando purga...")
             dialog.update()
 
-            tokens = []
+            selected_str = days_var.get()
+            days_count = 180
+            if "60" in selected_str: days_count = 60
+            elif "90" in selected_str: days_count = 90
+            elif "365" in selected_str: days_count = 365
+
+            deleted_count = 0
             db_engine = None
             try:
                 from sqlalchemy import create_engine
                 from sqlalchemy.orm import Session
-
                 from app import models
+                from datetime import datetime, timedelta, timezone
 
                 db_engine = create_engine(self.config.database_url, pool_pre_ping=True)
                 with Session(db_engine) as db_session:
-                    query = db_session.query(models.Device.fcm_token).filter(
-                        models.Device.fcm_token.isnot(None)
-                    )
-                    if mode != "all":
-                        query = query.join(
-                            models.User, models.User.id == models.Device.user_id
-                        ).filter(models.User.role == mode)
-                    tokens = [
-                        row[0]
-                        for row in query.all()
-                        if row[0] and len(row[0]) > 20
-                    ]
+                    query = db_session.query(models.Device)
+                    to_delete_ids = []
+                    now = datetime.now(timezone.utc)
+                    cutoff_date = now - timedelta(days=days_count)
+
+                    for dev in query.all():
+                        is_empty = purge_empty_var.get() and (not dev.fcm_token or len(dev.fcm_token.strip()) < 20)
+                        is_stale = False
+                        if purge_stale_var.get() and dev.updated_at:
+                            try:
+                                dev_dt = dev.updated_at if dev.updated_at.tzinfo else dev.updated_at.replace(tzinfo=timezone.utc)
+                                if dev_dt < cutoff_date:
+                                    is_stale = True
+                            except Exception:
+                                pass
+
+                        if is_empty or is_stale:
+                            to_delete_ids.append(dev.id)
+
+                    if to_delete_ids:
+                        deleted_count = db_session.query(models.Device).filter(models.Device.id.in_(to_delete_ids)).delete(synchronize_session=False)
+                        db_session.commit()
+
             except Exception as e:
-                logging.warning("Error leyendo tokens locales: %s", e)
-                messagebox.showerror(
-                    "Error de base de datos",
-                    f"No se pudieron consultar los dispositivos ({type(e).__name__}).",
-                    parent=dialog,
-                )
-                status_lbl_var.set("No se pudo consultar la base de datos.")
+                logger.warning("Error en purga de dispositivos: %s", e)
+                messagebox.showerror("Error de Base de Datos", f"No se pudo completar la purga: {e}", parent=dialog)
+                status_lbl_var.set("Error al purgar la base de datos.")
                 return
             finally:
                 if db_engine is not None:
                     db_engine.dispose()
 
-            tokens = list(set(tokens))
-            if not tokens:
-                messagebox.showwarning("Sin Dispositivos", f"No se encontraron tokens FCM registrados para el grupo [{mode.upper()}].", parent=dialog)
-                status_lbl_var.set("Sin dispositivos encontrados.")
-                return
+            msg = f"Purga de mantenimiento finalizada:\n\nRegistros de dispositivos obsoletos eliminados: {deleted_count}"
+            status_lbl_var.set(f"Purga completada: {deleted_count} dispositivos eliminados.")
+            messagebox.showinfo("Purga Completada", msg, parent=dialog)
 
-            status_lbl_var.set(f"Enviando orden de depuración para {len(tokens)} dispositivos a Google Firebase...")
-            dialog.update()
-
-            from app.services.fcm import FcmSender
-            creds_path = self.config.firebase_credentials_path
-            try:
-                res = FcmSender.cleanup_user_topics(
-                    creds_path,
-                    tokens,
-                    to_remove,
-                    topic_keep,
-                )
-            except Exception as e:
-                logger.exception("Falló la depuración masiva de canales FCM.")
-                status_lbl_var.set("La operación FCM no pudo completarse.")
-                messagebox.showerror(
-                    "Error de depuración FCM",
-                    f"La operación no pudo completarse ({type(e).__name__}).",
-                    parent=dialog,
-                )
-                return
-
-            unsub = res.get("unsubscribed", 0)
-            sub = res.get("subscribed", 0)
-            failed = res.get("failed", 0)
-            detail = res.get("detail")
-            succeeded = res.get("success", failed == 0)
-
-            msg_res = f"Depuración masiva finalizada:\n\n" \
-                      f"Dispositivos procesados: {len(tokens)}\n" \
-                      f"Desuscripciones de canales intrusos: {unsub}\n" \
-                      f"Suscripciones al canal oficial [{topic_keep}]: {sub}\n" \
-                      f"Operaciones con error: {failed}"
-            if detail:
-                msg_res += f"\n\nDetalle: {detail}"
-
-            if not succeeded or failed:
-                if detail and not failed:
-                    status_lbl_var.set(f"No se completó: {detail}.")
-                else:
-                    status_lbl_var.set(
-                        f"Finalizado parcialmente: {failed} operaciones con error."
-                    )
-                messagebox.showwarning(
-                    "Depuración incompleta",
-                    msg_res,
-                    parent=dialog,
-                )
-            else:
-                status_lbl_var.set(
-                    f"Completado: {unsub} desuscripciones, {sub} suscripciones."
-                )
-                messagebox.showinfo("Depuración Completada", msg_res, parent=dialog)
-
-        btn_run = ttk.Button(content, text="EJECUTAR DEPURACIÓN MASIVA DE CANALES", style="Accent.TButton", command=_execute_cleanup)
+        btn_run = ttk.Button(content, text="🧹 EJECUTAR PURGA DE DISPOSITIVOS INACTIVOS", style="Accent.TButton", command=_execute_purge)
         btn_run.pack(fill="x", ipady=8)
 
         footer_frame = ttk.Frame(dialog, padding=12)
         footer_frame.pack(fill="x", side="bottom")
         ttk.Button(footer_frame, text="Cerrar", command=dialog.destroy).pack(side="right")
 
+    def _open_family_link_dialog(self, family_user_id: int | None = None) -> None:
+        """
+        Diálogo de gestión de vinculación entre un usuario Familiar (Tutor) y sus estudiantes a cargo (Hijos).
+        """
+        dialog = tk.Toplevel(self.root)
+        dialog.title("👨‍👩‍👧 Vinculación de Estudiantes a Cargo - Ángel Guardián")
+        dialog.geometry("680x520")
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        header = ttk.Frame(dialog, padding=16)
+        header.pack(fill="x")
+        ttk.Label(header, text="👨‍👩‍👧 Asociación de Hijos a Cargo (Familiar)", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(
+            header,
+            text="Vincule a este Padre/Madre/Tutor con sus estudiantes activos (vía DNI o UID). Si un familiar no conserva ningún hijo activo en la escuela, se marcará automáticamente en naranja.",
+            style="Muted.TLabel",
+            wraplength=640,
+            justify="left"
+        ).pack(anchor="w", pady=(2, 0))
+
+        content = ttk.Frame(dialog, padding=(16, 0, 16, 16))
+        content.pack(fill="both", expand=True)
+
+        box_fam = ttk.Frame(content, padding=10, style="Panel.TFrame")
+        box_fam.pack(fill="x", pady=(0, 10))
+
+        ttk.Label(box_fam, text="1. Seleccione el Usuario Familiar (Tutor):", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
+
+        fam_var = tk.StringVar()
+        fam_combo = ttk.Combobox(box_fam, textvariable=fam_var, width=50, state="readonly")
+        fam_combo.pack(fill="x", pady=(0, 4))
+
+        db_session = SessionLocal()
+        families = db_session.query(models.User).filter(models.User.role == "familiar").order_by(models.User.name).all()
+        fam_map = {}
+        fam_list = []
+        for f in families:
+            label = f"{f.name} (DNI: {f.dni or 'S/D'} | UID: {f.uid or 'S/U'})"
+            fam_map[label] = f.id
+            fam_list.append(label)
+        fam_combo['values'] = fam_list
+
+        box_students = ttk.Frame(content, padding=10, style="Panel.TFrame")
+        box_students.pack(fill="both", expand=True, pady=(0, 10))
+
+        ttk.Label(box_students, text="2. Estudiantes Vincular / Desvincular:", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
+
+        input_frame = ttk.Frame(box_students)
+        input_frame.pack(fill="x", pady=(0, 6))
+
+        ttk.Label(input_frame, text="DNI o UID del Estudiante:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        student_input_var = tk.StringVar()
+        entry_stud = ttk.Entry(input_frame, textvariable=student_input_var, width=24)
+        entry_stud.pack(side="left", padx=(0, 6))
+
+        tree_st = ttk.Treeview(box_students, columns=("id", "dni", "name", "grade", "status"), show="headings", height=6)
+        tree_st.heading("id", text="ID")
+        tree_st.heading("dni", text="DNI")
+        tree_st.heading("name", text="Estudiante (Hijo)")
+        tree_st.heading("grade", text="Curso")
+        tree_st.heading("status", text="Estado")
+        tree_st.column("id", width=40, anchor="center")
+        tree_st.column("dni", width=90, anchor="center")
+        tree_st.column("name", width=220, anchor="w")
+        tree_st.column("grade", width=70, anchor="center")
+        tree_st.column("status", width=90, anchor="center")
+        tree_st.pack(fill="both", expand=True, pady=(4, 6))
+
+        def _refresh_linked_students(*_args):
+            for r in tree_st.get_children():
+                tree_st.delete(r)
+            sel_label = fam_var.get()
+            fam_id = fam_map.get(sel_label)
+            if not fam_id:
+                return
+            linked = crud.get_family_students(db_session, fam_id)
+            for s in linked:
+                st_text = "🟢 ACTIVO" if s.active else "⚠️ INACTIVO"
+                tree_st.insert("", "end", values=(s.id, s.dni or "-", s.name, s.initial_grade or "-", st_text))
+
+        fam_combo.bind("<<ComboboxSelected>>", _refresh_linked_students)
+
+        if family_user_id:
+            for lbl, fid in fam_map.items():
+                if fid == family_user_id:
+                    fam_var.set(lbl)
+                    _refresh_linked_students()
+                    break
+
+        def _add_student_link():
+            sel_label = fam_var.get()
+            fam_id = fam_map.get(sel_label)
+            if not fam_id:
+                messagebox.showwarning("Selección Requerida", "Selecciona primero un usuario Familiar.", parent=dialog)
+                return
+            val = student_input_var.get().strip()
+            if not val:
+                messagebox.showwarning("DNI / UID Requerido", "Ingresa el DNI o UID del estudiante a asociar.", parent=dialog)
+                return
+            res = crud.link_family_student_by_identifiers(db_session, fam_id, [val])
+            if res:
+                student_input_var.set("")
+                _refresh_linked_students()
+                messagebox.showinfo("Vínculo Agregado", "✅ Estudiante vinculado correctamente al familiar.", parent=dialog)
+            else:
+                messagebox.showerror("No Encontrado", f"No se encontró ningún estudiante activo con DNI/UID [{val}].", parent=dialog)
+
+        def _remove_student_link():
+            sel_tree = tree_st.selection()
+            if not sel_tree:
+                messagebox.showwarning("Selección Requerida", "Selecciona un estudiante de la lista para desvincular.", parent=dialog)
+                return
+            item_vals = tree_st.item(sel_tree[0], "values")
+            st_id = int(item_vals[0])
+            fam_id = fam_map.get(fam_var.get())
+            if not fam_id: return
+
+            db_session.query(models.FamilyStudentLink).filter(
+                models.FamilyStudentLink.family_user_id == fam_id,
+                models.FamilyStudentLink.student_user_id == st_id
+            ).delete(synchronize_session=False)
+            db_session.commit()
+            _refresh_linked_students()
+            messagebox.showinfo("Desvinculado", "✅ Estudiante desvinculado del familiar.", parent=dialog)
+
+        btn_add = ttk.Button(input_frame, text="➕ Asociar Hijo", style="Accent.TButton", command=_add_student_link)
+        btn_add.pack(side="left", padx=(0, 6))
+
+        btn_del = ttk.Button(box_students, text="🗑️ Desvincular Seleccionado", style="Ghost.TButton", command=_remove_student_link)
+        btn_del.pack(anchor="e")
+
+        def _on_close():
+            db_session.close()
+            dialog.destroy()
+
+        dialog.protocol("WM_DELETE_WINDOW", _on_close)
+
     def _apply_quick_message(self) -> None:
         cat = self._get_current_category_key()
         msgs = self.config.quick_messages.get(cat, [])
         selected_raw = self.quick_message_var.get()
 
-        if selected_raw.startswith("") or "" in selected_raw or "sin plantillas" in selected_raw:
+        if not selected_raw or selected_raw.startswith("━━━") or "sin plantillas" in selected_raw:
             if hasattr(self, "_last_selected_qm_display") and self._last_selected_qm_display:
                 self.quick_message_var.set(self._last_selected_qm_display)
             return
 
         target_msg = getattr(self, "_item_template_map", {}).get(selected_raw)
         if not target_msg:
-            clean_title = selected_raw.replace(" ", "").replace("• ", "").strip()
+            clean_title = selected_raw.strip().lstrip("1234567890. ").strip()
             for m in msgs:
                 if m.get("title", "").strip() in clean_title or clean_title in m.get("title", ""):
                     target_msg = m
                     break
-
-        if not target_msg and msgs:
-            target_msg = msgs[0]
 
         if target_msg:
             self._last_selected_qm_display = selected_raw
@@ -4457,6 +5012,7 @@ class AlertGui:
             self._set_message_text((target_msg.get("body") or "")[:500])
             self._last_message = (target_msg.get("body") or "")[:500]
             self._update_payload_bytes()
+            self._save_current_gui_draft()
 
     def _show_quick_message_dialog(self, dialog_title: str, initial_title: str, initial_body: str, initial_target: str, on_save_cb) -> None:
         dialog = tk.Toplevel(self.root)
@@ -5466,6 +6022,9 @@ class AlertGui:
             if raw_status == "scheduled":
                 future_items.append(schedule)
 
+        for tree in trees:
+            self._reapply_sort_state(tree)
+
         for tree, selected_keys in selections:
             for item_id in tree.get_children():
                 values = tree.item(item_id, "values")
@@ -5610,7 +6169,10 @@ class AlertGui:
             method="GET",
         )
         with urlopen(request, timeout=10) as response:
-            result = json.loads(response.read().decode("utf-8"))
+            text = response.read().decode("utf-8").lstrip("\ufeff \t\r\n").strip()
+            if not text or not (text.startswith("{") or text.startswith("[")):
+                return []
+            result = json.loads(text)
 
         if not isinstance(result, dict) or result.get("status") != "success":
             detail = result.get("error", "respuesta inválida") if isinstance(result, dict) else "respuesta inválida"
@@ -5671,6 +6233,32 @@ class AlertGui:
             except tk.TclError:
                 pass
             self._schedule_refresh_job = None
+
+    def _dispatch_selected_schedule_now(self) -> None:
+        trees = getattr(self, "_schedule_trees", [])
+        tree = trees[-1] if trees else self._schedule_tree
+        if tree is None:
+            return
+        selected = tree.selection()
+        if not selected:
+            messagebox.showinfo("Despachar envío", "Seleccione una alerta programada de la lista para despachar inmediatamente.")
+            return
+        values = tree.item(selected[0], "values")
+        if len(values) < 2:
+            return
+        source, schedule_id = values[0], values[1]
+        proceed = messagebox.askyesno(
+            "Despacho Inmediato",
+            f"¿Despachar inmediatamente la programación #{schedule_id} ({source})?",
+        )
+        if not proceed:
+            return
+        try:
+            self.api.post(f"/api/v1/schedules/{schedule_id}/dispatch", {})
+            self._refresh_schedules()
+            messagebox.showinfo("Despachado", f"Alerta programada #{schedule_id} despachada inmediatamente.")
+        except Exception as e:
+            logger.warning("Error despachando alerta programada: %s", e)
 
     def _cancel_selected_schedule(self) -> None:
         trees = getattr(self, "_schedule_trees", [])
@@ -5787,6 +6375,69 @@ class AlertGui:
                 parent=self.root,
             )
 
+    def _purge_old_schedules_dialog(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.configure(background=self.colors["bg"])
+        dialog.title("Purga de Programaciones Finalizadas")
+        dialog.geometry("540x320")
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        header = ttk.Frame(dialog, padding=16)
+        header.pack(fill="x")
+        ttk.Label(header, text="🧹 Limpieza de Programaciones Finalizadas", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(
+            header,
+            text="Elimina de la base de datos registros de alertas programadas que ya fueron enviadas, vencidas o canceladas hace más de X días.",
+            style="Muted.TLabel",
+            wraplength=500,
+            justify="left"
+        ).pack(anchor="w", pady=(2, 0))
+
+        content = ttk.Frame(dialog, padding=16)
+        content.pack(fill="both", expand=True)
+
+        ttk.Label(content, text="Conservar registros recientes de los últimos:", style="Section.TLabel").pack(anchor="w", pady=(0, 4))
+        days_var = tk.StringVar(value="30 Días")
+        days_combo = ttk.Combobox(content, textvariable=days_var, values=["15 Días", "30 Días", "60 Días", "90 Días"], state="readonly", width=20)
+        days_combo.pack(anchor="w", pady=(0, 12))
+
+        def _execute_purge():
+            confirm = messagebox.askyesno("Confirmar Purga", "¿Eliminar registros antiguos de programaciones finalizadas?", parent=dialog)
+            if not confirm:
+                return
+
+            days = 30
+            val = days_var.get()
+            if "15" in val: days = 15
+            elif "60" in val: days = 60
+            elif "90" in val: days = 90
+
+            try:
+                from sqlalchemy import create_engine
+                from sqlalchemy.orm import Session
+                from app import models
+                from datetime import datetime, timedelta, timezone
+
+                db_engine = create_engine(self.config.database_url, pool_pre_ping=True)
+                cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+                deleted = 0
+                with Session(db_engine) as db_session:
+                    query = db_session.query(models.ScheduledNotification).filter(
+                        models.ScheduledNotification.status.in_(["sent", "processed", "cancelled", "expired", "failed"])
+                    )
+                    to_del = [s.id for s in query.all() if s.created_at and (s.created_at if s.created_at.tzinfo else s.created_at.replace(tzinfo=timezone.utc)) < cutoff]
+                    if to_del:
+                        deleted = db_session.query(models.ScheduledNotification).filter(models.ScheduledNotification.id.in_(to_del)).delete(synchronize_session=False)
+                        db_session.commit()
+                messagebox.showinfo("Purga Completada", f"Se eliminaron {deleted} registros antiguos de programaciones.", parent=dialog)
+                dialog.destroy()
+                self._refresh_schedules()
+            except Exception as e:
+                messagebox.showerror("Error", f"No se pudo completar la purga: {e}", parent=dialog)
+
+        ttk.Button(content, text="🧹 LIMPIAR REGISTROS ANTIGUOS", style="Accent.TButton", command=_execute_purge).pack(fill="x", ipady=6)
+
     def _build_current_config(self) -> AppConfig:
         enable_lan = self.config.enable_lan
         enable_fcm = self.config.enable_fcm
@@ -5814,6 +6465,7 @@ class AlertGui:
                 "enable_lan": enable_lan,
                 "enable_fcm": enable_fcm,
                 "low_resource_mode": self.low_resource_var.get(),
+                "ram_profile": getattr(self.config, "ram_profile", "auto"),
             }
         )
         return AppConfig.from_dict(data)
@@ -5865,6 +6517,118 @@ class AlertGui:
         if self._event_id_auto:
             self._set_event_id(generate_event_id(), auto=True)
         self._refresh_operational_credits()
+
+    def _get_active_draft_key(self, target_role: str = "todos") -> tuple[str, str]:
+        cat = (getattr(self, "alert_category_var", None) and self.alert_category_var.get() or "OPERATIONAL").strip().upper()
+        active_r = getattr(self, "_active_gui_draft_role", target_role)
+        return (cat, active_r.strip().lower())
+
+    def _switch_gui_draft_context(self, target_role: str) -> None:
+        """
+        Alterna entre los borradores fijos por audiencia en el Servidor Python.
+        """
+        curr_role = getattr(self, "_active_gui_draft_role", "todos")
+        self._save_current_gui_draft(curr_role)
+
+        self._active_gui_draft_role = target_role
+        self._load_gui_draft(target_role)
+        self._update_gui_draft_buttons()
+
+    def _clear_title_input(self) -> None:
+        if hasattr(self, "title_var"):
+            self.title_var.set("")
+            self._save_current_gui_draft()
+            self._update_gui_draft_buttons()
+
+    def _clear_message_input(self) -> None:
+        if hasattr(self, "message_text"):
+            self.message_text.delete("1.0", "end")
+            self._save_current_gui_draft()
+            self._update_gui_draft_buttons()
+
+    def _update_gui_draft_buttons(self) -> None:
+        if not hasattr(self, "_gui_draft_buttons"):
+            return
+        active_role = getattr(self, "_active_gui_draft_role", "todos")
+        cat = self._get_current_category_key()
+
+        labels = {
+            "todos": "🌐 Todos",
+            "estudiante": "🎓 Estudiantes",
+            "personal": "🏫 Personal",
+            "familiar": "👨‍👩‍👧 Familias",
+        }
+
+        for r_key, btn in self._gui_draft_buttons.items():
+            key = (cat, r_key)
+            draft = getattr(self, "_gui_topic_drafts", {}).get(key, {})
+            has_text = bool((draft.get("title") or "").strip() or (draft.get("body") or "").strip())
+            base_lbl = labels.get(r_key, r_key)
+            disp = f"{base_lbl} •" if has_text else base_lbl
+
+            btn.configure(text=disp)
+            if r_key == active_role:
+                btn.configure(style="Accent.TButton")
+            else:
+                btn.configure(style="Ghost.TButton")
+
+    def _save_current_gui_draft(self, target_role: str = "todos") -> None:
+        if not hasattr(self, "_gui_topic_drafts"):
+            self._gui_topic_drafts = {}
+        key = self._get_active_draft_key(target_role)
+        title = getattr(self, "title_var", None) and self.title_var.get() or ""
+        body = self.message_text.get("1.0", "end-1c") if hasattr(self, "message_text") else ""
+        self._gui_topic_drafts[key] = {"title": title, "body": body}
+
+    def _load_gui_draft(self, target_role: str = "todos") -> None:
+        if not hasattr(self, "_gui_topic_drafts"):
+            self._gui_topic_drafts = {}
+        key = self._get_active_draft_key(target_role)
+        draft = self._gui_topic_drafts.get(key)
+        if draft:
+            if hasattr(self, "title_var"):
+                self.title_var.set(draft.get("title", ""))
+            if hasattr(self, "message_text"):
+                self.message_text.delete("1.0", "end")
+                self.message_text.insert("1.0", draft.get("body", ""))
+
+    def _clear_gui_draft(self) -> None:
+        key = self._get_active_draft_key()
+        if hasattr(self, "_gui_topic_drafts") and key in self._gui_topic_drafts:
+            del self._gui_topic_drafts[key]
+        if hasattr(self, "title_var"):
+            self.title_var.set("")
+        if hasattr(self, "message_text"):
+            self.message_text.delete("1.0", "end")
+        messagebox.showinfo("Borrador Limpiado", "🗑️ El borrador de este tópico/categoría fue limpiado.", parent=self.root)
+
+    def _save_current_draft_as_quick_message(self) -> None:
+        """
+        Convierte el título y mensaje de la caja activa en una plantilla rápida permanente.
+        """
+        cat = self._get_current_category_key()
+        title = self.title_var.get().strip()
+        body = self.message_text.get("1.0", "end-1c").strip()
+
+        if not title or not body:
+            messagebox.showwarning("Texto Requerido", "Para guardar como plantilla, debe ingresar un Título y un Mensaje en las cajas de texto.", parent=self.root)
+            return
+
+        msgs = self.config.quick_messages.get(cat, [])
+        if len(msgs) >= 24:
+            messagebox.showwarning("Límite Alcanzado", f"Se ha alcanzado el límite máximo de 24 plantillas para la categoría {cat}.", parent=self.root)
+            return
+
+        new_msg = {"title": title, "body": body, "is_default": False}
+        msgs.append(new_msg)
+        self.config.quick_messages[cat] = msgs
+
+        try:
+            save_config(self.config, Path(self.config_path))
+            self._update_quick_messages_spinner()
+            messagebox.showinfo("Plantilla Guardada", f"✅ La plantilla [{title}] se guardó correctamente en la biblioteca de {cat}.", parent=self.root)
+        except Exception as e:
+            messagebox.showerror("Error de Guardado", f"No se pudo guardar la plantilla: {e}", parent=self.root)
 
     def _build_send_payload(
         self,
@@ -6498,15 +7262,21 @@ class AlertGui:
     def _save_config(self) -> None:
         try:
             current_config = self._build_current_config()
-        except ValueError:
+        except ValueError as exc:
+            messagebox.showerror("Error en Configuración", str(exc), parent=self.root)
             return
         save_config(current_config, self.config_path)
         self.config = current_config
-        logging.getLogger(__name__).info("Configuracion guardada en %s", self.config_path)
+        logging.getLogger(__name__).info("Configuración guardada en %s", self.config_path)
+        messagebox.showinfo(
+            "Configuración Guardada",
+            f"✅ La configuración fue guardada exitosamente en:\n{self.config_path}",
+            parent=self.root,
+        )
 
     def _load_config(self) -> None:
         filename = filedialog.askopenfilename(
-            title="Selecciona configuracion",
+            title="Selecciona configuración",
             filetypes=[("JSON", "*.json"), ("Todos los archivos", "*.*")],
         )
         if not filename:
@@ -6514,7 +7284,12 @@ class AlertGui:
         self.config_path = filename
         self.config = load_config(filename)
         self._populate_from_config()
-        logging.getLogger(__name__).info("Configuracion cargada desde %s", self.config_path)
+        logging.getLogger(__name__).info("Configuración cargada desde %s", self.config_path)
+        messagebox.showinfo(
+            "Configuración Cargada",
+            f"✅ Configuración cargada correctamente desde:\n{filename}",
+            parent=self.root,
+        )
 
     def _export_config_bundle(self) -> None:
         destination = filedialog.asksaveasfilename(
@@ -6813,80 +7588,103 @@ class AlertGui:
         fcm_frame.columnconfigure(0, weight=1)
         fcm_frame.columnconfigure(1, weight=1)
 
-        low_res_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        low_res_frame.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        ttk.Label(low_res_frame, text="Modo de Bajos Recursos (Rendimiento)", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        # CARD: PERFIL DE RENDIMIENTO Y MEMORIA RAM TÁCTICA
+        ram_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        ram_frame.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        ram_frame.columnconfigure(0, weight=1)
+
+        ttk.Label(ram_frame, text="⚡ Perfil de Rendimiento y Memoria RAM", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(
-            low_res_frame,
-            text="Optimiza el servidor para Netbooks del Gobierno / PCs con 4GB de RAM.",
+            ram_frame,
+            text="Ajusta el consumo de recursos y la velocidad de refresco según la memoria RAM física disponible.",
             style="Muted.TLabel",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 8))
 
-        ttk.Checkbutton(
-            low_res_frame,
-            text="Activar Modo Bajos Recursos (Reduce uso de CPU, RAM y socket)",
-            variable=self.low_resource_var,
-        ).grid(row=2, column=0, columnspan=3, sticky="w")
-        low_res_frame.columnconfigure(0, weight=1)
+        ram_keys = ["4gb", "8gb", "12gb", "16gb", "auto"]
+        initial_ram_key = getattr(self.config, "ram_profile", "auto") or "auto"
+        initial_slider_pos = ram_keys.index(initial_ram_key) if initial_ram_key in ram_keys else 4
 
-        actions_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        actions_frame.grid(row=6, column=0, columnspan=3, sticky="ew")
-        config_buttons = [
-            ttk.Button(actions_frame, text="Guardar configuración", style="Accent.TButton", command=self._save_config),
-            ttk.Button(actions_frame, text="Depurar FCM", style="Ghost.TButton", command=self._open_fcm_topic_cleaner_dialog),
-            ttk.Button(actions_frame, text="Cargar configuración", style="Ghost.TButton", command=self._load_config),
-            ttk.Button(actions_frame, text="Exportar paquete", style="Ghost.TButton", command=self._export_config_bundle),
-            ttk.Button(actions_frame, text="Importar paquete", style="Ghost.TButton", command=self._import_config_bundle),
-        ]
+        self.ram_slider_var = tk.IntVar(value=initial_slider_pos)
+        self.ram_status_var = tk.StringVar(value="Calculando perfil de RAM...")
 
-        def _reflow_config_actions(event: tk.Event) -> None:
-            compact = event.width < 720
-            columns = 1 if compact else 3
-            rows = (len(config_buttons) + columns - 1) // columns
-            for column in range(len(config_buttons)):
-                actions_frame.columnconfigure(
-                    column,
-                    weight=1 if column < columns else 0,
-                    uniform="config_actions" if not compact and column < columns else "",
-                )
-            for index, button in enumerate(config_buttons):
-                row, column = divmod(index, columns)
-                button.grid_configure(
-                    row=row,
-                    column=column,
-                    padx=(0, 6) if column < columns - 1 else 0,
-                    pady=(0, 6) if row < rows - 1 else 0,
-                )
+        slider_container = ttk.Frame(ram_frame, style="Card.TFrame")
+        slider_container.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 6))
+        slider_container.columnconfigure(0, weight=1)
 
-        actions_frame.bind("<Configure>", _reflow_config_actions)
+        ram_scale = tk.Scale(
+            slider_container,
+            from_=0,
+            to=4,
+            orient="horizontal",
+            variable=self.ram_slider_var,
+            showvalue=0,
+            length=480,
+            bg=self.colors["card_alt"],
+            fg=self.colors["text"],
+            troughcolor=self.colors["bg"],
+            activebackground=self.colors["accent"],
+            highlightthickness=0,
+            bd=0,
+            command=self._on_ram_slider_change,
+        )
+        ram_scale.pack(fill="x", expand=True)
 
+        ticks_frame = ttk.Frame(slider_container, style="Card.TFrame")
+        ticks_frame.pack(fill="x", pady=(2, 6))
+        for col_idx, tick_txt in enumerate(["4GB", "8GB", "12GB", "16GB+", "AUTO 🤖"]):
+            ticks_frame.columnconfigure(col_idx, weight=1)
+            ttk.Label(ticks_frame, text=tick_txt, style="Muted.TLabel", font=("JetBrains Mono", 8, "bold"), anchor="center" if col_idx < 4 else "e").grid(row=0, column=col_idx, sticky="ew")
+
+        self.lbl_ram_status = ttk.Label(
+            ram_frame,
+            textvariable=self.ram_status_var,
+            style="Muted.TLabel",
+            font=("JetBrains Mono", 9, "bold"),
+            foreground=self.colors["accent_glow"],
+        )
+        self.lbl_ram_status.grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        self._update_ram_status_display(ram_keys[initial_slider_pos])
+
+        # CARD 1: HERRAMIENTAS TÁCTICAS Y MANTENIMIENTO
+        tools_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        tools_frame.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        ttk.Label(tools_frame, text="🧹 Mantenimiento y Purga de Tokens FCM", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            tools_frame,
+            text="Limpieza en lote de dispositivos obsoletos, sin token o sin actividad por más de 60 días para optimizar cuotas Push.",
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        ttk.Button(tools_frame, text="🧹 Purgar Dispositivos y Tokens Inactivos", style="Ghost.TButton", command=self._open_fcm_topic_cleaner_dialog).grid(row=2, column=0, columnspan=2, sticky="ew")
+        tools_frame.columnconfigure(0, weight=1)
+
+        # CARD 2: PAQUETES Y RESPALDOS POSTGRESQL
         backup_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        backup_frame.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(10, 0))
-        ttk.Label(backup_frame, text="Respaldo de Base de Datos", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        backup_frame.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        ttk.Label(backup_frame, text="📦 Respaldos y Migración de Datos", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(
             backup_frame,
             text=(
-                "El respaldo usa pg_dump y se verifica antes de guardarlo. La restauración "
-                "crea primero un respaldo de seguridad de la base actual y reemplaza los objetos "
-                "incluidos en el archivo."
+                "Exportación e importación de paquetes comprimidos .ZIP y respaldos "
+                "de la base de datos PostgreSQL (.dump)."
             ),
             style="Muted.TLabel",
             wraplength=760,
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        ttk.Button(
-            backup_frame,
-            text="Exportar PostgreSQL",
-            style="Ghost.TButton",
-            command=self._export_database_backup,
-        ).grid(row=2, column=0, sticky="ew", padx=(0, 6))
-        ttk.Button(
-            backup_frame,
-            text="Importar / restaurar PostgreSQL",
-            style="Ghost.TButton",
-            command=self._import_database_backup,
-        ).grid(row=2, column=1, sticky="ew")
+
+        ttk.Button(backup_frame, text="📦 Exportar Paquete (.ZIP)", style="Ghost.TButton", command=self._export_config_bundle).grid(row=2, column=0, sticky="ew", padx=(0, 6), pady=(0, 6))
+        ttk.Button(backup_frame, text="📥 Importar Paquete (.ZIP)", style="Ghost.TButton", command=self._import_config_bundle).grid(row=2, column=1, sticky="ew", pady=(0, 6))
+        ttk.Button(backup_frame, text="📄 Exportar PostgreSQL (.DUMP)", style="Ghost.TButton", command=self._export_database_backup).grid(row=3, column=0, sticky="ew", padx=(0, 6))
+        ttk.Button(backup_frame, text="🔄 Restaurar PostgreSQL (.DUMP)", style="Ghost.TButton", command=self._import_database_backup).grid(row=3, column=1, sticky="ew")
         backup_frame.columnconfigure(0, weight=1)
         backup_frame.columnconfigure(1, weight=1)
+
+        # CARD 3: GUARDAR / CARGAR CONFIGURACIÓN
+        actions_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        actions_frame.grid(row=8, column=0, columnspan=3, sticky="ew")
+        ttk.Button(actions_frame, text="💾 Guardar configuración (config.json)", style="Accent.TButton", command=self._save_config).pack(side="left", fill="x", expand=True)
+        ttk.Button(actions_frame, text="📂 Cargar configuración", style="Ghost.TButton", command=self._load_config).pack(side="left", fill="x", expand=True, padx=(8, 0))
 
         frame.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)
@@ -6895,6 +7693,52 @@ class AlertGui:
         self._toggle_lan()
         self._toggle_fcm()
         self._update_detected_broadcast()
+
+    def _on_ram_slider_change(self, val: str) -> None:
+        if getattr(self, "_ram_debounce_job", None) is not None:
+            try:
+                self.root.after_cancel(self._ram_debounce_job)
+            except Exception:
+                pass
+            self._ram_debounce_job = None
+
+        ram_keys = ["4gb", "8gb", "12gb", "16gb", "auto"]
+        try:
+            pos = int(float(val))
+            key = ram_keys[pos] if 0 <= pos < len(ram_keys) else "auto"
+        except (ValueError, TypeError):
+            key = "auto"
+
+        self._update_ram_status_display(key)
+        self._ram_debounce_job = self.root.after(150, lambda: self._apply_ram_profile(key))
+
+    def _update_ram_status_display(self, key: str) -> None:
+        from app.config import resolve_ram_profile
+        p = resolve_ram_profile(key)
+        detected_gb = p["detected_ram_gb"]
+        label = p["label"]
+        auto_text = f" (Detección Inteligente: {detected_gb} GB RAM)" if key == "auto" else ""
+        text = f"💡 MEMORIA DETECTADA: {detected_gb} GB RAM | MODO: {label}{auto_text} · Refresco: {p['auto_refresh_seconds']}s"
+        self.ram_status_var.set(text)
+
+    def _apply_ram_profile(self, key: str) -> None:
+        self._ram_debounce_job = None
+        from app.config import resolve_ram_profile
+        p = resolve_ram_profile(key)
+
+        self.config.ram_profile = key
+        self.config.low_resource_mode = p["low_resource_mode"]
+        self.low_resource_var.set(p["low_resource_mode"])
+
+        # Aplicar intervalos runtime en vivo sin reiniciar
+        global SCHEDULE_AUTO_REFRESH_SECONDS, READINGS_REFRESH_ACTIVE_SECONDS
+        SCHEDULE_AUTO_REFRESH_SECONDS = p["auto_refresh_seconds"]
+        READINGS_REFRESH_ACTIVE_SECONDS = p["readings_refresh_seconds"]
+
+        if hasattr(self, "_start_dashboard_auto_refresh"):
+            self._start_dashboard_auto_refresh()
+
+        logger.info("⚡ Perfil de RAM aplicado en caliente: %s", p["label"])
 
     def _fill_local_ip_api(self) -> None:
         self.api_base_url_var.set("http://127.0.0.1:8000")
@@ -6910,9 +7754,12 @@ class AlertGui:
             "Se ha establecido la URL de API interna en http://127.0.0.1:8000 exitosamente.",
         )
 
-def run_gui(config: AppConfig, config_path: str, api_base_url: str | None = None) -> None:
+def run_gui(config: AppConfig, config_path: str, api_base_url: str | None = None, start_minimized: bool = False) -> None:
     root = tk.Tk()
-    AlertGui(root, config, config_path, api_base_url=api_base_url)
-    root.deiconify()
-    root.lift()
+    gui = AlertGui(root, config, config_path, api_base_url=api_base_url)
+    if start_minimized and gui._system_tray and gui._system_tray.available:
+        root.withdraw()
+    else:
+        root.deiconify()
+        root.lift()
     root.mainloop()

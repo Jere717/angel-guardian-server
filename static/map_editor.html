@@ -6,6 +6,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes" />
     <meta name="theme-color" content="#0F172A">
     <meta name="description" content="Configurador de Mapas y Perímetros - Sistema Ángel Guardián">
+    <script>
+        if (window.location.pathname.endsWith('/static')) {
+            window.location.replace(window.location.pathname + '/' + window.location.search + window.location.hash);
+        }
+    </script>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css" />
     <link rel="stylesheet" href="css/editor.css">
@@ -47,9 +52,17 @@
             <div class="section-title" id="editorTitle">Capa de Perímetro</div>
             <input type="hidden" id="editingId" value="" />
             <input type="text" id="zoneName" placeholder="Identificador (ej: Sector A)" />
-            <select id="zoneType">
+            <select id="zoneType" onchange="onZoneTypeChanged(this.value)">
                 <option value="true">🛡️ PREDIO MAESTRO</option>
                 <option value="false">📍 ZONA INTERNA</option>
+            </select>
+            <div style="font-size:9px; font-weight:800; color:var(--text-muted); margin-top:8px; margin-bottom:2px;">PROPÓSITO Y COLOR TÁCTICO:</div>
+            <select id="zoneColor" onchange="updateDraftZoneColor(this.value)">
+                <option value="#2563EB">🛡️ Predio Maestro / General (Azul)</option>
+                <option value="#16A34A">🟢 Punto de Encuentro / Zona Segura (Verde)</option>
+                <option value="#D97706">🟠 Zona de Trabajo / Talleres (Naranja)</option>
+                <option value="#DC2626">🔴 Zona de Alto Riesgo / Calderas (Rojo)</option>
+                <option value="#7C3AED">🟣 Sector Administrativo / Aulas (Púrpura)</option>
             </select>
 
             <div id="vertexEditor" style="display:none;">
@@ -78,18 +91,53 @@
         </div>
     </div>
 
+    <!-- HUD TÁCTICO FLOTANTE DE DIMENSIONES -->
+    <div id="editorHudDimensions" style="position:fixed; top:18px; left:50%; transform:translateX(-50%); z-index:1000; background:rgba(15,23,42,0.92); border:1px solid var(--accent-blue); padding:8px 16px; border-radius:20px; font-family:'JetBrains Mono',monospace; font-size:11px; font-weight:700; color:var(--text-main); display:none; gap:12px; align-items:center; box-shadow:0 4px 12px rgba(0,0,0,0.5);">
+        <span id="hudArea">📐 Superficie: -- m²</span>
+        <span style="opacity:0.3;">|</span>
+        <span id="hudPerimeter">📏 Perímetro: -- m</span>
+    </div>
+
+    <!-- BOTÓN DE CAPAS CARTOGRÁFICAS FLOTANTE -->
+    <div id="editorLayerBtn" style="position:fixed; top:18px; right:18px; z-index:1000; background:rgba(15,23,42,0.9); border:1px solid var(--border-color); padding:8px 12px; border-radius:8px; font-size:11px; font-weight:800; cursor:pointer; color:var(--text-main); display:flex; align-items:center; gap:6px; box-shadow:0 4px 12px rgba(0,0,0,0.4);" onclick="toggleEditorLayerModal()">
+        🗺️ <span>Capas de Mapa</span>
+    </div>
+
+    <!-- MODAL DE CAPAS DE MAPA -->
+    <div id="editorLayerModal" style="position:fixed; top:60px; right:18px; z-index:1001; background:rgba(15,23,42,0.95); border:1px solid var(--accent-blue); padding:16px; border-radius:12px; display:none; width:220px; box-shadow:0 8px 24px rgba(0,0,0,0.5); backdrop-filter:blur(12px);">
+        <div style="font-size:10px; font-weight:800; color:var(--text-muted); margin-bottom:10px; letter-spacing:1px; text-transform:uppercase;">SELECCIONAR CAPA BASE</div>
+        <div style="display:flex; flex-direction:column; gap:6px;">
+            <button class="btn-outline" style="min-height:36px; text-align:left;" onclick="selectEditorStyle('satelital')">🛰️ Satelital HD (Esri)</button>
+            <button class="btn-outline" style="min-height:36px; text-align:left;" onclick="selectEditorStyle('topografico')">⛰️ Topográfico (OpenTopo)</button>
+            <button class="btn-outline" style="min-height:36px; text-align:left;" onclick="selectEditorStyle('dark')">🌒 Táctico Dark Matter</button>
+            <button class="btn-outline" style="min-height:36px; text-align:left;" onclick="selectEditorStyle('light')">☀️ Mapa Claro (Positron)</button>
+        </div>
+    </div>
+
+    <!-- HUD HELPER FLOTANTE DE AYUDA -->
+    <div id="editorHudHelper" style="position:fixed; bottom:20px; left:410px; z-index:1000; background:rgba(15,23,42,0.9); border:1px solid var(--border-color); padding:8px 16px; border-radius:8px; font-family:'JetBrains Mono',monospace; font-size:10px; color:var(--text-main); display:none; box-shadow:0 4px 12px rgba(0,0,0,0.4);">
+        💡 <span id="hudHelperText">Haga clic en el mapa para colocar los vértices del polígono</span>
+    </div>
+
     <div id="map"></div>
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
     <script>
-        // --- ROUTER INTELIGENTE v7.6 ---
+        // --- ROUTER UNIVERSAL INDEPENDIENTE DE UBICACIÓN v8.5 ---
         const hostname = window.location.hostname;
-        const isLocal = hostname === 'localhost' || hostname === '127.0.0.1' || hostname.startsWith('192.168.');
-        const API_PREFIX = isLocal ? '/api/v1' : '../api/angel-guardian-v2/api.php';
+        const isLocal = hostname === 'localhost' || hostname === '127.0.0.1' || hostname.startsWith('192.168.') || window.location.protocol === 'file:' || window.location.port === '8717';
+        const CLOUD_API_BASE = 'https://agrotecnica717.edu.ar/api/angel_guardian_v2';
 
         function getApiUrl(endpoint) {
-            return isLocal ? `${API_PREFIX}/${endpoint}` : `${API_PREFIX}/${endpoint}`;
+            const clean = endpoint.startsWith('/') ? endpoint.slice(1) : endpoint;
+            if (isLocal) {
+                if (window.location.protocol === 'file:') {
+                    return `http://127.0.0.1:8717/api/v1/${clean}`;
+                }
+                return `/api/v1/${clean}`;
+            }
+            return `${CLOUD_API_BASE}/${clean}`;
         }
 
         const defaultCenter = [-42.0392062, -71.5653384]; // Agro-717
@@ -100,20 +148,106 @@
             minZoom: 5
         }).setView(defaultCenter, 18);
 
-        // Mapa Base Satelital de Alta Calidad
-        L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+        let activeBaseLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
             maxZoom: 18,
             attribution: 'Esri, Maxar'
         }).addTo(map);
 
-        // Capa de Etiquetas sutil
-        L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', {
+        let activeLabelsLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', {
             pane: 'shadowPane',
             opacity: 0.6,
             maxZoom: 18
         }).addTo(map);
 
         L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+        function selectEditorStyle(styleKey) {
+            if (activeBaseLayer) map.removeLayer(activeBaseLayer);
+            if (activeLabelsLayer) map.removeLayer(activeLabelsLayer);
+
+            const cartoKey = 'cb1_5da3_1_9104bf9fb5c09d0d78928fe2';
+
+            if (styleKey === 'topografico') {
+                activeBaseLayer = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17 }).addTo(map);
+                activeLabelsLayer = null;
+            } else if (styleKey === 'dark') {
+                activeBaseLayer = L.tileLayer(`https://{s}.basemaps.cartocdn.com/rastertiles/dark_all/{z}/{x}/{y}{r}.png?api_key=${cartoKey}`, { maxZoom: 19 }).addTo(map);
+                activeLabelsLayer = null;
+            } else if (styleKey === 'light') {
+                activeBaseLayer = L.tileLayer(`https://{s}.basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}{r}.png?api_key=${cartoKey}`, { maxZoom: 19 }).addTo(map);
+                activeLabelsLayer = null;
+            } else {
+                activeBaseLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 18 }).addTo(map);
+                activeLabelsLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', { pane: 'shadowPane', opacity: 0.6, maxZoom: 18 }).addTo(map);
+            }
+            toggleEditorLayerModal(false);
+        }
+
+        function toggleEditorLayerModal(forceState) {
+            const modal = document.getElementById('editorLayerModal');
+            if (!modal) return;
+            if (typeof forceState === 'boolean') {
+                modal.style.display = forceState ? 'block' : 'none';
+            } else {
+                modal.style.display = modal.style.display === 'none' ? 'block' : 'none';
+            }
+        }
+
+        function calculateLayerDimensions(layer) {
+            if (!layer) return { area: 0, perimeter: 0 };
+            let latlngs = layer.getLatLngs();
+            if (Array.isArray(latlngs) && Array.isArray(latlngs[0])) latlngs = latlngs[0];
+            if (!latlngs || latlngs.length < 3) return { area: 0, perimeter: 0 };
+
+            let area = 0;
+            let perimeter = 0;
+            const numPoints = latlngs.length;
+
+            for (let i = 0; i < numPoints; i++) {
+                const p1 = latlngs[i];
+                const p2 = latlngs[(i + 1) % numPoints];
+                perimeter += p1.distanceTo(p2);
+                area += (p1.lng * p2.lat - p2.lng * p1.lat);
+            }
+            area = Math.abs(area) * (111319.5 * 111319.5) / 2.0;
+
+            return { area: Math.round(area), perimeter: Math.round(perimeter) };
+        }
+
+        function updateEditorHud(layer) {
+            const hud = document.getElementById('editorHudDimensions');
+            if (!hud) return;
+            if (!layer) {
+                hud.style.display = 'none';
+                return;
+            }
+            const { area, perimeter } = calculateLayerDimensions(layer);
+            if (area <= 0) {
+                hud.style.display = 'none';
+                return;
+            }
+            const areaText = area >= 10000 ? `${(area / 10000).toFixed(2)} ha` : `${area.toLocaleString()} m²`;
+            document.getElementById('hudArea').innerText = `📐 Superficie: ${areaText}`;
+            document.getElementById('hudPerimeter').innerText = `📏 Perímetro: ${perimeter.toLocaleString()} m`;
+            hud.style.display = 'flex';
+        }
+
+        function updateDraftZoneColor(color) {
+            if (currentLayer && currentLayer.setStyle) {
+                currentLayer.setStyle({ color: color, fillColor: color });
+            }
+        }
+
+        function onZoneTypeChanged(isMaster) {
+            const colorSelect = document.getElementById('zoneColor');
+            if (!colorSelect) return;
+            if (isMaster === 'true') {
+                colorSelect.value = '#2563EB';
+            } else {
+                if (colorSelect.value === '#2563EB') colorSelect.value = '#16A34A';
+            }
+            updateDraftZoneColor(colorSelect.value);
+        }
 
         const drawnItems = new L.FeatureGroup();
         map.addLayer(drawnItems);
@@ -165,6 +299,7 @@
                 if (resp.ok) {
                     localStorage.setItem('ag_token', AG_TOKEN);
                     document.getElementById('loginScreen').style.display = 'none';
+                    setTimeout(() => { if (map) map.invalidateSize(); }, 200);
                     const data = await resp.json();
                     const selector = document.getElementById('profileSelector');
                     selector.innerHTML = '';
@@ -212,8 +347,8 @@
                 renderZoneList();
 
                 zonesData.forEach(z => {
-                    const layer = L.geoJSON(z.coordinates).getLayers()[0];
-                    layer.options.color = z.is_master_perimeter ? '#EF4444' : '#F59E0B';
+                    const zoneColor = z.color || (z.is_master_perimeter ? '#2563EB' : '#16A34A');
+                    const layer = L.geoJSON(z.coordinates, { style: { color: zoneColor, fillColor: zoneColor, weight: 2, fillOpacity: 0.12 } }).getLayers()[0];
                     layer.zoneData = z;
                     drawnItems.addLayer(layer);
 
@@ -251,8 +386,32 @@
 
         map.on(L.Draw.Event.CREATED, function (e) {
             currentLayer = e.layer;
+            const chosenColor = document.getElementById('zoneColor') ? document.getElementById('zoneColor').value : '#2563EB';
+            if (currentLayer.setStyle) {
+                currentLayer.setStyle({ color: chosenColor, fillColor: chosenColor });
+            }
             drawnItems.addLayer(currentLayer);
+            updateEditorHud(currentLayer);
             openEditor();
+        });
+
+        map.on(L.Draw.Event.EDITED, function (e) {
+            e.layers.eachLayer(function (layer) {
+                updateEditorHud(layer);
+            });
+        });
+
+        map.on(L.Draw.Event.DRAWSTART, function () {
+            const helper = document.getElementById('editorHudHelper');
+            if (helper) {
+                document.getElementById('hudHelperText').innerText = "Haga clic en el mapa para colocar los vértices del polígono. Presione Esc para cancelar.";
+                helper.style.display = 'block';
+            }
+        });
+
+        map.on(L.Draw.Event.DRAWSTOP, function () {
+            const helper = document.getElementById('editorHudHelper');
+            if (helper) helper.style.display = 'none';
         });
 
         function openEditor(zone = null) {
@@ -263,6 +422,8 @@
                 document.getElementById('zoneName').value = zone.name;
                 document.getElementById('zoneType').value = zone.is_master_perimeter.toString();
                 document.getElementById('editorTitle').innerText = "Editando " + zone.name;
+                const chosenColor = zone.color || (zone.is_master_perimeter ? '#2563EB' : '#16A34A');
+                if (document.getElementById('zoneColor')) document.getElementById('zoneColor').value = chosenColor;
             } else {
                 document.getElementById('editingId').value = "";
                 document.getElementById('zoneName').value = "";
@@ -275,6 +436,7 @@
                 drawnItems.removeLayer(currentLayer);
             }
             currentLayer = null;
+            updateEditorHud(null);
             document.getElementById('editorPanel').style.display = 'none';
             document.getElementById('listPanel').style.display = 'block';
         }
@@ -282,6 +444,7 @@
         async function saveCurrentShape() {
             const name = document.getElementById('zoneName').value;
             const isMaster = document.getElementById('zoneType').value === 'true';
+            const color = document.getElementById('zoneColor') ? document.getElementById('zoneColor').value : '#2563EB';
             const editingId = document.getElementById('editingId').value;
 
             if (!name) { alert("Asigne un identificador"); return; }
@@ -292,6 +455,7 @@
                 profile_id: selectedProfileId,
                 name: name,
                 is_master_perimeter: isMaster,
+                color: color,
                 coordinates: geojson
             };
 
@@ -339,46 +503,45 @@
 
         // --- SINCRO HÍBRIDA PUSH/PULL v7.6 ---
         async function syncPushToCloud() {
-            if (!isLocal) return;
             if (!confirm("¿Subir esta configuración a la NUBE?\nEsto sobrescribirá el mapa en internet con los datos locales.")) return;
 
             try {
                 // Exportar local
-                const respExport = await fetch(getApiUrl('geo/export'), { headers: {'Authorization': 'Bearer ' + AG_TOKEN} });
+                const respExport = await fetch(getApiUrl('geo/export'), { headers: {'X-API-Key': '754508ec51eab6df5262705f5f52412c3d84e469647d2c41149f849bfac38611', 'Authorization': 'Bearer ' + AG_TOKEN} });
                 const localConfig = await respExport.json();
 
                 // Importar en Nube
-                const cloudUrl = API_PREFIX.replace('api.php', 'api.php/geo/import'); // Fallback manual path
-                const respCloud = await fetch('../api/angel-guardian-v2/api.php/geo/import', {
+                const cloudUrl = 'https://agrotecnica717.edu.ar/api/angel_guardian_v2/geo/import';
+                const respCloud = await fetch(cloudUrl, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + AG_TOKEN },
+                    headers: { 'Content-Type': 'application/json', 'X-API-Key': '754508ec51eab6df5262705f5f52412c3d84e469647d2c41149f849bfac38611', 'Authorization': 'Bearer ' + AG_TOKEN },
                     body: JSON.stringify(localConfig.data)
                 });
 
                 if (respCloud.ok) alert("✅ SINCRO NUBE EXITOSA");
                 else alert("❌ FALLO AL SUBIR");
-            } catch (e) { alert("❌ ERROR DE COMUNICACIÓN"); }
+            } catch (e) { alert("❌ ERROR DE COMUNICACIÓN: " + e.message); }
         }
 
         async function syncPullFromCloud() {
-            if (!isLocal) return;
             if (!confirm("¿Descargar configuración desde la NUBE?\nEsto actualizará tu servidor local con los datos de internet.")) return;
 
             try {
                 // Obtener de Nube
-                const respCloud = await fetch('../api/angel-guardian-v2/api.php/geo/zones', { headers: {'Authorization': 'Bearer ' + AG_TOKEN} });
+                const cloudUrl = 'https://agrotecnica717.edu.ar/api/angel_guardian_v2/geo/zones';
+                const respCloud = await fetch(cloudUrl, { headers: { 'X-API-Key': '754508ec51eab6df5262705f5f52412c3d84e469647d2c41149f849bfac38611', 'Authorization': 'Bearer ' + AG_TOKEN } });
                 const cloudZones = await respCloud.json();
 
                 // Guardar en Local
                 const respLocal = await fetch(getApiUrl('geo/import'), {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + AG_TOKEN },
+                    headers: { 'Content-Type': 'application/json', 'X-API-Key': '754508ec51eab6df5262705f5f52412c3d84e469647d2c41149f849bfac38611', 'Authorization': 'Bearer ' + AG_TOKEN },
                     body: JSON.stringify({ zones: cloudZones.data.zones })
                 });
 
                 if (respLocal.ok) { alert("✅ SINCRO LOCAL EXITOSA"); loadProfiles(); }
                 else alert("❌ FALLO AL IMPORTAR");
-            } catch (e) { alert("❌ ERROR DE COMUNICACIÓN"); }
+            } catch (e) { alert("❌ ERROR DE COMUNICACIÓN: " + e.message); }
         }
 
         async function exportMap() {

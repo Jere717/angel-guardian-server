@@ -443,6 +443,45 @@ def validate_topics(topics: list[str]) -> list[str]:
     return unique
 
 
+TARGET_ROLE_ALIASES = {
+    "estudiante": "estudiante",
+    "estudiantes": "estudiante",
+    "alumno": "estudiante",
+    "alumnos": "estudiante",
+    "student": "estudiante",
+    "students": "estudiante",
+    "alerts_estudiante": "estudiante",
+    "alerts_estudiantes": "estudiante",
+    "personal": "personal",
+    "staff": "personal",
+    "docente": "personal",
+    "docentes": "personal",
+    "alerts_personal": "personal",
+    "familiar": "familiar",
+    "familia": "familiar",
+    "familias": "familiar",
+    "family": "familiar",
+    "families": "familiar",
+    "tutor": "familiar",
+    "tutores": "familiar",
+    "alerts_familiar": "familiar",
+    "alerts_familias": "familiar",
+    "todos": "todos",
+    "all": "todos",
+    "*": "todos",
+}
+
+
+def normalize_target_role(value: str | None) -> str:
+    """Normaliza cualquier alias o canal de destinatario (p.ej. 'alerts_personal', 'docentes', 'personal') a su clave canónica."""
+    raw = (value or "").strip().lower()
+    if raw.startswith("alerts_"):
+        raw_clean = raw[7:]
+    else:
+        raw_clean = raw
+    return TARGET_ROLE_ALIASES.get(raw, TARGET_ROLE_ALIASES.get(raw_clean, raw_clean))
+
+
 def api_response(status: str, message: str, data: Optional[dict] = None) -> dict:
     payload = {"status": status, "message": message}
     if data is not None:

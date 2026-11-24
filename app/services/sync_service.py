@@ -9,6 +9,7 @@ La API expone 3 endpoints:
 - POST /api/angel_guardian/confirmations/acknowledge
 """
 
+import json
 import logging
 import math
 import requests
@@ -193,20 +194,28 @@ class SyncService:
             if self._has_messages_today(db):
                 return
     
+    @staticmethod
+    def _safe_json_list(response: requests.Response) -> List[Dict]:
+        text = response.text.lstrip('\ufeff \t\r\n').strip()
+        if not text or not (text.startswith('[') or text.startswith('{')):
+            return []
+        try:
+            data = json.loads(text)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
     def get_pending_confirmations(self) -> Optional[List[Dict]]:
         """Consulta confirmaciones de lectura pendientes en el hosting."""
         try:
             response = requests.get(
                 self.endpoint_pending,
                 headers=self.headers,
-                timeout=(2.0, 4.0),
+                timeout=(5.0, 15.0),
                 verify=True
             )
             response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, list):
-                raise ValueError("Formato inesperado en confirmaciones pendientes")
-            return data
+            return self._safe_json_list(response)
         except requests.exceptions.RequestException as e:
             self._last_request_error = e
             logger.warning(f"Consulta de confirmaciones a Nube PHP falló: {e}")
@@ -222,14 +231,11 @@ class SyncService:
             response = requests.get(
                 self.endpoint_activations_pending,
                 headers=self.headers,
-                timeout=(2.0, 4.0),
+                timeout=(5.0, 15.0),
                 verify=True
             )
             response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, list):
-                raise ValueError("Formato inesperado en activaciones pendientes")
-            return data
+            return self._safe_json_list(response)
         except requests.exceptions.RequestException as e:
             self._last_request_error = e
             logger.warning(f"Consulta de activaciones a Nube PHP falló: {e}")
@@ -245,14 +251,14 @@ class SyncService:
             response = requests.get(
                 self.endpoint_alerts_pending,
                 headers=self.headers,
-                timeout=(2.0, 4.0),
+                timeout=(5.0, 15.0),
                 verify=True
             )
             response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, list):
-                raise ValueError("Formato inesperado en alertas pendientes")
-            return data
+            return self._safe_json_list(response)
+        except json.JSONDecodeError as e:
+            logger.warning(f"Respuesta no JSON al consultar alertas en Nube PHP: {e}")
+            return []
         except requests.exceptions.RequestException as e:
             self._last_request_error = e
             logger.warning(f"Consulta de alertas a Nube PHP falló: {e}")
@@ -301,7 +307,7 @@ class SyncService:
                 self.endpoint_alerts_acknowledge,
                 json={"message_ids": message_ids},
                 headers=self.headers,
-                timeout=(2.0, 4.0),
+                timeout=(5.0, 15.0),
                 verify=True,
             )
             response.raise_for_status()
@@ -335,15 +341,22 @@ class SyncService:
             response = self.session.post(
                 self.endpoint_acknowledge,
                 json=payload,
-                timeout=15,
+                timeout=(5.0, 15.0),
                 headers=self.headers
             )
             response.raise_for_status()
             
-            data = response.json()
-            acknowledged = data.get('acknowledged', 0)
+            text = response.text.lstrip('\ufeff \t\r\n').strip()
+            acknowledged = len(confirmation_ids)
+            if text:
+                try:
+                    data = json.loads(text)
+                    if isinstance(data, dict):
+                        acknowledged = data.get('acknowledged', len(confirmation_ids))
+                except Exception:
+                    pass
+
             logger.info(f"✅ {acknowledged} confirmaciones reconocidas")
-            
             return True
             
         except Exception as e:

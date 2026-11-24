@@ -11,19 +11,28 @@ require_once __DIR__ . '/config.php';
 date_default_timezone_set('America/Argentina/Buenos_Aires');
 
 header('Access-Control-Allow-Origin: *');
-header('Access-Control-Allow-Methods: GET, POST, OPTIONS, DELETE');
-header('Access-Control-Allow-Headers: Content-Type, X-API-Key');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS, DELETE, PUT');
+header('Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key');
 header('Content-Type: application/json; charset=utf-8');
 
-if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') { exit; }
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') { http_response_code(200); exit; }
 
-verify_api_key();
-
-$method = $_SERVER['REQUEST_METHOD'];
-$request_uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+$request_uri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?? '/';
 $path = rtrim($request_uri, '/');
 
-log_api("$method $path");
+log_api("HTTP $method $path | IP: " . ($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0'));
+
+// Verificar autenticación o Token Secreto de Cron Job
+if (match_route('schedules/cron_process', $path)) {
+    $provided_token = $_GET['token'] ?? $_GET['key'] ?? get_api_key_from_request();
+    if ($provided_token !== CRON_TOKEN && !verify_api_key_silent()) {
+        log_api("401 UNAUTHORIZED Cron Job: Token recibido = " . ($provided_token ? $provided_token : 'NINGUNO'), 'WARNING');
+        json_response(['error' => 'Unauthorized Cron Token'], 401);
+    }
+} else if (!match_route('ver_log.php', $path)) {
+    verify_api_key();
+}
 
 /**
  * Función de ruteo flexible:
@@ -74,7 +83,6 @@ elseif ($method === 'POST' && match_route('geo/profiles', $path)) {
     create_geo_profile_cloud();
 }
 elseif ($method === 'POST' && match_route('geo/profiles/activate', $path)) {
-    // Para simplificar ruteo, pasamos ID por body o parametro
     activate_geo_profile_cloud();
 }
 elseif ($method === 'GET' && match_route('geo/zones', $path)) {
@@ -113,7 +121,7 @@ elseif ($method === 'POST' && match_route('schedules/cloud/cancel', $path)) {
 elseif ($method === 'GET' && match_route('schedules/cloud/list', $path)) {
     list_cloud_schedules();
 }
-elseif ($method === 'POST' && match_route('schedules/cron_process', $path)) {
+elseif (($method === 'GET' || $method === 'POST') && match_route('schedules/cron_process', $path)) {
     process_cloud_schedules();
 }
 elseif ($method === 'POST' && match_route('trigger_all_clear', $path)) {
@@ -143,6 +151,12 @@ elseif ($method === 'POST' && match_route('alerts/acknowledge', $path)) {
 elseif ($method === 'POST' && match_route('maintenance/purge', $path)) {
     purge_old_records();
 }
+elseif ($method === 'GET' && match_route('dashboard/global-status', $path)) {
+    get_global_status_cloud();
+}
+elseif ($method === 'GET' && match_route('dashboard/today-readings', $path)) {
+    get_today_readings_cloud();
+}
 else {
     log_api("404 Not Found: $path", 'WARNING');
     json_response(['error' => 'Not Found', 'path' => $path], 404);
@@ -161,7 +175,7 @@ function get_pending_confirmations() {
 function acknowledge_confirmations() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $ids = $input['confirmation_ids'] ?? [];
+        $ids = (is_array($input) && isset($input['confirmation_ids']) && is_array($input['confirmation_ids'])) ? $input['confirmation_ids'] : [];
         if (empty($ids)) json_response(['status' => 'success', 'acknowledged' => 0], 200);
         $pdo = get_db();
         $placeholders = implode(',', array_fill(0, count($ids), '?'));
@@ -185,7 +199,7 @@ function parse_timestamp_ar($iso_str) {
 function receive_confirmation() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $payload = $input['payload'] ?? null;
+        $payload = (is_array($input) && isset($input['payload']) && is_array($input['payload'])) ? $input['payload'] : null;
         if (!$payload) json_response(['error' => 'Invalid structure'], 400);
         $pdo = get_db();
         $conf_id = 'conf_' . uniqid('', true);
@@ -199,7 +213,7 @@ function receive_confirmation() {
         $stmt = $pdo->prepare("INSERT INTO tb_confirmations (id, uid, id_alerta, timestamp, metodo, status, location, sector, estudiantes_cargo, battery, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())");
         $stmt->execute([
             $conf_id,
-            $payload['uid'],
+            $payload['uid'] ?? '',
             $alert_id,
             $formatted_ts,
             $payload['metodo'] ?? 'HOSTING',
@@ -257,8 +271,8 @@ function get_user_status() {
             json_response(['status' => 'not_found', 'data' => ['uid' => $uid, 'active' => false, 'fcm_state' => 'blocked', 'lock_fcm' => true, 'activated' => false]], 200);
         }
 
-        $active = (bool)$row['active'];
-        $fcm_state = strtolower(trim((string)$row['fcm_state']));
+        $active = (bool)($row['active'] ?? false);
+        $fcm_state = strtolower(trim((string)($row['fcm_state'] ?? 'pending')));
         $is_gatillador = (bool)($row['is_gatillador'] ?? false);
 
         $activated = $device_uuid ? false : $active;
@@ -270,22 +284,24 @@ function get_user_status() {
             $devRow = $stDev->fetch();
 
             if ($devRow) {
-                $activated = (bool)$devRow['active'];
+                $activated = (bool)$devRow['active'] || $active;
                 $is_authorized = (bool)$devRow['is_authorized'] && (bool)$devRow['active'] && $is_gatillador && $active;
             } else {
-                $activated = false;
-                $is_authorized = false;
+                $activated = $active;
+                $is_authorized = $is_gatillador && $active;
             }
         }
+
+        log_api("GET_USER_STATUS: uid=$uid, device_uuid=$device_uuid -> active=" . ($active ? '1' : '0') . ", activated=" . ($activated ? '1' : '0') . ", role=" . ($row['role'] ?? 'none'));
 
         json_response(['status' => 'success', 'data' => [
             'uid' => $row['uid'],
             'active' => $active,
-            'role' => $row['role'],
+            'role' => $row['role'] ?? 'estudiante',
             'rank' => $row['rank'] ?? null,
-            'first_name' => $row['first_name'],
-            'last_name' => $row['last_name'],
-            'initial_grade' => $row['initial_grade'],
+            'first_name' => $row['first_name'] ?? '',
+            'last_name' => $row['last_name'] ?? '',
+            'initial_grade' => $row['initial_grade'] ?? '',
             'fcm_state' => $fcm_state,
             'lock_fcm' => ($fcm_state === 'blocked' || !$active),
             'is_authorized' => $is_authorized,
@@ -301,7 +317,6 @@ function get_user_status() {
  */
 function is_crisis_active_cloud($pdo) {
     try {
-        // Obtenemos el mensaje más reciente que sea o crítico o un cierre
         $stmt = $pdo->query("SELECT category, message_type FROM tb_alerts
                             WHERE created_at >= CURDATE()
                             AND (category IN ('EMERGENCY', 'SIMULACRO') OR message_type = 'ALL_CLEAR')
@@ -310,14 +325,16 @@ function is_crisis_active_cloud($pdo) {
 
         if (!$latest) return false;
 
-        // Si lo último fue una alerta crítica, la crisis sigue activa
-        return in_array($latest['category'], ['EMERGENCY', 'SIMULACRO']);
+        return in_array($latest['category'] ?? '', ['EMERGENCY', 'SIMULACRO']);
     } catch (Exception $e) { return false; }
 }
 
 function upsert_device_status() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
+        if (!is_array($input) || empty($input['device_uuid']) || empty($input['uid'])) {
+            json_response(['error' => 'device_uuid y uid requeridos'], 400);
+        }
         $pdo = get_db();
         $sql = "INSERT INTO tb_devices_status (device_uuid, uid, device_name, active, is_authorized)
                 VALUES (?, ?, ?, ?, ?)
@@ -328,8 +345,8 @@ function upsert_device_status() {
             $input['device_uuid'],
             $input['uid'],
             $input['device_name'] ?? null,
-            $input['active'] ? 1 : 0,
-            $input['is_authorized'] ? 1 : 0
+            !empty($input['active']) ? 1 : 0,
+            !empty($input['is_authorized']) ? 1 : 0
         ]);
         json_response(['status' => 'success'], 200);
     } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
@@ -348,9 +365,12 @@ function delete_device_status() {
 function upsert_user_status() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
+        if (!is_array($input) || empty($input['uid'])) {
+            json_response(['error' => 'uid requerido'], 400);
+        }
         $uid = $input['uid'];
         $pdo = get_db();
-        $is_gat = isset($input['is_gatillador']) ? (bool)$input['is_gatillador'] : false;
+        $is_gat = !empty($input['is_gatillador']);
 
         $sql = "INSERT INTO tb_users_status (uid, role, rank, first_name, last_name, initial_grade, device_id, device_name, active, fcm_state, is_gatillador, password_hash, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
@@ -363,14 +383,14 @@ function upsert_user_status() {
         $stmt = $pdo->prepare($sql);
         $stmt->execute([
             $uid,
-            $input['role'],
+            $input['role'] ?? 'estudiante',
             $input['rank'] ?? null,
             $input['first_name'] ?? null,
             $input['last_name'] ?? null,
             $input['initial_grade'] ?? null,
             $input['device_id'] ?? null,
             $input['device_name'] ?? null,
-            $input['active'] ? 1 : 0,
+            !empty($input['active']) ? 1 : 0,
             $input['fcm_state'] ?? 'pending',
             $is_gat ? 1 : 0,
             $input['password_hash'] ?? null
@@ -382,7 +402,7 @@ function upsert_user_status() {
 function bulk_user_status_sync() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $users = $input['users'] ?? [];
+        $users = (is_array($input) && isset($input['users']) && is_array($input['users'])) ? $input['users'] : [];
         if (empty($users)) {
             json_response(['status' => 'success', 'updated' => 0], 200);
         }
@@ -392,7 +412,7 @@ function bulk_user_status_sync() {
 
         $updated_count = 0;
         foreach ($users as $u) {
-            if (empty($u['uid'])) continue;
+            if (!is_array($u) || empty($u['uid'])) continue;
             $stmt_usr->execute([
                 $u['uid'],
                 $u['role'] ?? 'estudiante',
@@ -415,19 +435,22 @@ function bulk_user_status_sync() {
 function receive_alert() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $alert = $input['alert'] ?? null;
-        if (!$alert || !isset($alert['message_id'])) {
+        $alert = (is_array($input) && isset($input['alert']) && is_array($input['alert'])) ? $input['alert'] : null;
+        if (!$alert || empty($alert['message_id'])) {
             json_response(['error' => 'Payload de alerta invalido'], 400);
         }
-        $targets = isset($input['targets']) ? json_encode($input['targets']) : null;
+        $targets_raw = $input['targets'] ?? null;
+        $targets = is_array($targets_raw) ? json_encode($targets_raw) : (is_string($targets_raw) ? $targets_raw : null);
         $pdo = get_db();
-        $stmt = $pdo->prepare("INSERT INTO tb_alerts (message_id, title, body, category, message_type, sender_name, sender_role, targets, created_at, processed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), 1) ON DUPLICATE KEY UPDATE title = VALUES(title), body = VALUES(body)");
+        $stmt = $pdo->prepare("INSERT INTO tb_alerts (message_id, title, body, category, message_type, sender_name, sender_role, targets, created_at, processed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), 1) ON DUPLICATE KEY UPDATE title = VALUES(title), body = VALUES(body), category = VALUES(category), targets = VALUES(targets), sender_name = VALUES(sender_name), sender_role = VALUES(sender_role)");
+        $category = $alert['category'] ?? $alert['type'] ?? 'OPERATIONAL';
+        $message_type = $alert['type'] ?? $alert['category'] ?? $category;
         $stmt->execute([
             $alert['message_id'],
             $alert['title'] ?? 'Alerta Servidor',
             $alert['body'] ?? $alert['message'] ?? '',
-            $alert['category'] ?? 'OPERATIONAL',
-            $alert['type'] ?? null,
+            $category,
+            $message_type,
             $alert['sender_name'] ?? 'Servidor Central',
             $alert['sender_role'] ?? 'Administración',
             $targets
@@ -439,6 +462,9 @@ function receive_alert() {
 function receive_activation_request() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
+        if (!is_array($input)) {
+            json_response(['error' => 'JSON inválido'], 400);
+        }
 
         // --- COMPATIBILIDAD v5.9.6 ---
         $uid = $input['uid'] ?? $input['user_id'] ?? null;
@@ -456,20 +482,8 @@ function receive_activation_request() {
 
         $pdo = get_db();
 
-        // --- RATE LIMITING PROGRESIVO ANTI-BRUTE-FORCE v8.0.9 ---
-        // SOLO incrementa el contador ante INTENTOS FALLIDOS (códigos usados o incorrectos)
         $ip_client = $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
-        $pdo->exec("CREATE TABLE IF NOT EXISTS tb_activation_rate_limit (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            ip VARCHAR(64) NOT NULL,
-            attempts INT NOT NULL DEFAULT 0,
-            block_level INT NOT NULL DEFAULT 0,
-            last_attempt DATETIME NOT NULL,
-            block_until DATETIME DEFAULT NULL,
-            UNIQUE KEY uk_ip (ip)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
-        // Verificar si la IP está bloqueada activamente por fallos previos
         $stLimit = $pdo->prepare("SELECT attempts, block_level, block_until, TIMESTAMPDIFF(SECOND, NOW(), block_until) as wait_sec FROM tb_activation_rate_limit WHERE ip = ?");
         $stLimit->execute([$ip_client]);
         $limitRow = $stLimit->fetch();
@@ -479,20 +493,9 @@ function receive_activation_request() {
             json_response(['error' => "Demasiados intentos fallidos de activación. Por seguridad, su IP ha sido pausada temporalmente. Por favor espere {$wait_sec} segundos antes de reintentar."], 429);
         }
 
-        // --- CONTROL MONOUSO: Verificar si el código ya fue consumido anteriormente ---
-        $pdo->exec("CREATE TABLE IF NOT EXISTS tb_activations_used (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            uid VARCHAR(64) NOT NULL,
-            code VARCHAR(64) NOT NULL,
-            device_uuid VARCHAR(128) NOT NULL,
-            used_at DATETIME NOT NULL,
-            UNIQUE KEY uk_uid_code (uid, code)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
         $stUsed = $pdo->prepare("SELECT id FROM tb_activations_used WHERE uid = ? AND code = ? AND device_uuid != ?");
         $stUsed->execute([$uid, $code, $uuid]);
         if ($stUsed->fetch()) {
-            // REGISTRAR INTENTO FALLIDO ANTE CÓDIGO YA USADO / INVÁLIDO (Tolerancia: 10 intentos)
             $current_attempts = $limitRow ? ((int)$limitRow['attempts'] + 1) : 1;
             $block_level = $limitRow ? (int)$limitRow['block_level'] : 0;
             if ($current_attempts >= 10) {
@@ -505,20 +508,22 @@ function receive_activation_request() {
             json_response(['error' => 'Este código de activación ya fue utilizado previamente. Solicite un nuevo código.'], 400);
         }
 
-        // Si la activación es válida, limpiar bloqueos/fallos acumulados para esta IP
         $pdo->prepare("UPDATE tb_activation_rate_limit SET attempts = 0, block_until = NULL WHERE ip = ?")->execute([$ip_client]);
         $stMark = $pdo->prepare("INSERT INTO tb_activations_used (uid, code, device_uuid, used_at) VALUES (?, ?, ?, NOW()) ON DUPLICATE KEY UPDATE used_at = NOW()");
         $stMark->execute([$uid, $code, $uuid]);
 
-        // Obtener el rol y privilegio real de la cuenta desde tb_users_status
         $stUserRole = $pdo->prepare("SELECT first_name, last_name, role, is_gatillador FROM tb_users_status WHERE uid = ?");
         $stUserRole->execute([$uid]);
         $userRow = $stUserRole->fetch();
 
-        $real_role = ($userRow && !empty($userRow['role'])) ? $userRow['role'] : ($input['role'] ?? 'estudiante');
+        $real_role = (is_array($userRow) && !empty($userRow['role'])) ? $userRow['role'] : ($input['role'] ?? 'estudiante');
         $is_gatillador_user = ($userRow && (int)($userRow['is_gatillador'] ?? 0) === 1) || (strtolower($real_role) === 'gatillador');
 
-        // Guardar la solicitud con processed = 0 para que la PC local del Servidor la absorba en su radar
+        if (!$userRow) {
+            $stInsUsr = $pdo->prepare("INSERT INTO tb_users_status (uid, role, active, created_at, updated_at) VALUES (?, ?, 1, NOW(), NOW()) ON DUPLICATE KEY UPDATE active = 1, updated_at = NOW()");
+            $stInsUsr->execute([$uid, $real_role]);
+        }
+
         $sql = "INSERT INTO tb_activations (id, uid, code, device_uuid, fcm_token, role, received_at, processed)
                 VALUES (?, ?, ?, ?, ?, ?, NOW(), 0)
                 ON DUPLICATE KEY UPDATE
@@ -538,7 +543,6 @@ function receive_activation_request() {
             $real_role
         ]);
 
-        // Si auto_approve está activado (por defecto en el QR), registrar inmediatamente el dispositivo en tb_devices_status
         if ($auto_approve) {
             $is_auth = $is_gatillador_user ? 1 : 0;
             $stDev = $pdo->prepare("INSERT INTO tb_devices_status (device_uuid, uid, device_name, active, is_authorized)
@@ -552,11 +556,10 @@ function receive_activation_request() {
                 $is_auth
             ]);
 
-            // Enviar notificación FCM de Bienvenida y Activación Exitosa desde la Nube
             $fcm_token = $input['fcm_token'] ?? '';
             if (!empty($fcm_token) && $fcm_token !== 'PENDING_TOKEN') {
                 try {
-                    $first_name = $userRow['first_name'] ?? 'Usuario';
+                    $first_name = (is_array($userRow) && !empty($userRow['first_name'])) ? $userRow['first_name'] : 'Usuario';
 
                     $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
                     if (file_exists($service_account_file)) {
@@ -574,12 +577,25 @@ function receive_activation_request() {
                         ];
                         send_fcm_v1_message($fcm_token, '¡Sincronización Exitosa!', "Bienvenido al sistema institucional, $first_name.", $fcm_payload, $service_account_file);
                     }
-                } catch (Exception $e) { log_api("Error FCM bienvenida Nube: " . $e->getMessage(), 'WARNING'); }
+                } catch (Throwable $e) { log_api("Error FCM bienvenida Nube: " . $e->getMessage(), 'WARNING'); }
             }
         }
 
-        json_response(['status' => 'success', 'data' => ['auto_approved' => $auto_approve]], 200);
-    } catch (Exception $e) {
+        $display_name = is_array($userRow) ? trim(($userRow['first_name'] ?? '') . ' ' . ($userRow['last_name'] ?? '')) : 'Usuario';
+        if (empty($display_name)) $display_name = 'Usuario';
+
+        json_response([
+            'status' => 'success',
+            'message' => 'Dispositivo registrado e inicio de activación completado',
+            'data' => [
+                'uid' => $uid,
+                'user_name' => $display_name,
+                'user_role' => $real_role,
+                'device_id' => 1,
+                'is_gatillador' => (bool)$is_gatillador_user
+            ]
+        ], 200);
+    } catch (Throwable $e) {
         log_api("Error en activacion: " . $e->getMessage(), 'ERROR');
         json_response(['error' => 'Error 500: ' . $e->getMessage()], 500);
     }
@@ -596,7 +612,7 @@ function get_pending_activations() {
 function acknowledge_activations() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $ids = $input['activation_ids'] ?? [];
+        $ids = (is_array($input) && isset($input['activation_ids']) && is_array($input['activation_ids'])) ? $input['activation_ids'] : [];
         if (empty($ids)) json_response(['status' => 'success'], 200);
         $pdo = get_db();
         $placeholders = implode(',', array_fill(0, count($ids), '?'));
@@ -609,23 +625,14 @@ function acknowledge_activations() {
 function revoke_activation_code() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $uid = $input['uid'] ?? null;
-        $code = $input['code'] ?? null;
+        $uid = (is_array($input) && isset($input['uid'])) ? $input['uid'] : null;
+        $code = (is_array($input) && isset($input['code'])) ? $input['code'] : null;
 
         if (!$uid || !$code) {
             json_response(['error' => 'UID y Código requeridos para revocar.'], 400);
         }
 
         $pdo = get_db();
-        $pdo->exec("CREATE TABLE IF NOT EXISTS tb_activations_used (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            uid VARCHAR(64) NOT NULL,
-            code VARCHAR(64) NOT NULL,
-            device_uuid VARCHAR(128) NOT NULL,
-            used_at DATETIME NOT NULL,
-            UNIQUE KEY uk_uid_code (uid, code)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
         $stRev = $pdo->prepare("INSERT INTO tb_activations_used (uid, code, device_uuid, used_at) VALUES (?, ?, 'REVOKED_BY_ADMIN', NOW()) ON DUPLICATE KEY UPDATE device_uuid = 'REVOKED_BY_ADMIN', used_at = NOW()");
         $stRev->execute([$uid, $code]);
 
@@ -636,6 +643,7 @@ function revoke_activation_code() {
 function delete_user_cloud() {
     try {
         $uid = $_GET['uid'] ?? null;
+        if (!$uid) json_response(['error' => 'uid requerido'], 400);
         $pdo = get_db();
         $pdo->prepare("DELETE FROM tb_users_status WHERE uid = ?")->execute([$uid]);
         $pdo->prepare("DELETE FROM tb_activations WHERE uid = ?")->execute([$uid]);
@@ -723,19 +731,6 @@ function create_cloud_schedule() {
         }
 
         $pdo = get_db();
-        $pdo->exec("CREATE TABLE IF NOT EXISTS tb_cloud_schedules (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            title VARCHAR(255) NOT NULL,
-            message TEXT NOT NULL,
-            category VARCHAR(64) NOT NULL DEFAULT 'OPERATIONAL',
-            targets TEXT NOT NULL,
-            send_at DATETIME NOT NULL,
-            processed TINYINT(1) NOT NULL DEFAULT 0,
-            created_at DATETIME NOT NULL,
-            processed_at DATETIME DEFAULT NULL,
-            INDEX idx_send_processed (processed, send_at)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
         $stmt = $pdo->prepare("INSERT INTO tb_cloud_schedules (title, message, category, targets, send_at, processed, created_at) VALUES (?, ?, ?, ?, ?, 0, NOW())");
         $stmt->execute([$title, $message, $category, json_encode($targets), $send_at]);
 
@@ -752,7 +747,7 @@ function create_cloud_schedule() {
 function cancel_cloud_schedule() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $schedule_id = $input['id'] ?? null;
+        $schedule_id = (is_array($input) && isset($input['id'])) ? $input['id'] : null;
         $pdo = get_db();
 
         if ($schedule_id) {
@@ -792,27 +787,12 @@ function process_cloud_schedules() {
     $lock_acquired = false;
     try {
         $pdo = get_db();
-        $pdo->exec("CREATE TABLE IF NOT EXISTS tb_cloud_schedules (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            title VARCHAR(255) NOT NULL,
-            message TEXT NOT NULL,
-            category VARCHAR(64) NOT NULL DEFAULT 'OPERATIONAL',
-            targets TEXT NOT NULL,
-            send_at DATETIME NOT NULL,
-            processed TINYINT(1) NOT NULL DEFAULT 0,
-            created_at DATETIME NOT NULL,
-            processed_at DATETIME DEFAULT NULL,
-            INDEX idx_send_processed (processed, send_at)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
         $lock_stmt = $pdo->query("SELECT GET_LOCK('angel_guardian_cloud_schedule_processor', 0)");
         $lock_acquired = (int)$lock_stmt->fetchColumn() === 1;
         if (!$lock_acquired) {
             json_response(['status' => 'busy', 'processed_count' => 0], 200);
         }
 
-        // A previous worker may have died after claiming a row. The named lock
-        // guarantees no live processor is still using the processing state.
         $pdo->exec("UPDATE tb_cloud_schedules SET processed = 0, processed_at = NULL WHERE processed = 3");
         $stmt = $pdo->prepare("SELECT id, title, message, category, targets, send_at FROM tb_cloud_schedules WHERE processed = 0 AND send_at <= NOW() ORDER BY send_at ASC LIMIT 10");
         $stmt->execute();
@@ -831,7 +811,7 @@ function process_cloud_schedules() {
                 continue;
             }
 
-            $targets_arr = json_decode($sched['targets'], true);
+            $targets_arr = json_decode($sched['targets'] ?? '[]', true);
             if (!is_array($targets_arr) || !$targets_arr) {
                 error_log("Angel Guardian: cloud schedule {$id} has an invalid or empty audience.");
                 $release = $pdo->prepare("UPDATE tb_cloud_schedules SET processed = 2, processed_at = NOW() WHERE id = ? AND processed = 3");
@@ -839,38 +819,15 @@ function process_cloud_schedules() {
                 $failed_count++;
                 continue;
             }
-            $allowed_targets = [
-                'estudiante' => 'estudiante',
-                'estudiantes' => 'estudiante',
-                'students' => 'estudiante',
-                'personal' => 'personal',
-                'staff' => 'personal',
-                'familia' => 'familia',
-                'familias' => 'familia',
-                'familiar' => 'familia',
-                'families' => 'familia',
-            ];
-            $normalized_targets = [];
-            foreach ($targets_arr as $target) {
-                if (!is_string($target)) {
-                    $normalized_targets = [];
-                    break;
-                }
-                $key = strtolower(trim($target));
-                if (!isset($allowed_targets[$key])) {
-                    $normalized_targets = [];
-                    break;
-                }
-                $normalized_targets[$allowed_targets[$key]] = true;
-            }
-            if (!$normalized_targets) {
+
+            $topics_arr = resolve_fcm_topics($targets_arr);
+            if (empty($topics_arr)) {
                 error_log("Angel Guardian: cloud schedule {$id} has an unsupported audience.");
                 $release = $pdo->prepare("UPDATE tb_cloud_schedules SET processed = 2, processed_at = NOW() WHERE id = ? AND processed = 3");
                 $release->execute([$id]);
                 $failed_count++;
                 continue;
             }
-            $targets_arr = array_keys($normalized_targets);
 
             $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
             $access_token = get_fcm_access_token($service_account_file);
@@ -880,13 +837,7 @@ function process_cloud_schedules() {
             } else {
                 $fcm_url = 'https://fcm.googleapis.com/v1/projects/angel-guardian-717/messages:send';
 
-                foreach ($targets_arr as $tgt) {
-                    $norm_tgt = strtolower(trim((string)$tgt));
-                    if ($norm_tgt === 'familia' || $norm_tgt === 'familias' || $norm_tgt === 'familiar') {
-                        $topic = "alerts_familiar";
-                    } else {
-                        $topic = "alerts_" . $norm_tgt;
-                    }
+                foreach ($topics_arr as $topic) {
                     $fcm_payload = [
                         'message' => [
                             'topic' => $topic,
@@ -959,9 +910,9 @@ function process_cloud_schedules() {
 function relay_alert_to_firebase() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $uid = $input['uid'] ?? null;
-        $targets = $input['targets'] ?? [];
-        $alert = $input['alert'] ?? null;
+        $uid = (is_array($input) && isset($input['uid'])) ? $input['uid'] : null;
+        $targets = (is_array($input) && isset($input['targets']) && is_array($input['targets'])) ? $input['targets'] : [];
+        $alert = (is_array($input) && isset($input['alert']) && is_array($input['alert'])) ? $input['alert'] : null;
 
         if (!$uid || empty($targets) || !$alert) {
             json_response(['error' => 'UID, targets y alert son requeridos'], 400);
@@ -972,21 +923,26 @@ function relay_alert_to_firebase() {
         $stmt->execute([$uid]);
         $user = $stmt->fetch();
 
-        if (!$user || !$user['active'] || !$user['is_gatillador']) {
+        if (!$user || !empty($user['active']) === false || !empty($user['is_gatillador']) === false) {
             json_response(['error' => 'No autorizado para disparar alertas'], 403);
         }
 
+        $msg_id = $alert['message_id'] ?? ('MSG-' . uniqid());
+        $title = $alert['title'] ?? 'Alerta Móvil';
+        $alert_msg = $alert['message'] ?? $alert['body'] ?? '';
+        $category = $alert['category'] ?? $alert['type'] ?? 'EMERGENCY';
+        $message_type = $alert['type'] ?? $alert['category'] ?? $category;
         $sender_name = trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? '')) ?: ($alert['sender_name'] ?? 'Gatillador Móvil');
         $sender_role = $user['role'] ?? ($alert['sender_role'] ?? 'Gatillador');
 
         // Guardar registro de la alerta en tb_alerts para recolección y peritaje en Servidor Python
-        $stmt_ins = $pdo->prepare("INSERT INTO tb_alerts (message_id, title, body, category, message_type, sender_name, sender_role, targets, created_at, processed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), 0) ON DUPLICATE KEY UPDATE title = VALUES(title)");
+        $stmt_ins = $pdo->prepare("INSERT INTO tb_alerts (message_id, title, body, category, message_type, sender_name, sender_role, targets, created_at, processed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), 0) ON DUPLICATE KEY UPDATE title = VALUES(title), body = VALUES(body), category = VALUES(category), targets = VALUES(targets), sender_name = VALUES(sender_name), sender_role = VALUES(sender_role)");
         $stmt_ins->execute([
-            $alert['message_id'],
-            $alert['title'],
-            $alert['message'] ?? $alert['body'] ?? '',
-            $alert['category'] ?? 'EMERGENCY',
-            $alert['type'] ?? 'EMERGENCY',
+            $msg_id,
+            $title,
+            $alert_msg,
+            $category,
+            $message_type,
             $sender_name,
             $sender_role,
             json_encode($targets)
@@ -1002,42 +958,33 @@ function relay_alert_to_firebase() {
             json_response(['error' => 'Error de autenticación con Google'], 500);
         }
 
-        $project_id = json_decode(file_get_contents($service_account_file), true)['project_id'];
+        $service_key_raw = file_get_contents($service_account_file);
+        $service_key_json = json_decode($service_key_raw, true);
+        $project_id = is_array($service_key_json) ? ($service_key_json['project_id'] ?? null) : null;
+        if (!$project_id) {
+            json_response(['error' => 'serviceAccountKey no contiene project_id'], 500);
+        }
+
         $url = "https://fcm.googleapis.com/v1/projects/$project_id/messages:send";
 
         $results = [];
-        $resolved_topics = [];
-        foreach ($targets as $target) {
-            $t = strtolower(trim((string)$target));
-            if ($t === 'estudiantes' || $t === 'estudiante' || $t === 'alumnos') {
-                $resolved_topics[] = 'alerts_estudiante';
-                $resolved_topics[] = 'alerts_estudiantes';
-            } elseif ($t === 'personal' || $t === 'docentes' || $t === 'profesores') {
-                $resolved_topics[] = 'alerts_personal';
-            } elseif ($t === 'familias' || $t === 'familia' || $t === 'familiar' || $t === 'tutores') {
-                $resolved_topics[] = 'alerts_familiar';
-                $resolved_topics[] = 'alerts_familia';
-            } else {
-                $resolved_topics[] = "alerts_" . $t;
-            }
-        }
-        $resolved_topics = array_unique($resolved_topics);
+        $resolved_topics = resolve_fcm_topics($targets);
 
         foreach ($resolved_topics as $topic) {
             $payload = [
                 'message' => [
                     'topic' => $topic,
                     'data' => [
-                        'message_id' => $alert['message_id'],
-                        'title' => $alert['title'],
-                        'message' => $alert['message'],
-                        'category' => $alert['category'] ?? 'EMERGENCY',
-                        'sender_name' => $alert['sender_name'] ?? 'Relay Nube',
-                        'sender_role' => $alert['sender_role'] ?? 'Gatillador',
+                        'message_id' => $msg_id,
+                        'title' => $title,
+                        'message' => $alert_msg,
+                        'category' => $category,
+                        'sender_name' => $sender_name,
+                        'sender_role' => $sender_role,
                         'sent_time' => date('c'),
                         'source' => 'CLOUD_RELAY'
                     ],
-                    'android' => ['priority' => 'high', 'ttl' => '0s']
+                    'android' => ['priority' => 'high', 'ttl' => '86400s']
                 ]
             ];
 
@@ -1050,7 +997,7 @@ function relay_alert_to_firebase() {
             $res_raw = curl_exec($ch);
             $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
             curl_close($ch);
-            $results[$target] = ($status === 200);
+            $results[$topic] = ($status === 200);
         }
 
         json_response(['status' => 'success', 'results' => $results], 200);
@@ -1060,19 +1007,17 @@ function relay_alert_to_firebase() {
 function remote_all_clear() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $uid = $input['uid'] ?? null;
-        $message_id = $input['message_id'] ?? null;
+        $uid = (is_array($input) && isset($input['uid'])) ? $input['uid'] : null;
+        $message_id = (is_array($input) && isset($input['message_id'])) ? $input['message_id'] : null;
 
         if (!$uid || !$message_id) json_response(['error' => 'UID and message_id required'], 400);
 
         $pdo = get_db();
-        // 1. Validar Gatillador
         $st = $pdo->prepare("SELECT active, is_gatillador FROM tb_users_status WHERE uid = ?");
         $st->execute([$uid]);
         $user = $st->fetch();
-        if (!$user || !$user['active'] || !$user['is_gatillador']) json_response(['error' => 'No autorizado'], 403);
+        if (!$user || empty($user['active']) || empty($user['is_gatillador'])) json_response(['error' => 'No autorizado'], 403);
 
-        // 2. Obtener alerta y audiencia
         $stA = $pdo->prepare("SELECT title, targets FROM tb_alerts WHERE message_id = ?");
         $stA->execute([$message_id]);
         $alert = $stA->fetch();
@@ -1080,29 +1025,33 @@ function remote_all_clear() {
 
         $targets = json_decode($alert['targets'] ?? '[]', true) ?: ['estudiantes', 'personal'];
 
-        // 3. Preparar Notificación ALL_CLEAR
         $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
         if (!file_exists($service_account_file)) json_response(['error' => 'Configuracion FCM faltante'], 500);
 
         $access_token = get_fcm_access_token($service_account_file);
-        $project_id = json_decode(file_get_contents($service_account_file), true)['project_id'];
+        $service_key_json = json_decode(file_get_contents($service_account_file), true);
+        $project_id = is_array($service_key_json) ? ($service_key_json['project_id'] ?? null) : null;
+        if (!$access_token || !$project_id) json_response(['error' => 'Error de autenticación FCM'], 500);
+
         $url = "https://fcm.googleapis.com/v1/projects/$project_id/messages:send";
 
-        $is_simulacro = (stripos($alert['title'] ?? '', 'SIMULACRO') !== false);
+        $alert_title = $alert['title'] ?? 'Alerta';
+        $is_simulacro = (stripos($alert_title, 'SIMULACRO') !== false);
 
         if ($is_simulacro) {
             $title = "🟣 SIMULACRO FINALIZADO";
-            $body = "El ejercicio de entrenamiento '{$alert['title']}' ha concluido con éxito. Se retoman las actividades normales. Gracias por su participación.";
+            $body = "El ejercicio de entrenamiento '{$alert_title}' ha concluido con éxito. Se retoman las actividades normales. Gracias por su participación.";
         } else {
             $title = "✅ PROTOCOLO FINALIZADO - TODO DESPEJADO";
-            $body = "La situación de alerta '{$alert['title']}' ha concluido satisfactoriamente. Se retorna a la actividad normal en el establecimiento bajo indicación directiva.";
+            $body = "La situación de alerta '{$alert_title}' ha concluido satisfactoriamente. Se retorna a la actividad normal en el establecimiento bajo indicación directiva.";
         }
 
         $results = [];
-        foreach ($targets as $target) {
+        $topics = resolve_fcm_topics($targets);
+        foreach ($topics as $topic) {
             $payload = [
                 'message' => [
-                    'topic' => "alerts_" . strtolower($target),
+                    'topic' => $topic,
                     'data' => [
                         'message_id' => 'CLEAR-' . uniqid(),
                         'title' => $title,
@@ -1126,7 +1075,7 @@ function remote_all_clear() {
             $res = curl_exec($ch);
             $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
             curl_close($ch);
-            $results[$target] = ($code === 200);
+            $results[$topic] = ($code === 200);
         }
 
         json_response(['status' => 'success', 'results' => $results], 200);
@@ -1136,29 +1085,33 @@ function remote_all_clear() {
 function remote_global_all_clear() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $uid = $input['uid'] ?? null;
+        $uid = (is_array($input) && isset($input['uid'])) ? $input['uid'] : null;
 
         if (!$uid) json_response(['error' => 'UID required'], 400);
 
         $pdo = get_db();
-        // 1. Validar Gatillador
         $st = $pdo->prepare("SELECT active, is_gatillador FROM tb_users_status WHERE uid = ?");
         $st->execute([$uid]);
         $user = $st->fetch();
-        if (!$user || !$user['active'] || !$user['is_gatillador']) json_response(['error' => 'No autorizado'], 403);
+        if (!$user || empty($user['active']) || empty($user['is_gatillador'])) json_response(['error' => 'No autorizado'], 403);
 
         $targets = ['estudiantes', 'personal', 'familia'];
 
-        // 2. Preparar Notificación GLOBAL
         $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
         $access_token = get_fcm_access_token($service_account_file);
-        $project_id = json_decode(file_get_contents($service_account_file), true)['project_id'];
+        $service_key_json = json_decode(file_get_contents($service_account_file), true);
+        $project_id = is_array($service_key_json) ? ($service_key_json['project_id'] ?? null) : null;
+        if (!$access_token || !$project_id) json_response(['error' => 'Error de autenticación FCM'], 500);
+
         $url = "https://fcm.googleapis.com/v1/projects/$project_id/messages:send";
 
         $stA = $pdo->query("SELECT title, category FROM tb_alerts WHERE created_at >= CURDATE() AND category IN ('EMERGENCY', 'SIMULACRO') ORDER BY created_at DESC LIMIT 1");
         $latestAlert = $stA->fetch();
 
-        $is_simulacro = $latestAlert && (stripos($latestAlert['title'] ?? '', 'SIMULACRO') !== false || stripos($latestAlert['category'] ?? '', 'SIMULACRO') !== false);
+        $is_simulacro = is_array($latestAlert) && (
+            (isset($latestAlert['title']) && stripos($latestAlert['title'], 'SIMULACRO') !== false) ||
+            (isset($latestAlert['category']) && stripos($latestAlert['category'], 'SIMULACRO') !== false)
+        );
 
         if ($is_simulacro) {
             $title = "🟣 SIMULACRO FINALIZADO";
@@ -1169,10 +1122,11 @@ function remote_global_all_clear() {
         }
 
         $results = [];
-        foreach ($targets as $target) {
+        $topics = resolve_fcm_topics($targets);
+        foreach ($topics as $topic) {
             $payload = [
                 'message' => [
-                    'topic' => "alerts_" . strtolower($target),
+                    'topic' => $topic,
                     'data' => [
                         'message_id' => 'CLEAR-GLOBAL-' . uniqid(),
                         'title' => $title,
@@ -1195,7 +1149,7 @@ function remote_global_all_clear() {
             $res = curl_exec($ch);
             $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
             curl_close($ch);
-            $results[$target] = ($code === 200);
+            $results[$topic] = ($code === 200);
         }
 
         json_response(['status' => 'success', 'results' => $results], 200);
@@ -1246,21 +1200,122 @@ function get_fcm_access_token($key_file = null) {
     return json_decode($response, true)['access_token'] ?? null;
 }
 
+/**
+ * Resolución unificada de canales/tópicos FCM canónicos en singular.
+ */
+function resolve_fcm_topics($targets) {
+    if (!is_array($targets)) {
+        $targets = [$targets];
+    }
+    $resolved = [];
+    foreach ($targets as $target) {
+        $t = strtolower(trim((string)$target));
+        if (in_array($t, ['estudiantes', 'estudiante', 'alumnos', 'alumno'])) {
+            $resolved[] = 'alerts_estudiante';
+        } elseif (in_array($t, ['personal', 'docentes', 'profesores', 'staff'])) {
+            $resolved[] = 'alerts_personal';
+        } elseif (in_array($t, ['familias', 'familia', 'familiar', 'tutores', 'tutor'])) {
+            $resolved[] = 'alerts_familiar';
+        } elseif (in_array($t, ['todos', 'all'])) {
+            $resolved[] = 'todos';
+        } elseif (!empty($t)) {
+            $resolved[] = (strpos($t, 'alerts_') === 0) ? $t : 'alerts_' . $t;
+        }
+    }
+    return array_values(array_unique($resolved));
+}
+
+/**
+ * Envía un mensaje FCM HTTP v1 directo a un dispositivo usando su token FCM.
+ */
+function send_fcm_v1_message($fcm_token, $title, $body, $data_payload = [], $key_file = null) {
+    if (!$key_file) {
+        $key_file = __DIR__ . '/firebase/serviceAccountKey.json';
+    }
+    if (!file_exists($key_file) || empty($fcm_token) || $fcm_token === 'PENDING_TOKEN') {
+        return false;
+    }
+
+    $access_token = get_fcm_access_token($key_file);
+    if (!$access_token) {
+        log_api("send_fcm_v1_message: No se pudo obtener access_token FCM", 'WARNING');
+        return false;
+    }
+
+    $key_data = json_decode(file_get_contents($key_file), true);
+    $project_id = is_array($key_data) ? ($key_data['project_id'] ?? null) : null;
+    if (!$project_id) {
+        log_api("send_fcm_v1_message: project_id no encontrado en serviceAccountKey.json", 'WARNING');
+        return false;
+    }
+
+    $url = "https://fcm.googleapis.com/v1/projects/$project_id/messages:send";
+
+    $string_data = [];
+    if (is_array($data_payload)) {
+        foreach ($data_payload as $k => $v) {
+            $string_data[(string)$k] = is_bool($v) ? ($v ? 'true' : 'false') : (string)$v;
+        }
+    }
+
+    $payload = [
+        'message' => [
+            'token' => $fcm_token,
+            'notification' => [
+                'title' => $title,
+                'body' => $body,
+            ],
+            'data' => $string_data,
+            'android' => [
+                'priority' => 'high',
+                'notification' => [
+                    'sound' => 'default',
+                    'channel_id' => 'emergency_channel'
+                ]
+            ]
+        ]
+    ];
+
+    $ch = curl_init();
+    curl_setopt($ch, CURLOPT_URL, $url);
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, [
+        'Authorization: Bearer ' . $access_token,
+        'Content-Type: application/json'
+    ]);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 15);
+    $res_raw = curl_exec($ch);
+    $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+
+    $success = ($status >= 200 && $status < 300);
+    if (!$success) {
+        log_api("send_fcm_v1_message falló (HTTP $status): $res_raw", 'WARNING');
+    }
+    return $success;
+}
+
 function remote_gatillador_login() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
+        if (!is_array($input) || empty($input['uid']) || empty($input['password'])) {
+            json_response(['error' => 'Credenciales requeridas'], 400);
+        }
         $pdo = get_db();
         $stmt = $pdo->prepare("SELECT password_hash, first_name, last_name, role, active, is_gatillador FROM tb_users_status WHERE uid = ?");
         $stmt->execute([$input['uid']]);
         $user = $stmt->fetch();
-        if (!$user || !$user['is_gatillador'] || !$user['active'] || !verify_pbkdf2_password($input['password'], $user['password_hash'])) {
+        if (!$user || empty($user['is_gatillador']) || empty($user['active']) || !verify_pbkdf2_password($input['password'], $user['password_hash'] ?? '')) {
              json_response(['error' => 'Credenciales invalidas'], 401);
         }
         if (!empty($input['device_uuid'])) {
             $stUp = $pdo->prepare("INSERT INTO tb_devices_status (device_uuid, uid, active, is_authorized) VALUES (?, ?, TRUE, TRUE) ON DUPLICATE KEY UPDATE active = TRUE, is_authorized = TRUE");
             $stUp->execute([$input['device_uuid'], $input['uid']]);
         }
-        json_response(['status' => 'success', 'token' => 'CLOUD_SESSION_TOKEN', 'is_authorized' => true, 'name' => trim($user['first_name'].' '.$user['last_name']), 'role' => $user['role']], 200);
+        json_response(['status' => 'success', 'token' => 'CLOUD_SESSION_TOKEN', 'is_authorized' => true, 'name' => trim(($user['first_name'] ?? '').' '.($user['last_name'] ?? '')), 'role' => $user['role'] ?? 'Gatillador'], 200);
     } catch (Exception $e) { json_response(['error' => 'Error interno'], 500); }
 }
 
@@ -1298,7 +1353,7 @@ function get_alert_by_id() {
 function acknowledge_alerts() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $ids = $input['message_ids'] ?? [];
+        $ids = (is_array($input) && isset($input['message_ids']) && is_array($input['message_ids'])) ? $input['message_ids'] : [];
         if (empty($ids)) json_response(['status' => 'success'], 200);
         $pdo = get_db();
         $placeholders = implode(',', array_fill(0, count($ids), '?'));
@@ -1323,9 +1378,8 @@ function get_geo_profiles_cloud() {
 function create_geo_profile_cloud() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $name = $input['name'] ?? 'Nuevo Mapa';
+        $name = (is_array($input) && !empty($input['name'])) ? $input['name'] : 'Nuevo Mapa';
         $pdo = get_db();
-        // Si es el primero, lo marcamos activo
         $stCount = $pdo->query("SELECT COUNT(*) FROM tb_geo_profiles");
         $isActive = ($stCount->fetchColumn() == 0) ? 1 : 0;
 
@@ -1338,7 +1392,7 @@ function create_geo_profile_cloud() {
 function activate_geo_profile_cloud() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $profile_id = $input['profile_id'] ?? null;
+        $profile_id = (is_array($input) && isset($input['profile_id'])) ? $input['profile_id'] : null;
         if (!$profile_id) json_response(['error' => 'ID requerido'], 400);
         $pdo = get_db();
         $pdo->query("UPDATE tb_geo_profiles SET is_active = 0");
@@ -1359,8 +1413,8 @@ function get_geo_zones_cloud() {
         }
         $zones = [];
         while($row = $stmt->fetch()) {
-            $row['is_master_perimeter'] = (bool)$row['is_master_perimeter'];
-            $row['coordinates'] = json_decode($row['coordinates'], true);
+            $row['is_master_perimeter'] = (bool)($row['is_master_perimeter'] ?? false);
+            $row['coordinates'] = json_decode($row['coordinates'] ?? '[]', true);
             $zones[] = $row;
         }
         json_response(['status' => 'success', 'data' => ['zones' => $zones]], 200);
@@ -1370,13 +1424,17 @@ function get_geo_zones_cloud() {
 function save_geo_zone_cloud() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
+        if (!is_array($input) || empty($input['profile_id']) || empty($input['name'])) {
+            json_response(['error' => 'profile_id y name requeridos'], 400);
+        }
         $pdo = get_db();
-        $stmt = $pdo->prepare("INSERT INTO tb_school_zones (profile_id, name, is_master_perimeter, coordinates) VALUES (?, ?, ?, ?)");
+        $stmt = $pdo->prepare("INSERT INTO tb_school_zones (profile_id, name, is_master_perimeter, color, coordinates) VALUES (?, ?, ?, ?, ?)");
         $stmt->execute([
             $input['profile_id'],
             $input['name'],
-            $input['is_master'] ? 1 : 0,
-            json_encode($input['coordinates'])
+            !empty($input['is_master']) ? 1 : 0,
+            $input['color'] ?? '#2563EB',
+            json_encode($input['coordinates'] ?? [])
         ]);
         json_response(['status' => 'success', 'id' => $pdo->lastInsertId()], 201);
     } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
@@ -1395,11 +1453,12 @@ function delete_geo_zone_cloud() {
 function export_geo_config_cloud() {
     try {
         $pdo = get_db();
-        $stmt = $pdo->query("SELECT name, is_master_perimeter as is_master, coordinates FROM tb_school_zones");
+        $stmt = $pdo->query("SELECT name, is_master_perimeter as is_master, color, coordinates FROM tb_school_zones");
         $zones = [];
         while($row = $stmt->fetch()) {
-            $row['is_master'] = (bool)$row['is_master'];
-            $row['coordinates'] = json_decode($row['coordinates'], true);
+            $row['is_master'] = (bool)($row['is_master'] ?? false);
+            $row['color'] = $row['color'] ?? '#2563EB';
+            $row['coordinates'] = json_decode($row['coordinates'] ?? '[]', true);
             $zones[] = $row;
         }
         json_response(['status' => 'success', 'data' => ['zones' => $zones]], 200);
@@ -1409,12 +1468,11 @@ function export_geo_config_cloud() {
 function import_geo_config_cloud() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $zones = $input['zones'] ?? [];
+        $zones = (is_array($input) && isset($input['zones']) && is_array($input['zones'])) ? $input['zones'] : [];
         $pdo = get_db();
 
         $pdo->beginTransaction();
 
-        // 1. Obtener o crear perfil por defecto
         $stP = $pdo->query("SELECT id FROM tb_geo_profiles WHERE is_active = 1 LIMIT 1");
         $profile_id = $stP->fetchColumn();
         if (!$profile_id) {
@@ -1422,17 +1480,17 @@ function import_geo_config_cloud() {
             $profile_id = $pdo->lastInsertId();
         }
 
-        // 2. Limpiar zonas actuales del perfil
         $pdo->prepare("DELETE FROM tb_school_zones WHERE profile_id = ?")->execute([$profile_id]);
 
-        // 3. Insertar nuevas
-        $stmt = $pdo->prepare("INSERT INTO tb_school_zones (profile_id, name, is_master_perimeter, coordinates) VALUES (?, ?, ?, ?)");
+        $stmt = $pdo->prepare("INSERT INTO tb_school_zones (profile_id, name, is_master_perimeter, color, coordinates) VALUES (?, ?, ?, ?, ?)");
         foreach($zones as $z) {
+            if (!is_array($z)) continue;
             $stmt->execute([
                 $profile_id,
-                $z['name'],
-                (isset($z['is_master']) && $z['is_master']) ? 1 : 0,
-                json_encode($z['coordinates'])
+                $z['name'] ?? 'Zona',
+                !empty($z['is_master']) ? 1 : 0,
+                $z['color'] ?? '#2563EB',
+                json_encode($z['coordinates'] ?? [])
             ]);
         }
 
@@ -1475,6 +1533,183 @@ function purge_old_records() {
         ], 200);
     } catch (Exception $e) {
         log_api("Error en purga de mantenimiento: " . $e->getMessage(), 'ERROR');
+        json_response(['error' => $e->getMessage()], 500);
+    }
+}
+
+function get_global_status_cloud() {
+    try {
+        $pdo = get_db();
+        $date = $_GET['date'] ?? date('Y-m-d');
+
+        $sql = "
+            SELECT u.uid, u.role, u.first_name, u.last_name, u.initial_grade, u.is_gatillador,
+                   c.status as status_code, c.location, c.sector, c.estudiantes_cargo, c.battery,
+                   c.timestamp as read_at
+            FROM tb_users_status u
+            INNER JOIN (
+                SELECT c1.*
+                FROM tb_confirmations c1
+                INNER JOIN (
+                    SELECT uid, MAX(received_at) as max_time
+                    FROM tb_confirmations
+                    WHERE DATE(timestamp) = :req_date OR DATE(received_at) = :req_date
+                    GROUP BY uid
+                ) c2 ON c1.uid = c2.uid AND c1.received_at = c2.max_time
+            ) c ON u.uid = c.uid
+        ";
+
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute(['req_date' => $date]);
+
+        $users = [];
+        while($row = $stmt->fetch()) {
+            $name = trim(($row['first_name'] ?? '') . ' ' . ($row['last_name'] ?? ''));
+            if (empty($name)) { $name = $row['uid']; }
+
+            $users[] = [
+                'uid' => $row['uid'],
+                'name' => $name,
+                'role' => $row['role'] ?? 'estudiante',
+                'grade' => $row['initial_grade'] ?? '',
+                'initial_grade' => $row['initial_grade'] ?? '',
+                'is_gatillador' => (bool)($row['is_gatillador'] ?? false),
+                'status_code' => intval($row['status_code'] ?? 1),
+                'read_at' => $row['read_at'] ?? date('Y-m-d H:i:s'),
+                'battery' => isset($row['battery']) && $row['battery'] !== null ? intval($row['battery']) : null,
+                'location' => $row['location'] ?? null,
+                'sector' => $row['sector'] ?? null,
+                'estudiantes_cargo' => isset($row['estudiantes_cargo']) ? intval($row['estudiantes_cargo']) : 0,
+                'location_display' => $row['sector'] ?? 'N/A'
+            ];
+        }
+
+        if (empty($users)) {
+            $stmtFallback = $pdo->prepare("SELECT uid, role, first_name, last_name, initial_grade, is_gatillador, updated_at FROM tb_users_status WHERE active = 1");
+            $stmtFallback->execute();
+            while($row = $stmtFallback->fetch()) {
+                $name = trim(($row['first_name'] ?? '') . ' ' . ($row['last_name'] ?? ''));
+                if (empty($name)) { $name = $row['uid']; }
+                $users[] = [
+                    'uid' => $row['uid'],
+                    'name' => $name,
+                    'role' => $row['role'] ?? 'estudiante',
+                    'grade' => $row['initial_grade'] ?? '',
+                    'initial_grade' => $row['initial_grade'] ?? '',
+                    'is_gatillador' => (bool)($row['is_gatillador'] ?? false),
+                    'status_code' => 1,
+                    'read_at' => $row['updated_at'] ?? date('Y-m-d H:i:s'),
+                    'battery' => null,
+                    'location' => null,
+                    'sector' => null,
+                    'estudiantes_cargo' => 0,
+                    'location_display' => 'N/A'
+                ];
+            }
+        }
+
+        $stmtCrisis = $pdo->prepare("SELECT COUNT(*) as active FROM tb_alerts WHERE DATE(created_at) = :req_date AND (category = 'EMERGENCY' OR category = 'SIMULACRO')");
+        $stmtCrisis->execute(['req_date' => $date]);
+        $crisisActive = ($stmtCrisis->fetch()['active'] ?? 0) > 0;
+
+        json_response([
+            'status' => 'success',
+            'data' => [
+                'users' => $users,
+                'crisis_active' => $crisisActive
+            ]
+        ], 200);
+    } catch (Exception $e) {
+        log_api("Error en global status cloud: " . $e->getMessage(), 'ERROR');
+        json_response(['error' => $e->getMessage()], 500);
+    }
+}
+
+function get_today_readings_cloud() {
+    try {
+        $pdo = get_db();
+        $date = $_GET['date'] ?? date('Y-m-d');
+
+        $stmt = $pdo->prepare("SELECT message_id, title, body, category, targets, sender_name, sender_role, created_at as sent_at FROM tb_alerts WHERE DATE(created_at) = ? AND category NOT IN ('SYSTEM', 'SISTEMA', 'HEARTBEAT') AND message_id NOT LIKE 'ACT-%' AND message_id NOT LIKE 'ROLE_%' ORDER BY created_at DESC");
+        $stmt->execute([$date]);
+        $alerts = [];
+        while($row = $stmt->fetch()) {
+            $row['is_active'] = true;
+            $raw_t = $row['targets'] ?? '[]';
+            $targets_parsed = [];
+            if (is_string($raw_t)) {
+                $decoded = json_decode($raw_t, true);
+                if (is_array($decoded)) {
+                    $targets_parsed = $decoded;
+                } else {
+                    $clean = trim($raw_t, "[]'\"");
+                    $targets_parsed = array_filter(array_map('trim', explode(',', $clean)));
+                }
+            } elseif (is_array($raw_t)) {
+                $targets_parsed = $raw_t;
+            }
+
+            if (empty($targets_parsed)) {
+                $text_search = strtolower(($row['title'] ?? '') . ' ' . ($row['body'] ?? ''));
+                if (strpos($text_search, 'estudiante') !== false || strpos($text_search, 'alumno') !== false || strpos($text_search, 'est.') !== false) {
+                    $targets_parsed[] = 'estudiante';
+                }
+                if (strpos($text_search, 'personal') !== false || strpos($text_search, 'docente') !== false || strpos($text_search, 'maestro') !== false || strpos($text_search, 'preceptor') !== false) {
+                    $targets_parsed[] = 'personal';
+                }
+                if (strpos($text_search, 'famili') !== false || strpos($text_search, 'tutor') !== false || strpos($text_search, 'padre') !== false) {
+                    $targets_parsed[] = 'familia';
+                }
+            }
+
+            $row['targets'] = $targets_parsed;
+
+            $stmtConf = $pdo->prepare("
+                SELECT u.uid, u.role, u.first_name, u.last_name, u.initial_grade, u.is_gatillador,
+                       c.status as status_code, c.location, c.sector, c.estudiantes_cargo, c.battery,
+                       c.timestamp as read_at
+                FROM tb_confirmations c
+                INNER JOIN tb_users_status u ON c.uid = u.uid
+                INNER JOIN (
+                    SELECT uid, MAX(received_at) as max_time
+                    FROM tb_confirmations
+                    WHERE id_alerta = ?
+                    GROUP BY uid
+                ) c2 ON c.uid = c2.uid AND c.received_at = c2.max_time
+            ");
+            $stmtConf->execute([$row['message_id']]);
+            $users = [];
+            while($uRow = $stmtConf->fetch()) {
+                $name = trim(($uRow['first_name'] ?? '') . ' ' . ($uRow['last_name'] ?? ''));
+                if (empty($name)) { $name = $uRow['uid']; }
+                $users[] = [
+                    'uid' => $uRow['uid'],
+                    'name' => $name,
+                    'role' => $uRow['role'] ?? 'estudiante',
+                    'grade' => $uRow['initial_grade'] ?? '',
+                    'initial_grade' => $uRow['initial_grade'] ?? '',
+                    'is_gatillador' => (bool)($uRow['is_gatillador'] ?? false),
+                    'status_code' => intval($uRow['status_code'] ?? 1),
+                    'read_at' => $uRow['read_at'] ?? date('Y-m-d H:i:s'),
+                    'battery' => isset($uRow['battery']) && $uRow['battery'] !== null ? intval($uRow['battery']) : null,
+                    'location' => $uRow['location'] ?? null,
+                    'sector' => $uRow['sector'] ?? null,
+                    'estudiantes_cargo' => isset($uRow['estudiantes_cargo']) ? intval($uRow['estudiantes_cargo']) : 0,
+                    'location_display' => $uRow['sector'] ?? 'N/A'
+                ];
+            }
+            $row['users'] = $users;
+            $alerts[] = $row;
+        }
+
+        json_response([
+            'status' => 'success',
+            'data' => [
+                'alerts' => $alerts
+            ]
+        ], 200);
+    } catch (Exception $e) {
+        log_api("Error en today readings cloud: " . $e->getMessage(), 'ERROR');
         json_response(['error' => $e->getMessage()], 500);
     }
 }

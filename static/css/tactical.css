@@ -568,3 +568,276 @@ body {
         grid-template-columns: repeat(4, minmax(0, 1fr));
     }
 }
+
+/* --- WIDGET DE TASA DE EVACUACIÓN Y MANDO TÁCTICO AVANZADO --- */
+.evacuation-progress-container {
+    margin-top: 10px;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 10px;
+}
+
+.evacuation-progress-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+}
+
+.evacuation-progress-bar-bg {
+    width: 100%;
+    height: 10px;
+    background: #1E293B;
+    border-radius: 5px;
+    overflow: hidden;
+    display: flex;
+}
+
+.evacuation-bar-fill-ok {
+    height: 100%;
+    background: var(--tactical-green);
+    transition: width 0.4s ease;
+}
+
+.evacuation-bar-fill-help {
+    height: 100%;
+    background: var(--tactical-amber);
+    transition: width 0.4s ease;
+}
+
+.evacuation-bar-fill-risk {
+    height: 100%;
+    background: var(--tactical-red);
+    transition: width 0.4s ease;
+}
+
+/* FILTROS RÁPIDOS DE ESTADO */
+.quick-status-filters {
+    display: flex;
+    gap: 4px;
+    margin-top: 8px;
+}
+
+.btn-status-filter {
+    flex: 1;
+    padding: 5px 2px;
+    background: rgba(30, 41, 59, 0.8);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 700;
+    cursor: pointer;
+    text-align: center;
+    transition: all 0.2s ease;
+}
+
+.btn-status-filter.active.filter-ok {
+    background: rgba(16, 185, 129, 0.2);
+    border-color: var(--tactical-green);
+    color: var(--tactical-green);
+}
+
+.btn-status-filter.active.filter-help {
+    background: rgba(217, 119, 6, 0.2);
+    border-color: var(--tactical-amber);
+    color: var(--tactical-amber);
+}
+
+.btn-status-filter.active.filter-risk {
+    background: rgba(220, 38, 38, 0.2);
+    border-color: var(--tactical-red);
+    color: var(--tactical-red);
+}
+
+/* BOTONES DE CAPAS Y REPORTES */
+.tactical-tools-group {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.btn-tactical-tool {
+    flex: 1;
+    padding: 8px;
+    background: rgba(59, 130, 246, 0.12);
+    border: 1px solid #3B82F6;
+    border-radius: 4px;
+    color: #93C5FD;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 700;
+    cursor: pointer;
+    text-align: center;
+}
+
+.btn-tactical-tool:hover {
+    background: rgba(59, 130, 246, 0.25);
+}
+
+/* ESTRUCTURA JERÁRQUICA EN 3 PASOS */
+.step-card {
+    background: rgba(15, 23, 42, 0.7);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 10px;
+    margin-bottom: 8px;
+}
+
+.step-title {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 800;
+    color: var(--accent-primary);
+    letter-spacing: 0.5px;
+    margin-bottom: 8px;
+    text-transform: uppercase;
+}
+
+.section-sublabel {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 700;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+}
+
+.event-mode-tabs {
+    display: flex;
+    gap: 4px;
+}
+
+.mode-tab {
+    flex: 1;
+    padding: 6px 4px;
+    background: rgba(30, 41, 59, 0.8);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 800;
+    cursor: pointer;
+    text-align: center;
+    transition: all 0.2s ease;
+}
+
+.mode-tab.active {
+    background: rgba(59, 130, 246, 0.25);
+    border-color: var(--accent-primary);
+    color: #93C5FD;
+}
+
+/* SELECTOR FLOTANTE DE CAPAS CARTOGRÁFICAS */
+.map-layers-modal {
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 360px;
+    max-width: 92vw;
+    background: rgba(15, 23, 42, 0.98);
+    border: 2px solid var(--accent-primary);
+    border-radius: 8px;
+    padding: 16px;
+    box-shadow: 0 0 24px rgba(0, 0, 0, 0.8);
+    z-index: 9999;
+    display: none;
+    font-family: var(--font-mono);
+}
+
+.map-layers-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 12px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-color);
+}
+
+.map-layers-title {
+    color: var(--text-main);
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 1px;
+}
+
+.map-layers-close {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    font-size: 16px;
+    font-weight: 800;
+    cursor: pointer;
+}
+
+.map-layers-close:hover {
+    color: var(--tactical-red);
+}
+
+.map-layers-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.layer-card {
+    background: rgba(30, 41, 59, 0.9);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 10px 8px;
+    text-align: center;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.layer-card:hover {
+    border-color: var(--accent-primary);
+    background: rgba(59, 130, 246, 0.15);
+}
+
+.layer-card.active {
+    border-color: var(--tactical-green);
+    background: rgba(16, 185, 129, 0.2);
+    box-shadow: 0 0 8px rgba(16, 185, 129, 0.4);
+}
+
+.layer-card-icon {
+    font-size: 18px;
+    margin-bottom: 4px;
+}
+
+.layer-card-name {
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--text-main);
+}
+
+.layer-card-desc {
+    font-size: 8px;
+    color: var(--text-muted);
+    margin-top: 2px;
+}
+
+.map-overlays-group {
+    border-top: 1px dashed var(--border-color);
+    padding-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.overlay-checkbox-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 10px;
+    color: var(--text-main);
+    cursor: pointer;
+}

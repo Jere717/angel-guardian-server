@@ -286,6 +286,7 @@ class SchoolZone(Base):
     profile_id: Mapped[int] = mapped_column(Integer, ForeignKey("geo_profiles.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     is_master_perimeter: Mapped[bool] = mapped_column(Boolean, default=False)
+    color: Mapped[str | None] = mapped_column(String(20), nullable=True, default="#2563EB")
     coordinates: Mapped[dict] = mapped_column(JSON, nullable=False) # GeoJSON polygon
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -318,3 +319,21 @@ class AuditLog(Base):
     new_values: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     changed_by: Mapped[str | None] = mapped_column(String(100), nullable=True)  # Usuario o sistema
     changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class FamilyStudentLink(Base):
+    """
+    Asociación táctica entre un usuario Familiar (Padre/Tutor) y sus estudiantes a cargo (Hijos).
+    """
+    __tablename__ = "family_student_links"
+    __table_args__ = (
+        Index("idx_family_student_link", "family_user_id", "student_user_id", unique=True),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    family_user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+    family_user: Mapped[User] = relationship("User", foreign_keys=[family_user_id])
+    student_user: Mapped[User] = relationship("User", foreign_keys=[student_user_id])

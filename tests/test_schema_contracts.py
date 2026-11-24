@@ -71,7 +71,7 @@ class SchemaContractTests(unittest.TestCase):
         )
 
         self.assertIn("INDEX idx_send_processed (processed, send_at)", schema)
-        self.assertEqual(api.count("INDEX idx_send_processed (processed, send_at)"), 2)
+        self.assertNotIn("CREATE TABLE IF NOT EXISTS", api)
 
 
 if __name__ == "__main__":

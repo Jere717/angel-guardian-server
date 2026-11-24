@@ -1,0 +1,7 @@
+# Redirigir automáticamente /static a /static/ para garantizar la resolución correcta de rutas relativas
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteCond %{REQUEST_FILENAME} -d
+    RewriteCond %{REQUEST_URI} !(.*)/$
+    RewriteRule ^(.*)$ %{REQUEST_URI}/ [L,R=301]
+</IfModule>

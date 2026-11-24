@@ -6,9 +6,16 @@ import tkinter as tk
 from collections.abc import Callable
 
 from PIL import Image, ImageDraw
-import pystray
 
 logger = logging.getLogger(__name__)
+
+pystray = None
+if sys.platform == "win32":
+    try:
+        import pystray
+    except Exception:
+        logger.warning("No se pudo importar pystray; la bandeja no estará disponible.", exc_info=True)
+        pystray = None
 
 
 class SystemTray:
@@ -18,20 +25,30 @@ class SystemTray:
         *,
         on_open: Callable[[], None],
         on_compose_alert: Callable[[], None],
+        on_open_map: Callable[[], None] | None = None,
+        on_open_readings: Callable[[], None] | None = None,
         on_exit: Callable[[], None],
     ) -> None:
         self.root = root
         self._icon: pystray.Icon | None = None
         self._ready = False
-        if sys.platform != "win32":
+        if sys.platform != "win32" or pystray is None:
             logger.info("La bandeja está habilitada solo en Windows 10/11.")
             return
-        menu = pystray.Menu(
-            pystray.MenuItem("Abrir Centro de Operaciones", self._dispatch(on_open), default=True),
-            pystray.MenuItem("Preparar alerta...", self._dispatch(on_compose_alert)),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Cerrar servidor y salir...", self._dispatch(on_exit)),
-        )
+
+        menu_items = [
+            pystray.MenuItem("🖥️ Abrir Centro de Operaciones", self._dispatch(on_open), default=True),
+            pystray.MenuItem("🚨 Redactar Alerta...", self._dispatch(on_compose_alert)),
+        ]
+        if on_open_map:
+            menu_items.append(pystray.MenuItem("🌐 Abrir Mapa Táctico...", self._dispatch(on_open_map)))
+        if on_open_readings:
+            menu_items.append(pystray.MenuItem("📊 Ver Auditoría de Evacuación...", self._dispatch(on_open_readings)))
+
+        menu_items.append(pystray.Menu.SEPARATOR)
+        menu_items.append(pystray.MenuItem("🚪 Cerrar Servidor y Salir", self._dispatch(on_exit)))
+
+        menu = pystray.Menu(*menu_items)
         try:
             self._icon = pystray.Icon(
                 "angel_guardian_server",
@@ -50,6 +67,13 @@ class SystemTray:
     @property
     def available(self) -> bool:
         return self._icon is not None and self._ready
+
+    def show_notification(self, title: str, message: str) -> None:
+        if self._icon and self._ready:
+            try:
+                self._icon.notify(message, title)
+            except Exception as e:
+                logger.warning("No se pudo mostrar la notificación de bandeja: %s", e)
 
     def stop(self) -> None:
         icon, self._icon = self._icon, None

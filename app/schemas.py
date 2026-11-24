@@ -53,6 +53,11 @@ class ActivationCodeOptions(BaseModel):
     auto_approve: bool = Field(default=True, strict=True)
 
 
+class FamilyLinkRequest(BaseModel):
+    identifiers: List[str] = Field(..., min_length=1)
+
+
+
 class ActivationRequest(BaseModel):
     uid: str = Field(..., min_length=4, max_length=120)  # Solo UID
     code: str = Field(..., min_length=4, max_length=32)

@@ -6,6 +6,11 @@
     <meta name="theme-color" content="#0F172A">
     <meta name="description" content="Centro de Mando - Sistema Ángel Guardián">
     <title>Ángel Guardián - Centro de Mando</title>
+    <script>
+        if (window.location.pathname.endsWith('/static')) {
+            window.location.replace(window.location.pathname + '/' + window.location.search + window.location.hash);
+        }
+    </script>
     <link rel="stylesheet" href="css/mando.css">
 </head>
 <body>

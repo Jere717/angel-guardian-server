@@ -18,3 +18,5 @@ api_hosting_php/firebase/*
 !api_hosting_php/firebase/.htaccess
 auth_debug.log
 config.json
+*.db
+app.db

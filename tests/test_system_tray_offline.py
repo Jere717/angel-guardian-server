@@ -18,11 +18,10 @@ class SystemTrayOfflineTests(unittest.TestCase):
         root.after.assert_called_once_with(0, callback)
         callback.assert_not_called()
 
-    @patch("app.ui.system_tray.pystray.Icon")
-    def test_tray_backend_failure_does_not_prevent_gui_start(self, icon_factory):
-        with patch("app.ui.system_tray.sys.platform", "win32"):
-            icon_factory.return_value.run_detached.side_effect = RuntimeError("no tray host")
-
+    def test_tray_backend_failure_does_not_prevent_gui_start(self):
+        mock_pystray = Mock()
+        mock_pystray.Icon.return_value.run_detached.side_effect = RuntimeError("no tray host")
+        with patch("app.ui.system_tray.pystray", mock_pystray), patch("app.ui.system_tray.sys.platform", "win32"):
             tray = SystemTray(
                 Mock(),
                 on_open=Mock(),
@@ -32,9 +31,25 @@ class SystemTrayOfflineTests(unittest.TestCase):
 
         self.assertFalse(tray.available)
 
-    @patch("app.ui.system_tray.pystray.Icon")
-    def test_tray_is_unavailable_until_backend_setup_completes(self, icon_factory):
-        with patch("app.ui.system_tray.sys.platform", "win32"):
+    def test_tray_is_unavailable_until_backend_setup_completes(self):
+        mock_pystray = Mock()
+        with patch("app.ui.system_tray.pystray", mock_pystray), patch("app.ui.system_tray.sys.platform", "win32"):
+            tray = SystemTray(
+                Mock(),
+                on_open=Mock(),
+                on_compose_alert=Mock(),
+                on_exit=Mock(),
+            )
+
+            self.assertFalse(tray.available)
+            icon = Mock()
+            mock_pystray.Icon.return_value.run_detached.call_args.kwargs["setup"](icon)
+            self.assertTrue(icon.visible)
+            self.assertTrue(tray.available)
+
+    def test_linux_does_not_start_unverified_tray_backend(self):
+        mock_pystray = Mock()
+        with patch("app.ui.system_tray.pystray", mock_pystray), patch("app.ui.system_tray.sys.platform", "linux"):
             tray = SystemTray(
                 Mock(),
                 on_open=Mock(),
@@ -43,23 +58,7 @@ class SystemTrayOfflineTests(unittest.TestCase):
             )
 
         self.assertFalse(tray.available)
-        icon = Mock()
-        icon_factory.return_value.run_detached.call_args.kwargs["setup"](icon)
-        self.assertTrue(icon.visible)
-        self.assertTrue(tray.available)
-
-    @patch("app.ui.system_tray.pystray.Icon")
-    def test_linux_does_not_start_unverified_tray_backend(self, icon_factory):
-        with patch("app.ui.system_tray.sys.platform", "linux"):
-            tray = SystemTray(
-                Mock(),
-                on_open=Mock(),
-                on_compose_alert=Mock(),
-                on_exit=Mock(),
-            )
-
-        self.assertFalse(tray.available)
-        icon_factory.assert_not_called()
+        mock_pystray.Icon.assert_not_called()
 
     def test_close_hides_window_when_tray_is_available(self):
         gui = AlertGui.__new__(AlertGui)

@@ -1226,7 +1226,7 @@ def get_forensic_timeline(db: Session, message_id: str | None = None, date_str: 
         role = conf.user.role if conf.user else "personal"
         rank = conf.user.rank if conf.user else ""
 
-        status_text = "OK (Bien)" if conf.status == 1 else ("AYUDA (Asistencia)" if conf.status == 2 else ("RIESGO (Peligro)" if conf.status == 3 else "RECIBIDO"))
+        status_text = "ESTOY BIEN" if conf.status == 1 else ("NECESITO AYUDA" if conf.status == 2 else ("ESTOY EN RIESGO" if conf.status == 3 else "RECIBIDO"))
 
         event_item = {
             "timestamp": conf.timestamp.isoformat() if conf.timestamp else (conf.received_at.isoformat() if conf.received_at else ""),
@@ -1263,3 +1263,108 @@ def get_forensic_timeline(db: Session, message_id: str | None = None, date_str: 
         "total_students_initial": total_initial,
         "total_students_final": total_final
     }
+
+
+# --- MÓDULO DE VINCULACIÓN FAMILIAR Y DETECCIÓN DE HIJOS ACTIVOS ---
+
+def link_family_student_by_identifiers(db: Session, family_user_id: int, student_identifiers: list[str]) -> list[int]:
+    """
+    Vincular un usuario Familiar con una lista de estudiantes (usando DNI, UID, ID o coincidencia de Nombre/Apellido).
+    """
+    linked_ids = []
+    for identifier in student_identifiers:
+        raw = identifier.strip()
+        if not raw:
+            continue
+
+        clean_id = raw
+        if raw.startswith("[") and "]" in raw:
+            clean_id = raw[1:raw.index("]")].strip()
+        if clean_id.upper().startswith("ID:"):
+            clean_id = clean_id[3:].strip()
+
+        student = (
+            db.query(models.User)
+            .filter(
+                or_(
+                    models.User.dni == clean_id,
+                    models.User.uid == clean_id,
+                    models.User.id == (int(clean_id) if clean_id.isdigit() else -1),
+                    func.lower(models.User.name).contains(clean_id.lower()),
+                    func.lower(func.concat(models.User.first_name, ' ', models.User.last_name)).contains(clean_id.lower())
+                )
+            )
+            .filter(func.lower(models.User.role).in_(["estudiante", "estudiantes", "alumno"]))
+            .first()
+        )
+        if student:
+            existing = (
+                db.query(models.FamilyStudentLink)
+                .filter(
+                    models.FamilyStudentLink.family_user_id == family_user_id,
+                    models.FamilyStudentLink.student_user_id == student.id
+                )
+                .first()
+            )
+            if not existing:
+                link = models.FamilyStudentLink(family_user_id=family_user_id, student_user_id=student.id)
+                db.add(link)
+                linked_ids.append(student.id)
+    if linked_ids:
+        db.commit()
+    return linked_ids
+
+
+def get_family_students(db: Session, family_user_id: int) -> list[models.User]:
+    """
+    Retorna la lista de objetos User de tipo estudiante vinculados a este familiar.
+    """
+    return (
+        db.query(models.User)
+        .join(models.FamilyStudentLink, models.FamilyStudentLink.student_user_id == models.User.id)
+        .filter(models.FamilyStudentLink.family_user_id == family_user_id)
+        .all()
+    )
+
+
+def get_family_active_students_count(db: Session, family_user_id: int) -> tuple[int, int]:
+    """
+    Retorna una tupla (hijos_activos, total_hijos_vinculados).
+    """
+    students = get_family_students(db, family_user_id)
+    total = len(students)
+    active_count = sum(1 for s in students if s.active)
+    return active_count, total
+
+
+def unlink_family_student(db: Session, family_user_id: int, student_user_id: int) -> bool:
+    """
+    Remueve el vínculo específico entre un familiar y un estudiante.
+    """
+    deleted = (
+        db.query(models.FamilyStudentLink)
+        .filter(
+            models.FamilyStudentLink.family_user_id == family_user_id,
+            models.FamilyStudentLink.student_user_id == student_user_id
+        )
+        .delete(synchronize_session=False)
+    )
+    if deleted > 0:
+        db.commit()
+        return True
+    return False
+
+
+def unlink_all_family_students(db: Session, family_user_id: int) -> int:
+    """
+    Remueve todos los vínculos de estudiantes para un familiar.
+    """
+    deleted = (
+        db.query(models.FamilyStudentLink)
+        .filter(models.FamilyStudentLink.family_user_id == family_user_id)
+        .delete(synchronize_session=False)
+    )
+    if deleted > 0:
+        db.commit()
+    return deleted
+

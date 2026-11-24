@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS tb_school_zones (
     profile_id INT NOT NULL,
     name VARCHAR(100) NOT NULL,
     is_master_perimeter BOOLEAN DEFAULT FALSE,
+    color VARCHAR(20) DEFAULT '#2563EB',
     coordinates JSON NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (profile_id) REFERENCES tb_geo_profiles(id) ON DELETE CASCADE

@@ -158,6 +158,45 @@ def sync_user_devices_to_hosting(user: models.User, db: Session, settings, sessi
             client.post(endpoint, json=payload, headers=headers, timeout=5)
         except Exception: pass
 
+def fetch_single_user_from_hosting(db: Session, uid: str, settings) -> models.User | None:
+    """
+    Consulta a la Nube PHP por un UID específico de usuario y lo crea/actualiza localmente en app.db.
+    """
+    if not settings.hosting_sync_enabled or not settings.hosting_base_url or not uid:
+        return None
+
+    try:
+        base_url = settings.hosting_base_url.rstrip("/")
+        endpoint = f"{base_url}/users/status?uid={uid}" if "/api/" in base_url else f"{base_url}/api/angel_guardian_v2/users/status?uid={uid}"
+        headers = {}
+        if settings.hosting_api_key:
+            headers["X-API-Key"] = settings.hosting_api_key
+
+        res = requests.get(endpoint, headers=headers, timeout=4)
+        if res.status_code == 200:
+            data = res.json().get("data", {})
+            if data and data.get("active") and data.get("uid"):
+                user_role = data.get("role") or "estudiante"
+                user_name = f"{data.get('first_name', '')} {data.get('last_name', '')}".strip() or data.get("uid")
+                user = crud.create_user(
+                    db,
+                    name=user_name,
+                    role=user_role,
+                    first_name=data.get("first_name"),
+                    last_name=data.get("last_name"),
+                    initial_grade=data.get("initial_grade"),
+                    rank=data.get("rank"),
+                    is_gatillador=bool(data.get("is_gatillador"))
+                )
+                if user and not user.uid:
+                    user.uid = uid
+                    db.commit()
+                    db.refresh(user)
+                return user
+    except Exception as e:
+        logger.warning(f"Error auto-recuperando usuario {uid} desde hosting: {e}")
+    return None
+
 def sync_alert_to_hosting(detail: models.Message, targets: list[str], settings) -> bool:
     """v7.5.1: Sincroniza el contenido y los destinatarios de la alerta con el hosting."""
     if not settings.hosting_sync_enabled or not settings.hosting_base_url:
