@@ -20,3 +20,5 @@ auth_debug.log
 config.json
 *.db
 app.db
+**/__pycache__/
+*.py[cod]
