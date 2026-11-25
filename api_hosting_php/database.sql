@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS tb_school_zones (
     id INT AUTO_INCREMENT PRIMARY KEY,
     profile_id INT NOT NULL,
     name VARCHAR(100) NOT NULL,
+    description VARCHAR(200) DEFAULT '',
     is_master_perimeter BOOLEAN DEFAULT FALSE,
     color VARCHAR(20) DEFAULT '#2563EB',
     coordinates JSON NOT NULL,

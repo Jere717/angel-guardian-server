@@ -303,10 +303,13 @@ function get_user_status() {
             'uid' => $row['uid'],
             'active' => $active,
             'role' => $row['role'] ?? 'estudiante',
-            'rank' => $row['rank'] ?? null,
+            'user_role' => $row['role'] ?? 'estudiante',
+            'rank' => $row['rank'] ?? ($row['role'] ?? ''),
+            'cargo' => $row['rank'] ?? ($row['role'] ?? ''),
             'first_name' => $row['first_name'] ?? '',
             'last_name' => $row['last_name'] ?? '',
             'initial_grade' => $row['initial_grade'] ?? '',
+            'grade' => $row['initial_grade'] ?? '',
             'fcm_state' => $fcm_state,
             'lock_fcm' => ($fcm_state === 'blocked' || !$active),
             'is_authorized' => $is_authorized,
@@ -595,7 +598,14 @@ function receive_activation_request() {
             'data' => [
                 'uid' => $uid,
                 'user_name' => $display_name,
+                'first_name' => $userRow['first_name'] ?? '',
+                'last_name' => $userRow['last_name'] ?? '',
                 'user_role' => $real_role,
+                'role' => $real_role,
+                'rank' => $userRow['rank'] ?? ($real_role ?? ''),
+                'cargo' => $userRow['rank'] ?? ($real_role ?? ''),
+                'grade' => $userRow['initial_grade'] ?? '',
+                'initial_grade' => $userRow['initial_grade'] ?? '',
                 'device_id' => 1,
                 'is_gatillador' => (bool)$is_gatillador_user
             ]
@@ -1507,10 +1517,11 @@ function save_geo_zone_cloud() {
             json_response(['error' => 'profile_id y name requeridos'], 400);
         }
         $pdo = get_db();
-        $stmt = $pdo->prepare("INSERT INTO tb_school_zones (profile_id, name, is_master_perimeter, color, coordinates) VALUES (?, ?, ?, ?, ?)");
+        $stmt = $pdo->prepare("INSERT INTO tb_school_zones (profile_id, name, description, is_master_perimeter, color, coordinates) VALUES (?, ?, ?, ?, ?, ?)");
         $stmt->execute([
             $input['profile_id'],
             $input['name'],
+            $input['description'] ?? '',
             !empty($input['is_master']) ? 1 : 0,
             $input['color'] ?? '#2563EB',
             json_encode($input['coordinates'] ?? [])
@@ -1532,9 +1543,10 @@ function delete_geo_zone_cloud() {
 function export_geo_config_cloud() {
     try {
         $pdo = get_db();
-        $stmt = $pdo->query("SELECT name, is_master_perimeter as is_master, color, coordinates FROM tb_school_zones");
+        $stmt = $pdo->query("SELECT name, description, is_master_perimeter as is_master, color, coordinates FROM tb_school_zones");
         $zones = [];
         while($row = $stmt->fetch()) {
+            $row['description'] = $row['description'] ?? '';
             $row['is_master'] = (bool)($row['is_master'] ?? false);
             $row['color'] = $row['color'] ?? '#2563EB';
             $row['coordinates'] = json_decode($row['coordinates'] ?? '[]', true);
@@ -1561,12 +1573,13 @@ function import_geo_config_cloud() {
 
         $pdo->prepare("DELETE FROM tb_school_zones WHERE profile_id = ?")->execute([$profile_id]);
 
-        $stmt = $pdo->prepare("INSERT INTO tb_school_zones (profile_id, name, is_master_perimeter, color, coordinates) VALUES (?, ?, ?, ?, ?)");
+        $stmt = $pdo->prepare("INSERT INTO tb_school_zones (profile_id, name, description, is_master_perimeter, color, coordinates) VALUES (?, ?, ?, ?, ?, ?)");
         foreach($zones as $z) {
             if (!is_array($z)) continue;
             $stmt->execute([
                 $profile_id,
                 $z['name'] ?? 'Zona',
+                $z['description'] ?? '',
                 !empty($z['is_master']) ? 1 : 0,
                 $z['color'] ?? '#2563EB',
                 json_encode($z['coordinates'] ?? [])

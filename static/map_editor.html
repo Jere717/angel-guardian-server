@@ -51,28 +51,39 @@
         <div id="editorPanel" style="display:none;">
             <div class="section-title" id="editorTitle">Capa de Perímetro</div>
             <input type="hidden" id="editingId" value="" />
-            <input type="text" id="zoneName" placeholder="Identificador (ej: Sector A)" />
-            <select id="zoneType" onchange="onZoneTypeChanged(this.value)">
-                <option value="true">🛡️ PREDIO MAESTRO</option>
-                <option value="false">📍 ZONA INTERNA</option>
-            </select>
-            <div style="font-size:9px; font-weight:800; color:var(--text-muted); margin-top:8px; margin-bottom:2px;">PROPÓSITO Y COLOR TÁCTICO:</div>
-            <select id="zoneColor" onchange="updateDraftZoneColor(this.value)">
-                <option value="#2563EB">🛡️ Predio Maestro / General (Azul)</option>
-                <option value="#16A34A">🟢 Punto de Encuentro / Zona Segura (Verde)</option>
-                <option value="#D97706">🟠 Zona de Trabajo / Talleres (Naranja)</option>
-                <option value="#DC2626">🔴 Zona de Alto Riesgo / Calderas (Rojo)</option>
-                <option value="#7C3AED">🟣 Sector Administrativo / Aulas (Púrpura)</option>
+
+            <div style="font-size:9px; font-weight:800; color:var(--text-muted); margin-bottom:2px;">NOMBRE DE ZONA / SECTOR:</div>
+            <input type="text" id="zoneName" class="search-box" style="margin-bottom:8px;" placeholder="Ej: Sala de Industrias, Taller Mecánico..." />
+
+            <div style="font-size:9px; font-weight:800; color:var(--text-muted); margin-bottom:2px;">DESCRIPCIÓN TÁCTICA:</div>
+            <input type="text" id="zoneDescription" class="search-box" style="margin-bottom:8px;" placeholder="Ej: Procesamiento de lácteos y cárnicos..." />
+
+            <div style="font-size:9px; font-weight:800; color:var(--text-muted); margin-bottom:2px;">TIPO DE PERÍMETRO:</div>
+            <select id="zoneType" class="search-box" style="margin-bottom:8px;" onchange="onZoneTypeChanged(this.value)">
+                <option value="false">📍 ZONA INTERNA / SECTOR</option>
+                <option value="true">🛡️ PREDIO MAESTRO (PERÍMETRO GENERAL)</option>
             </select>
 
-            <div id="vertexEditor" style="display:none;">
+            <div style="font-size:9px; font-weight:800; color:var(--text-muted); margin-bottom:2px;">COLOR Y PROPÓSITO TÁCTICO:</div>
+            <select id="zoneColor" class="search-box" style="margin-bottom:12px;" onchange="updateDraftZoneColor(this.value)">
+                <option value="#2563EB">🛡️ Azul (Predio Maestro / General)</option>
+                <option value="#16A34A">🟢 Verde (Punto de Encuentro / Zona Segura)</option>
+                <option value="#D97706">🟠 Naranja (Zona de Trabajo / Talleres)</option>
+                <option value="#DC2626">🔴 Rojo (Peligro / Calderas / Químicos)</option>
+                <option value="#7C3AED">🟣 Púrpura (Aulas / Administración)</option>
+                <option value="#06B6D4">🩵 Cyan (Campo Abierto / Pista)</option>
+            </select>
+
+            <div id="vertexEditor" style="display:none; margin-bottom:10px;">
                 <div style="font-size:9px; font-weight:800; color:var(--accent-blue); font-family:'JetBrains Mono'; margin-bottom:8px;">COORDENADAS DE VÉRTICES</div>
                 <div id="vertexList" style="max-height: 150px; overflow-y: auto;"></div>
-                <button class="btn-outline" style="font-size:9px; margin-top:10px;" onclick="applyManualCoords()">Sincronizar Manualmente</button>
+                <button class="btn-outline" style="font-size:9px; margin-top:10px;" onclick="applyManualCoords()">Sincronizar Coordenadas</button>
             </div>
 
-            <button id="btnSaveZone" class="btn-blue" onclick="saveCurrentShape()">💾 GUARDAR CAMBIOS</button>
-            <button id="btnCancelEdit" class="btn-outline" style="display:none; color:var(--tactical-red); border-color:var(--tactical-red);" onclick="cancelEditing()">DESCARTAR</button>
+            <div style="display:flex; gap:8px;">
+                <button id="btnSaveZone" class="btn-blue" style="flex:1;" onclick="saveCurrentShape()">💾 GUARDAR ZONA</button>
+                <button id="btnCancelEdit" class="btn-outline" style="flex:1; color:var(--tactical-red); border-color:var(--tactical-red);" onclick="cancelEditing()">🔙 CANCELAR</button>
+            </div>
         </div>
 
         <div id="listPanel">
@@ -161,6 +172,14 @@
 
         L.control.zoom({ position: 'bottomright' }).addTo(map);
 
+        const DEFAULT_CARTO_API_KEY = 'cb1_5da3_2_1db759671e3bef181bfa8782';
+        let cartoApiKey = localStorage.getItem('ag_carto_api_key') || DEFAULT_CARTO_API_KEY;
+
+        function getCartoUrl(style) {
+            const key = (cartoApiKey || DEFAULT_CARTO_API_KEY).trim();
+            return `https://a.basemaps.cartocdn.com/rastertiles/${style}/{z}/{x}/{y}{r}.png?api_key=${encodeURIComponent(key)}`;
+        }
+
         function selectEditorStyle(styleKey) {
             if (activeBaseLayer) map.removeLayer(activeBaseLayer);
             if (activeLabelsLayer) map.removeLayer(activeLabelsLayer);
@@ -169,14 +188,14 @@
                 activeBaseLayer = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17 }).addTo(map);
                 activeLabelsLayer = null;
             } else if (styleKey === 'dark') {
-                activeBaseLayer = L.tileLayer('https://a.basemaps.cartocdn.com/rastertiles/dark_all/{z}/{x}/{y}{r}.png', { maxZoom: 19 }).addTo(map);
+                activeBaseLayer = L.tileLayer(getCartoUrl('dark_all'), { maxZoom: 19 }).addTo(map);
                 activeLabelsLayer = null;
             } else if (styleKey === 'light') {
-                activeBaseLayer = L.tileLayer('https://a.basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}{r}.png', { maxZoom: 19 }).addTo(map);
+                activeBaseLayer = L.tileLayer(getCartoUrl('light_all'), { maxZoom: 19 }).addTo(map);
                 activeLabelsLayer = null;
             } else {
                 activeBaseLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 18 }).addTo(map);
-                activeLabelsLayer = L.tileLayer('https://a.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', { pane: 'shadowPane', opacity: 0.6, maxZoom: 18 }).addTo(map);
+                activeLabelsLayer = L.tileLayer(getCartoUrl('light_only_labels'), { pane: 'shadowPane', opacity: 0.6, maxZoom: 18 }).addTo(map);
             }
             toggleEditorLayerModal(false);
         }
@@ -301,11 +320,27 @@
                     const data = await resp.json();
                     const selector = document.getElementById('profileSelector');
                     selector.innerHTML = '';
-                    data.data.profiles.forEach(p => {
+                    const profiles = (data && data.data && data.data.profiles) ? data.data.profiles : [];
+                    selectedProfileId = null;
+
+                    if (profiles.length === 0) {
+                        const opt = document.createElement('option');
+                        opt.text = 'Creando mapa por defecto...';
+                        selector.add(opt);
+                        await createNewProfileDefault();
+                        return;
+                    }
+
+                    profiles.forEach((p, idx) => {
                         const opt = document.createElement('option');
                         opt.value = p.id;
                         opt.text = p.name + (p.is_active ? ' (ACTIVO)' : '');
-                        if (p.is_active) { opt.selected = true; selectedProfileId = p.id; }
+                        if (p.is_active || idx === 0) {
+                            if (p.is_active || selectedProfileId === null) {
+                                opt.selected = true;
+                                selectedProfileId = p.id;
+                            }
+                        }
                         selector.add(opt);
                     });
                     if (selectedProfileId) await loadZones();
@@ -314,6 +349,17 @@
                     if (showError) document.getElementById('loginError').style.display = 'block';
                 }
             } catch (e) { console.error(e); }
+        }
+
+        async function createNewProfileDefault() {
+            try {
+                const resp = await fetch(getApiUrl('geo/profiles'), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + AG_TOKEN },
+                    body: JSON.stringify({ name: 'Mapa Principal' })
+                });
+                if (resp.ok) loadProfiles();
+            } catch (e) { console.error("Error creando perfil por defecto:", e); }
         }
 
         async function switchProfile(id) {
@@ -363,20 +409,39 @@
             zonesData.forEach(z => {
                 const item = document.createElement('div');
                 item.className = 'zone-item';
-                const zoneName = document.createElement('span');
+                const zoneColor = z.color || (z.is_master_perimeter ? '#2563EB' : '#16A34A');
+                item.style.borderLeft = `4px solid ${zoneColor}`;
+
+                const infoBox = document.createElement('div');
+                infoBox.style.flex = '1';
+
+                const zoneName = document.createElement('div');
                 zoneName.className = 'zone-name';
                 zoneName.textContent = `${z.is_master_perimeter ? '🛡️' : '📍'} ${z.name}`;
+                infoBox.appendChild(zoneName);
+
+                if (z.description) {
+                    const descEl = document.createElement('div');
+                    descEl.style.fontSize = '9px';
+                    descEl.style.color = 'var(--text-muted)';
+                    descEl.style.marginTop = '2px';
+                    descEl.textContent = z.description;
+                    infoBox.appendChild(descEl);
+                }
+
                 const actions = document.createElement('div');
                 const editButton = document.createElement('button');
                 editButton.className = 'edit-btn';
                 editButton.textContent = 'EDITAR';
                 editButton.addEventListener('click', () => editZone(z.id));
+
                 const deleteButton = document.createElement('button');
                 deleteButton.className = 'delete-btn';
                 deleteButton.textContent = 'BORRAR';
                 deleteButton.addEventListener('click', () => deleteZone(z.id));
+
                 actions.append(editButton, deleteButton);
-                item.append(zoneName, actions);
+                item.append(infoBox, actions);
                 container.appendChild(item);
             });
             if (zonesData.length === 0) container.innerHTML = '<div style="font-size:9px; color:var(--text-muted); text-align:center; padding:20px;">SIN ZONAS CONFIGURADAS</div>';
@@ -417,19 +482,28 @@
             document.getElementById('editorPanel').style.display = 'block';
             if (zone) {
                 document.getElementById('editingId').value = zone.id;
-                document.getElementById('zoneName').value = zone.name;
-                document.getElementById('zoneType').value = zone.is_master_perimeter.toString();
+                document.getElementById('zoneName').value = zone.name || '';
+                if (document.getElementById('zoneDescription')) {
+                    document.getElementById('zoneDescription').value = zone.description || '';
+                }
+                document.getElementById('zoneType').value = (zone.is_master_perimeter || false).toString();
                 document.getElementById('editorTitle').innerText = "Editando " + zone.name;
                 const chosenColor = zone.color || (zone.is_master_perimeter ? '#2563EB' : '#16A34A');
                 if (document.getElementById('zoneColor')) document.getElementById('zoneColor').value = chosenColor;
             } else {
                 document.getElementById('editingId').value = "";
                 document.getElementById('zoneName').value = "";
+                if (document.getElementById('zoneDescription')) document.getElementById('zoneDescription').value = "";
                 document.getElementById('editorTitle').innerText = "Nueva Zona Detectada";
             }
         }
 
         function cancelEditing() {
+            if (drawControl && drawControl._toolbars) {
+                for (let i in drawControl._toolbars) {
+                    if (drawControl._toolbars[i].disable) drawControl._toolbars[i].disable();
+                }
+            }
             if (!document.getElementById('editingId').value && currentLayer) {
                 drawnItems.removeLayer(currentLayer);
             }
@@ -440,19 +514,21 @@
         }
 
         async function saveCurrentShape() {
-            const name = document.getElementById('zoneName').value;
+            const name = document.getElementById('zoneName').value.trim();
+            const description = document.getElementById('zoneDescription') ? document.getElementById('zoneDescription').value.trim() : '';
             const isMaster = document.getElementById('zoneType').value === 'true';
             const color = document.getElementById('zoneColor') ? document.getElementById('zoneColor').value : '#2563EB';
             const editingId = document.getElementById('editingId').value;
 
-            if (!name) { alert("Asigne un identificador"); return; }
+            if (!name) { alert("Asigne un identificador de zona (ej: Sala de Industrias)"); return; }
 
             const geojson = currentLayer ? currentLayer.toGeoJSON().geometry : null;
 
             const payload = {
                 profile_id: selectedProfileId,
                 name: name,
-                is_master_perimeter: isMaster,
+                description: description,
+                is_master: isMaster,
                 color: color,
                 coordinates: geojson
             };
@@ -467,6 +543,13 @@
                     body: JSON.stringify(payload)
                 });
                 if (resp.ok) {
+                    cancelEditing();
+                    loadZones();
+                } else {
+                    alert("No se pudo guardar la zona. Verifique los datos.");
+                }
+            } catch (e) { alert("Error al guardar la zona: " + e.message); }
+        }
                     cancelEditing();
                     loadZones();
                 }

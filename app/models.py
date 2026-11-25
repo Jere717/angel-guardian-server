@@ -285,6 +285,7 @@ class SchoolZone(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     profile_id: Mapped[int] = mapped_column(Integer, ForeignKey("geo_profiles.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(100), nullable=False)
+    description: Mapped[str | None] = mapped_column(String(200), nullable=True, default="")
     is_master_perimeter: Mapped[bool] = mapped_column(Boolean, default=False)
     color: Mapped[str | None] = mapped_column(String(20), nullable=True, default="#2563EB")
     coordinates: Mapped[dict] = mapped_column(JSON, nullable=False) # GeoJSON polygon

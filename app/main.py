@@ -549,31 +549,59 @@ def _normalize_role_value(role: str | None) -> str | None:
     return normalized
 
 
-def _ensure_activation_fcm_ready() -> None:
+def _ensure_activation_fcm_ready(strict: bool = False) -> None:
     if not settings.enable_fcm:
-        raise HTTPException(status_code=503, detail="FCM deshabilitado en el servidor")
+        if strict:
+            raise HTTPException(status_code=503, detail="FCM deshabilitado en el servidor")
+        logger.warning("FCM deshabilitado en el servidor")
+        return
     if not fcm.is_available():
-        raise HTTPException(status_code=503, detail="Firebase Admin SDK no disponible en el servidor")
+        if strict:
+            raise HTTPException(status_code=503, detail="Firebase Admin SDK no disponible en el servidor")
+        logger.warning("Firebase Admin SDK no disponible en el servidor")
+        return
 
     credentials_path = Path(settings.firebase_credentials_path)
     if not credentials_path.exists():
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "No se encontraron las credenciales de Firebase en "
-                f"{settings.firebase_credentials_path}"
-            ),
-        )
+        fallback_paths = [
+            Path.cwd() / "firebase" / "serviceAccountKey.json",
+            Path.cwd() / "serviceAccountKey.json",
+            Path(__file__).resolve().parent.parent / "firebase" / "serviceAccountKey.json",
+            Path(__file__).resolve().parent / "firebase" / "serviceAccountKey.json",
+        ]
+        found = None
+        for p in fallback_paths:
+            if p.exists():
+                found = p
+                break
+        if found:
+            credentials_path = found
+
+    if not credentials_path.exists():
+        if strict:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "No se encontraron las credenciales de Firebase en "
+                    f"{settings.firebase_credentials_path}"
+                ),
+            )
+        logger.warning("No se encontraron las credenciales de Firebase en %s", settings.firebase_credentials_path)
+        return
 
     try:
-        fcm.initialize_firebase(settings.firebase_credentials_path)
+        fcm.initialize_firebase(str(credentials_path))
     except HTTPException:
-        raise
+        if strict:
+            raise
+        logger.warning("FCM no esta listo para activaciones")
     except Exception as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"FCM no esta listo para activaciones: {exc}",
-        ) from exc
+        if strict:
+            raise HTTPException(
+                status_code=503,
+                detail=f"FCM no esta listo para activaciones: {exc}",
+            ) from exc
+        logger.warning("FCM no esta listo para activaciones: %s", exc)
 
 
 
@@ -1738,6 +1766,7 @@ def _ensure_schema_compatibility() -> None:
         "CREATE INDEX IF NOT EXISTS idx_reads_user_message_v7 ON reads (user_id, message_id)",
         "CREATE TABLE IF NOT EXISTS geo_profiles (id SERIAL PRIMARY KEY, name VARCHAR(100) NOT NULL, is_active BOOLEAN DEFAULT FALSE, created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW())",
         "ALTER TABLE school_zones ADD COLUMN IF NOT EXISTS profile_id INTEGER REFERENCES geo_profiles(id) ON DELETE CASCADE",
+        "ALTER TABLE school_zones ADD COLUMN IF NOT EXISTS description VARCHAR(200)",
         "INSERT INTO geo_profiles (name, is_active) SELECT 'Mapa Principal', TRUE WHERE EXISTS (SELECT 1 FROM school_zones WHERE profile_id IS NULL) AND NOT EXISTS (SELECT 1 FROM geo_profiles WHERE is_active = TRUE)",
         "UPDATE school_zones SET profile_id = (SELECT id FROM geo_profiles WHERE is_active = TRUE ORDER BY id LIMIT 1) WHERE profile_id IS NULL",
         "ALTER TABLE school_zones ALTER COLUMN profile_id SET NOT NULL",
@@ -1791,7 +1820,7 @@ def on_startup() -> None:
 # Montar archivos estáticos para el mapa
 static_dir = Path(__file__).resolve().parent.parent / "static"
 if static_dir.exists():
-    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    app.mount("/static", StaticFiles(directory=str(static_dir), html=True), name="static")
 
 
 @app.on_event("shutdown")
@@ -2304,7 +2333,7 @@ async def create_activation(
     if not user.active:
         raise HTTPException(status_code=409, detail="La cuenta del usuario esta inactiva")
 
-    _ensure_activation_fcm_ready()
+    _ensure_activation_fcm_ready(strict=False)
 
     activation = crud.create_activation(
         db,
@@ -2601,8 +2630,16 @@ def activate_device(payload: schemas.ActivationRequest, db: Session = Depends(ge
                 "device_id": result["device_id"],
                 "uid": user.uid,
                 "user_name": user.name,
+                "first_name": user.first_name,
+                "last_name": user.last_name,
                 "user_role": user.role,
+                "role": user.role,
+                "rank": user.rank or user.role,
+                "cargo": user.rank or user.role,
+                "grade": user.initial_grade,
+                "initial_grade": user.initial_grade,
                 "is_gatillador": user.is_gatillador,
+                "active": user.active,
                 "subscribed_topics": [],
             },
         )
@@ -3482,6 +3519,7 @@ def get_school_zones(profile_id: int | None = None, db: Session = Depends(get_db
 @app.post("/api/v1/geo/zones")
 def save_school_zone(payload: dict, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
     name = payload.get("name")
+    description = payload.get("description", "")
     is_master = payload.get("is_master", False)
     color = payload.get("color", "#2563EB")
     coords = payload.get("coordinates")
@@ -3492,7 +3530,7 @@ def save_school_zone(payload: dict, db: Session = Depends(get_db), token: str = 
         if not active: raise HTTPException(status_code=400, detail="Cree un perfil primero")
         profile_id = active.id
 
-    zone = models.SchoolZone(name=name, is_master_perimeter=is_master, color=color, coordinates=coords, profile_id=profile_id)
+    zone = models.SchoolZone(name=name, description=description, is_master_perimeter=is_master, color=color, coordinates=coords, profile_id=profile_id)
     db.add(zone)
     db.commit()
     return api_response("success", "Zona guardada", {"id": zone.id})
@@ -3512,6 +3550,7 @@ def export_geo_config(db: Session = Depends(get_db), token: str = Depends(authen
     for z in zones:
         data.append({
             "name": z.name,
+            "description": getattr(z, "description", "") or "",
             "is_master": z.is_master_perimeter,
             "color": getattr(z, "color", "#2563EB") or "#2563EB",
             "coordinates": z.coordinates

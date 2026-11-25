@@ -578,6 +578,17 @@ class AlertGui:
         y = max(0, (screen_height - window_height) // 2)
         self.root.minsize(min(900, window_width), min(650, window_height))
         self.root.geometry(f"{window_width}x{window_height}+{x}+{y}")
+
+        try:
+            from PIL import ImageTk
+            from app.ui.system_tray import SystemTray
+            icon_img = SystemTray._create_image()
+            photo_icon = ImageTk.PhotoImage(icon_img)
+            self.root.iconphoto(True, photo_icon)
+            self.root._app_window_icon = photo_icon
+        except Exception as icon_err:
+            logger.debug("No se pudo establecer el icono de ventana: %s", icon_err)
+
         style = ttk.Style()
         self.colors, self.fonts = apply_theme(style, self.root)
         self.root.configure(background=self.colors["bg"])
@@ -2152,13 +2163,13 @@ class AlertGui:
 
     def _open_map_editor(self) -> None:
         import webbrowser
-        ip = get_ip_local() or "127.0.0.1"
-        webbrowser.open(f"http://{ip}:8000/static/map_editor.html")
+        base_url = self._get_api_base_url()
+        webbrowser.open(f"{base_url}/static/map_editor.html")
 
     def _open_live_map(self) -> None:
         import webbrowser
-        ip = get_ip_local() or "127.0.0.1"
-        webbrowser.open(f"http://{ip}:8000/static/live_map.html")
+        base_url = self._get_api_base_url()
+        webbrowser.open(f"{base_url}/static/live_map.html")
 
     def _build_config_view(self, frame: ttk.Frame) -> None:
         self._build_page_heading(
@@ -4163,11 +4174,20 @@ class AlertGui:
 
     def _browse_credentials(self) -> None:
         filename = filedialog.askopenfilename(
-            title="Selecciona el archivo de credenciales",
+            title="Selecciona el archivo de credenciales de Firebase",
             filetypes=[("JSON", "*.json"), ("Todos los archivos", "*.*")],
         )
         if filename:
-            self.credentials_var.set(filename)
+            try:
+                config_dir = Path(self.config_path).resolve().parent
+                selected_path = Path(filename).resolve()
+                if selected_path.is_relative_to(config_dir):
+                    rel = selected_path.relative_to(config_dir)
+                    self.credentials_var.set(rel.as_posix())
+                else:
+                    self.credentials_var.set(selected_path.as_posix())
+            except Exception:
+                self.credentials_var.set(filename)
 
     def _get_default_title_for_category(self, category: str) -> str:
         cat = (category or "OPERATIONAL").strip().upper()
@@ -6447,6 +6467,18 @@ class AlertGui:
             default_title = self.config.default_title
         else:
             default_title = self.title_var.get().strip() or self.config.default_title
+        raw_cred_path = self.credentials_var.get().strip() or self.config.firebase_credentials_path
+        if raw_cred_path:
+            try:
+                config_dir = Path(self.config_path).resolve().parent
+                cred_path_obj = Path(raw_cred_path).resolve()
+                if cred_path_obj.is_relative_to(config_dir):
+                    raw_cred_path = cred_path_obj.relative_to(config_dir).as_posix()
+                else:
+                    raw_cred_path = cred_path_obj.as_posix()
+            except Exception:
+                pass
+
         data = self.config.to_dict()
         data.update(
             {
@@ -6457,8 +6489,7 @@ class AlertGui:
                 "lan_port_personal": self.config.lan_port_personal,
                 "lan_port_familiar": self.config.lan_port_familiar,
                 "broadcast_address": self.broadcast_var.get().strip() or self.config.broadcast_address,
-                "firebase_credentials_path": self.credentials_var.get().strip()
-                or self.config.firebase_credentials_path,
+                "firebase_credentials_path": raw_cred_path,
                 "api_base_url": self.api_base_url_var.get().strip() or self.config.api_base_url,
                 "default_event_id": self.event_id_var.get().strip() or self.config.default_event_id,
                 "default_title": default_title,
@@ -7559,8 +7590,12 @@ class AlertGui:
         self._api_url_entry = ttk.Entry(api_frame, textvariable=self.api_base_url_var)
         self._api_url_entry.grid(row=3, column=0, columnspan=2, sticky="ew")
 
-        btn_detect_local = ttk.Button(api_frame, text="Usar Localhost (127.0.0.1)", style="Ghost.TButton", command=self._fill_local_ip_api)
-        btn_detect_local.grid(row=3, column=2, sticky="w", padx=(8, 0))
+        btn_box = ttk.Frame(api_frame)
+        btn_box.grid(row=3, column=2, sticky="w", padx=(8, 0))
+        self._btn_detect_local = ttk.Button(btn_box, text="Usar Localhost (127.0.0.1)", style="Ghost.TButton", command=self._fill_local_ip_api)
+        self._btn_detect_local.pack(side="left", padx=(0, 4))
+        self._btn_detect_network = ttk.Button(btn_box, text="Detectar IP de Red", style="Ghost.TButton", command=self._fill_network_ip_api)
+        self._btn_detect_network.pack(side="left")
         api_frame.columnconfigure(0, weight=1)
 
         fcm_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
@@ -7731,6 +7766,12 @@ class AlertGui:
         self.config.low_resource_mode = p["low_resource_mode"]
         self.low_resource_var.set(p["low_resource_mode"])
 
+        if hasattr(self, "config_path") and self.config_path:
+            try:
+                save_config(self.config, Path(self.config_path))
+            except Exception:
+                pass
+
         # Aplicar intervalos runtime en vivo sin reiniciar
         global SCHEDULE_AUTO_REFRESH_SECONDS, READINGS_REFRESH_ACTIVE_SECONDS
         SCHEDULE_AUTO_REFRESH_SECONDS = p["auto_refresh_seconds"]
@@ -7739,7 +7780,14 @@ class AlertGui:
         if hasattr(self, "_start_dashboard_auto_refresh"):
             self._start_dashboard_auto_refresh()
 
-        logger.info("⚡ Perfil de RAM aplicado en caliente: %s", p["label"])
+        logger.info("⚡ Perfil de RAM aplicado en caliente y guardado en config.json: %s", p["label"])
+
+    def _flash_btn_feedback(self, button: ttk.Button, success_text: str, original_text: str) -> None:
+        try:
+            button.configure(text=success_text)
+            self.root.after(1800, lambda: button.configure(text=original_text))
+        except Exception:
+            pass
 
     def _fill_local_ip_api(self) -> None:
         self.api_base_url_var.set("http://127.0.0.1:8000")
@@ -7749,16 +7797,30 @@ class AlertGui:
                 save_config(self.config, Path(self.config_path))
             except Exception:
                 logger.exception("No se pudo guardar la URL local de la API")
-        logger.info("URL de API interna configurada automáticamente a http://127.0.0.1:8000")
-        messagebox.showinfo(
-            "API Local Configurada",
-            "Se ha establecido la URL de API interna en http://127.0.0.1:8000 exitosamente.",
-        )
+        logger.info("URL de API interna configurada a http://127.0.0.1:8000")
+        if hasattr(self, "_btn_detect_local") and self._btn_detect_local:
+            self._flash_btn_feedback(self._btn_detect_local, "✅ Localhost Guardado", "Usar Localhost (127.0.0.1)")
+
+    def _fill_network_ip_api(self) -> None:
+        ip = get_ip_local() or "127.0.0.1"
+        url = f"http://{ip}:8000"
+        self.api_base_url_var.set(url)
+        if hasattr(self, "config") and self.config:
+            self.config.api_base_url = url
+            try:
+                save_config(self.config, Path(self.config_path))
+            except Exception:
+                logger.exception("No se pudo guardar la IP de red de la API")
+        logger.info("URL de API interna configurada a %s", url)
+        if hasattr(self, "_btn_detect_network") and self._btn_detect_network:
+            self._flash_btn_feedback(self._btn_detect_network, f"✅ IP {ip} Guardada", "Detectar IP de Red")
 
 def run_gui(config: AppConfig, config_path: str, api_base_url: str | None = None, start_minimized: bool = False) -> None:
     root = tk.Tk()
+    if start_minimized:
+        root.withdraw()
     gui = AlertGui(root, config, config_path, api_base_url=api_base_url)
-    if start_minimized and gui._system_tray and gui._system_tray.available:
+    if start_minimized:
         root.withdraw()
     else:
         root.deiconify()
