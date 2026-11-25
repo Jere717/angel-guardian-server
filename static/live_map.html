@@ -143,6 +143,18 @@
                 <button id="filterFamily" class="filter-btn active" onclick="toggleFilter('familia')">Familias</button>
             </div>
 
+            <div class="section-sublabel" style="margin-top:8px;">Filtro por Curso:</div>
+            <select id="filterGrade" class="search-box" style="font-size:10px; padding:4px;" onchange="toggleGradeFilter(this.value)">
+                <option value="Todos">🎓 Todos los Cursos</option>
+                <option value="1A">1° Año A</option>
+                <option value="2A">2° Año A</option>
+                <option value="3A">3° Año A</option>
+                <option value="4A">4° Año A</option>
+                <option value="5A">5° Año A</option>
+                <option value="6A">6° Año A</option>
+                <option value="7A">7° Año A</option>
+            </select>
+
             <div class="section-sublabel" style="margin-top:8px;">Buscar Persona:</div>
             <input type="text" id="search" class="search-box" placeholder="Nombre / DNI..." oninput="searchUser()" />
         </div>
@@ -162,12 +174,34 @@
     </div>
     </div>
 
-    <!-- Panel de Feed (Derecho) -->
+    <!-- Botón Flotante para Celulares (< 768px) -->
+    <button id="btnToggleMobileFeed" class="mobile-feed-toggle-btn" onclick="toggleMobileFeed()">
+        📋 Ver Feed / Triaje (<span id="mobileFeedCount">0</span>)
+    </button>
+
+    <!-- Panel de Feed y Triaje (Derecho) -->
     <div class="dashboard-right">
+        <div class="triage-tabs-bar">
+            <button id="tabBtnPriority" class="triage-tab-btn tab-priority active" onclick="switchRightTab('priority')">🚨 TRIAJE (<span id="triageCount">0</span>)</button>
+            <button id="tabBtnUnits" class="triage-tab-btn" onclick="switchRightTab('units')">👥 UNIDADES</button>
+            <button id="tabBtnSectors" class="triage-tab-btn" onclick="switchRightTab('sectors')">🏢 SECTORES</button>
+        </div>
+
         <div class="header">
-            <div class="title">Feed de Unidades</div>
+            <div class="title" id="rightPanelTitle">ATENCIÓN PRIORITARIA</div>
             <button id="btnFinishEvent" onclick="triggerAllClear()" style="display:none; background:var(--tactical-red); color:white; border:none; padding:4px 8px; border-radius:4px; font-size:9px; font-weight:800; cursor:pointer; font-family:'JetBrains Mono'; margin-left:10px;">FINALIZAR EVENTO</button>
             <div style="background:var(--tactical-red); width:8px; height:8px; border-radius:50%; animation: blink 1s infinite; margin-left: auto;"></div>
+        </div>
+
+        <div class="feed-controls-box">
+            <input type="text" id="rightFeedSearch" class="feed-search-input" placeholder="🔍 Filtrar nombre, DNI, curso, cargo, sector..." oninput="onRightFeedSearch(this.value)" />
+            <div class="sort-pills-row">
+                <span style="font-family:'JetBrains Mono'; font-size:9px; color:var(--text-muted); font-weight:700;">ORDEN:</span>
+                <button id="sortPillSeverity" class="sort-pill-btn active" onclick="setSortMode('severity')">🚨 Gravedad</button>
+                <button id="sortPillBattery" class="sort-pill-btn" onclick="setSortMode('battery')">🔋 Batería</button>
+                <button id="sortPillTime" class="sort-pill-btn" onclick="setSortMode('time')">⏱️ Reciente</button>
+                <button id="sortPillName" class="sort-pill-btn" onclick="setSortMode('name')">🔤 Nombre</button>
+            </div>
         </div>
 
         <div id="unitList"></div>
@@ -262,11 +296,13 @@
 
         // --- CATÁLOGO DE MAPAS BASE (CARTO API KEY + ESRI + OPEN TOPO) ---
         const DEFAULT_CARTO_API_KEY = 'cb1_5da3_1_9104bf9fb5c09d0d78928fe2';
-        let cartoApiKey = localStorage.getItem('ag_carto_api_key') || DEFAULT_CARTO_API_KEY;
+        let cartoApiKey = localStorage.getItem('ag_carto_api_key') || '';
 
         function getCartoUrl(style) {
-            const keyParam = cartoApiKey ? `?key=${encodeURIComponent(cartoApiKey)}` : '';
-            return `https://basemaps.cartocdn.com/rastertiles/${style}/{z}/{x}/{y}.png${keyParam}`;
+            if (cartoApiKey && cartoApiKey !== DEFAULT_CARTO_API_KEY) {
+                return `https://basemaps.cartocdn.com/rastertiles/${style}/{z}/{x}/{y}.png?key=${encodeURIComponent(cartoApiKey)}`;
+            }
+            return `https://a.basemaps.cartocdn.com/rastertiles/${style}/{z}/{x}/{y}.png`;
         }
 
         const tileLayers = {
@@ -405,9 +441,27 @@
             spiderfyDistanceMultiplier: 1.5,
             iconCreateFunction: function(cluster) {
                 const count = cluster.getChildCount();
+                const children = cluster.getAllChildMarkers();
+                let hasRisk = false;
+                let hasHelp = false;
+
+                for (let i = 0; i < children.length; i++) {
+                    const st = children[i].options && children[i].options.status_code;
+                    if (st === 3) { hasRisk = true; break; }
+                    if (st === 2) { hasHelp = true; }
+                }
+
                 let cClass = 'cluster-small';
-                if (count > 20) cClass = 'cluster-medium';
-                if (count > 80) cClass = 'cluster-large';
+                if (hasRisk) {
+                    cClass = 'cluster-risk-pulse';
+                } else if (hasHelp) {
+                    cClass = 'cluster-help-glow';
+                } else if (count > 20) {
+                    cClass = 'cluster-medium';
+                } else if (count > 80) {
+                    cClass = 'cluster-large';
+                }
+
                 return L.divIcon({
                     html: `<div class="tactical-cluster ${cClass}"><span>${count}</span></div>`,
                     className: 'custom-cluster-icon',
@@ -846,34 +900,174 @@
             setTimeout(updateLoop, 5000);
         }
 
+        let activeRightTab = 'priority';
+        let currentGradeFilter = 'Todos';
+        let rightFeedQuery = '';
+        let currentSortMode = 'severity';
+
+        function toggleGradeFilter(grade) {
+            currentGradeFilter = grade;
+            if (currentUsersData) processReadings(currentUsersData);
+        }
+
+        function onRightFeedSearch(query) {
+            rightFeedQuery = (query || '').trim().toLowerCase();
+            if (currentUsersData) {
+                renderUnitList(currentUsersData, (allAlerts && allAlerts.find(a => a.message_id === selectedAlertId)));
+            }
+        }
+
+        function setSortMode(mode) {
+            currentSortMode = mode;
+            ['sortPillSeverity', 'sortPillBattery', 'sortPillTime', 'sortPillName'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.classList.remove('active');
+            });
+            const activePill = mode === 'severity' ? 'sortPillSeverity' : (mode === 'battery' ? 'sortPillBattery' : (mode === 'time' ? 'sortPillTime' : 'sortPillName'));
+            const el = document.getElementById(activePill);
+            if (el) el.classList.add('active');
+
+            if (currentUsersData) {
+                renderUnitList(currentUsersData, (allAlerts && allAlerts.find(a => a.message_id === selectedAlertId)));
+            }
+        }
+
+        function toggleMobileFeed() {
+            const rightPanel = document.querySelector('.dashboard-right');
+            if (rightPanel) rightPanel.classList.toggle('mobile-visible');
+        }
+
+        function switchRightTab(tabName) {
+            activeRightTab = tabName;
+            ['tabBtnPriority', 'tabBtnUnits', 'tabBtnSectors'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.classList.remove('active');
+            });
+            const activeBtn = tabName === 'priority' ? 'tabBtnPriority' : (tabName === 'units' ? 'tabBtnUnits' : 'tabBtnSectors');
+            const el = document.getElementById(activeBtn);
+            if (el) el.classList.add('active');
+
+            if (currentUsersData) {
+                renderUnitList(currentUsersData, (allAlerts && allAlerts.find(a => a.message_id === selectedAlertId)));
+            }
+        }
+
+        function sortUsersList(users, mode) {
+            const listCopy = [...users];
+            if (mode === 'battery') {
+                return listCopy.sort((a, b) => (a.battery ?? 100) - (b.battery ?? 100));
+            } else if (mode === 'time') {
+                return listCopy.sort((a, b) => new Date(b.read_at || 0) - new Date(a.read_at || 0));
+            } else if (mode === 'name') {
+                return listCopy.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+            }
+            return listCopy.sort((a, b) => {
+                if ((b.status_code || 0) !== (a.status_code || 0)) {
+                    return (b.status_code || 0) - (a.status_code || 0);
+                }
+                return (a.battery ?? 100) - (b.battery ?? 100);
+            });
+        }
+
+        function renderSectorsBreakdown(users) {
+            const list = document.getElementById('unitList');
+            if (!list) return;
+            list.innerHTML = '';
+
+            const sectorMap = new Map();
+            (users || []).forEach(u => {
+                const sec = u.sector || u.location_display || 'FUERA DE INSTITUCIÓN';
+                if (!sectorMap.has(sec)) {
+                    sectorMap.set(sec, { total: 0, ok: 0, help: 0, risk: 0, users: [] });
+                }
+                const data = sectorMap.get(sec);
+                data.total++;
+                if (u.status_code === 3) data.risk++;
+                else if (u.status_code === 2) data.help++;
+                else data.ok++;
+                data.users.push(u);
+            });
+
+            if (sectorMap.size === 0) {
+                list.innerHTML = '<div class="empty-state">SIN DATOS DE SECTORES</div>';
+                return;
+            }
+
+            sectorMap.forEach((data, secName) => {
+                const item = document.createElement('div');
+                item.className = 'unit-item';
+                item.style.borderLeft = data.risk > 0 ? '4px solid #EF4444' : (data.help > 0 ? '4px solid #F59E0B' : '4px solid #10B981');
+
+                let statusLine = `<span style="color:#10B981">${data.ok} OK</span>`;
+                if (data.help > 0) statusLine += ` | <span style="color:#F59E0B">${data.help} Auxilio</span>`;
+                if (data.risk > 0) statusLine += ` | <span style="color:#EF4444">${data.risk} Riesgo</span>`;
+
+                item.innerHTML = `
+                    <div style="font-family:'JetBrains Mono'; font-weight:800; font-size:11px; color:#F8FAFC;">🏢 ${escapeHtml(secName)}</div>
+                    <div style="font-family:'JetBrains Mono'; font-size:10px; color:#94A3B8; margin-top:2px;"><b>Total: ${data.total} personas</b> (${statusLine})</div>
+                `;
+                list.appendChild(item);
+            });
+        }
+
         function renderUnitList(users, activeAlert = null) {
             const list = document.getElementById('unitList');
             const rightPanel = document.querySelector('.dashboard-right');
-            const panelTitle = rightPanel.querySelector('.title');
+            const panelTitle = document.getElementById('rightPanelTitle') || rightPanel.querySelector('.title');
             const btnFinish = document.getElementById('btnFinishEvent');
 
-            // --- LÓGICA DE CONTEXTO v7.6.8 ---
-            // Determinamos si estamos en una crisis real una sola vez aquí
             const isGlobal = selectedAlertId === "global";
             const isEmergency = activeAlert && (activeAlert.category === "EMERGENCY" || activeAlert.category === "SIMULACRO");
             const isCriticalContext = isGlobal || isEmergency;
 
-            if (isGlobal) {
-                panelTitle.innerText = "MANDO: ESTADO TOTAL";
-                rightPanel.style.borderTop = "4px solid #F59E0B";
+            const priorityUsers = (users || []).filter(u => u.status_code === 3 || u.status_code === 2);
+            const trCountEl = document.getElementById('triageCount');
+            if (trCountEl) trCountEl.innerText = priorityUsers.length;
+
+            let displayUsers = [];
+            if (activeRightTab === 'priority') {
+                if (panelTitle) panelTitle.innerText = `ATENCIÓN PRIORITARIA (${priorityUsers.length})`;
+                rightPanel.style.borderTop = priorityUsers.length > 0 ? "4px solid #EF4444" : "4px solid #F59E0B";
+                displayUsers = [...priorityUsers];
+            } else if (activeRightTab === 'sectors') {
+                if (panelTitle) panelTitle.innerText = "CONCENTRACIÓN POR SECTOR";
+                rightPanel.style.borderTop = "4px solid #10B981";
+                renderSectorsBreakdown(users);
+                return;
             } else {
-                panelTitle.innerText = isCriticalContext ? "AUDITORÍA DE CRISIS" : "AUDITORÍA DE AVISO";
+                if (panelTitle) panelTitle.innerText = isGlobal ? "MANDO: ESTADO TOTAL" : "AUDITORÍA DE UNIDADES";
                 rightPanel.style.borderTop = isCriticalContext ? "4px solid #EF4444" : "4px solid #2563EB";
+                displayUsers = [...(users || [])];
+                if (currentGradeFilter !== 'Todos') {
+                    displayUsers = displayUsers.filter(u => {
+                        const role = (u.role || '').toLowerCase();
+                        if (role !== 'estudiante') return true;
+                        const uGrade = String(u.grade || u.initial_grade || '').trim();
+                        return uGrade.startsWith(currentGradeFilter.replace('° Año', '').replace(' Año', ''));
+                    });
+                }
             }
+
+            // Búsqueda multicriterio en feed derecho
+            if (rightFeedQuery) {
+                displayUsers = displayUsers.filter(u => {
+                    const haystack = `${u.name || ''} ${u.dni || ''} ${u.uid || ''} ${u.role || ''} ${u.grade || u.initial_grade || ''} ${u.sector || ''} ${u.location_display || ''}`.toLowerCase();
+                    return haystack.includes(rightFeedQuery);
+                });
+            }
+
+            displayUsers = sortUsersList(displayUsers, currentSortMode);
 
             btnFinish.style.display = "none";
 
-            if (users.length === 0) { list.innerHTML = '<div class="empty-state">SIN CAPTURAS</div>'; return; }
-
-            const sorted = [...users].sort((a, b) => (b.status_code || 0) - (a.status_code || 0));
+            if (displayUsers.length === 0) {
+                const emptyMsg = activeRightTab === 'priority' ? 'SIN ALERTAS DE AUXILIO/RIESGO' : 'SIN CAPTURAS';
+                list.innerHTML = `<div class="empty-state">${emptyMsg}</div>`;
+                return;
+            }
 
             list.innerHTML = '';
-            sorted.forEach(u => {
+            displayUsers.forEach(u => {
                 const item = document.createElement('div');
                 const status = u.status_code || 0;
                 item.className = 'unit-item' + (status === 3 ? ' risk' : '');
@@ -885,8 +1079,6 @@
                 else if (isCriticalContext && status === 2) { badgeClass = 'badge-2'; badgeText = 'AUXILIO'; }
                 else if (isCriticalContext && status === 3) { badgeClass = 'badge-3'; badgeText = 'CRÍTICO'; }
 
-                // --- HORA LOCAL (v7.3.1) ---
-                // Si el servidor ya manda hora local, la mostramos directo. Si manda UTC, el objeto Date se encarga.
                 const readDate = new Date(u.read_at);
                 const localTime = isNaN(readDate) ? u.read_at : readDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 

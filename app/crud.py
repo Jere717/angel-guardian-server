@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 import uuid
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, and_
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
@@ -979,7 +979,7 @@ def create_reading_confirmation(
 ) -> models.ReadingConfirmation:
     """
     Crea una nueva confirmación de lectura desde el "buzón".
-    
+
     La confirmación vinculará el DNI o UID recibido con el user_id si existe en BD.
     """
     confirmation = models.ReadingConfirmation(

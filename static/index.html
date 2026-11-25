@@ -25,23 +25,35 @@
         </div>
 
         <div class="grid">
-            <a href="live_map.html" class="card" role="button" tabindex="0">
+            <div class="card" tabindex="0">
                 <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 6 8 4l8 3 5-2v13l-5 2-8-3-5 2V6Z"/><path d="M8 4v13m8-10v13"/></svg></span>
                 <div class="card-title">MONITOR TÁCTICO</div>
                 <div class="card-desc">Visualización en tiempo real del personal, geocercas y estados de emergencia con telemetría de batería.</div>
-            </a>
+                <div class="card-actions">
+                    <a href="live_map.html" class="btn-action btn-local">🟢 Local (Escuela)</a>
+                    <a href="https://agrotecnica717.edu.ar/static/live_map.html" target="_blank" class="btn-action btn-cloud">☁️ Nube Online</a>
+                </div>
+            </div>
 
-            <a href="map_editor.html" class="card" role="button" tabindex="0">
+            <div class="card" tabindex="0">
                 <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3 21 7v5c0 5-3.5 8-9 10-5.5-2-9-5-9-10V7l9-4Z"/><path d="M8 12h8m-4-4v8"/></svg></span>
                 <div class="card-title">EDITOR DE MAPAS</div>
                 <div class="card-desc">Configuración de zonas de seguridad, perímetros institucionales y puntos de interés táctico.</div>
-            </a>
+                <div class="card-actions">
+                    <a href="map_editor.html" class="btn-action btn-local">🟢 Local (Escuela)</a>
+                    <a href="https://agrotecnica717.edu.ar/static/map_editor.html" target="_blank" class="btn-action btn-cloud">☁️ Nube Online</a>
+                </div>
+            </div>
 
-            <button class="card" onclick="alert('Acceso a API Docs: /docs')" role="button" tabindex="0">
+            <div class="card" tabindex="0">
                 <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 3h14v18H5z"/><path d="M8 7h8m-8 4h8m-8 4h5"/></svg></span>
                 <div class="card-title">NÚCLEO API</div>
                 <div class="card-desc">Acceso a la documentación técnica y endpoints del servidor para integraciones avanzadas.</div>
-            </button>
+                <div class="card-actions">
+                    <a href="/docs" target="_blank" class="btn-action btn-local">🟢 Swagger (/docs)</a>
+                    <a href="https://agrotecnica717.edu.ar/api/angel_guardian_v2/api.php?ping=1" target="_blank" class="btn-action btn-cloud">☁️ API Nube (PHP)</a>
+                </div>
+            </div>
         </div>
 
         <div class="status-bar" role="status" aria-live="polite">

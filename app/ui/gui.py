@@ -587,6 +587,9 @@ class AlertGui:
         style.configure("StatusRisk.TButton", background=self.colors.get("emergency_soft", "#3A1D2A"), foreground=self.colors.get("emergency", "#DC2626"), font=self.fonts["small_bold"])
         style.configure("StatusAll.TButton", background=self.colors.get("accent_soft", "#142D52"), foreground=self.colors.get("accent_glow", "#60A5FA"), font=self.fonts["small_bold"])
 
+        style.configure("AllClearButton.TButton", background="#065F46", foreground="#34D399", font=self.fonts["small_bold"])
+        style.map("AllClearButton.TButton", background=[("active", "#047857"), ("disabled", "#1F2937")], foreground=[("active", "#FFFFFF"), ("disabled", "#6B7280")])
+
     def _build_layout(self) -> None:
         main_container = ttk.Frame(self.root, style="Main.TFrame")
         main_container.pack(fill="both", expand=True)
@@ -864,8 +867,8 @@ class AlertGui:
 
         ttk.Button(
             all_clear_card,
-            text="🟢 DESPACHAR CIERRE DE CRISIS (TODO DESPEJADO)",
-            style="OperationalActive.TButton",
+            text="🟢 FINALIZAR CRISIS GLOBAL (TODO DESPEJADO)",
+            style="AllClearButton.TButton",
             command=lambda: self._send_global_all_clear(),
         ).pack(anchor="w")
 
@@ -3682,8 +3685,6 @@ class AlertGui:
                 tag_name = "status_ok"
 
             tree.insert("", "end", values=(dni, name, grade, hora, bat_str, st_txt), tags=(tag_name,))
-
-            tree.insert("", "end", values=(dni, name, grade, hora, bat_str, st_txt))
 
         total_users = self._readings_role_totals.get(role_key, 0)
         count_var = view.get("count_var")

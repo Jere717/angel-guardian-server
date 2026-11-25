@@ -302,6 +302,58 @@ body::before {
     }
 }
 
+/* Acciones Duales Local vs Nube */
+.card-actions {
+    display: flex;
+    gap: 10px;
+    margin-top: 18px;
+    width: 100%;
+    z-index: 2;
+}
+
+.btn-action {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 10px 14px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px;
+    font-weight: 700;
+    text-decoration: none;
+    border-radius: 10px;
+    transition: all 0.25s ease;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    border: 1px solid transparent;
+}
+
+.btn-local {
+    background: rgba(37, 99, 235, 0.2);
+    color: #60A5FA;
+    border-color: rgba(37, 99, 235, 0.4);
+}
+
+.btn-local:hover {
+    background: #2563EB;
+    color: #FFFFFF;
+    transform: translateY(-2px);
+    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.4);
+}
+
+.btn-cloud {
+    background: rgba(22, 163, 74, 0.2);
+    color: #4ADE80;
+    border-color: rgba(22, 163, 74, 0.4);
+}
+
+.btn-cloud:hover {
+    background: #16A34A;
+    color: #FFFFFF;
+    transform: translateY(-2px);
+    box-shadow: 0 4px 12px rgba(22, 163, 74, 0.4);
+}
+
 /* Focus visible para accesibilidad */
 .card:focus-visible {
     outline: 2px solid var(--accent-blue);

@@ -21,10 +21,12 @@ $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $request_uri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?? '/';
 $path = rtrim($request_uri, '/');
 
-log_api("HTTP $method $path | IP: " . ($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0'));
+if ($method !== 'GET' || !match_route('dashboard/global-status', $path)) {
+    log_api("HTTP $method $path | IP: " . ($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0'));
+}
 
 // Verificar autenticación o Token Secreto de Cron Job
-if (match_route('schedules/cron_process', $path)) {
+if (match_route('schedules/cron_process', $path) || match_route('schedules/cron_heartbeat', $path) || match_route('cron/heartbeat', $path)) {
     $provided_token = $_GET['token'] ?? $_GET['key'] ?? get_api_key_from_request();
     if ($provided_token !== CRON_TOKEN && !verify_api_key_silent()) {
         log_api("401 UNAUTHORIZED Cron Job: Token recibido = " . ($provided_token ? $provided_token : 'NINGUNO'), 'WARNING');
@@ -123,6 +125,9 @@ elseif ($method === 'GET' && match_route('schedules/cloud/list', $path)) {
 }
 elseif (($method === 'GET' || $method === 'POST') && match_route('schedules/cron_process', $path)) {
     process_cloud_schedules();
+}
+elseif (($method === 'GET' || $method === 'POST') && (match_route('schedules/cron_heartbeat', $path) || match_route('cron/heartbeat', $path))) {
+    cron_heartbeat_cloud();
 }
 elseif ($method === 'POST' && match_route('trigger_all_clear', $path)) {
     remote_all_clear();
@@ -1226,6 +1231,80 @@ function resolve_fcm_topics($targets) {
 }
 
 /**
+ * Envía notificaciones heartbeat FCM de mantenimiento 24/7 desde la Nube.
+ * Se invoca vía Cron Job en cPanel cuando el servidor local escolar está apagado en vacaciones.
+ */
+function cron_heartbeat_cloud() {
+    try {
+        $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
+        if (!file_exists($service_account_file)) {
+            json_response(['error' => 'Configuración FCM faltante'], 500);
+        }
+
+        $access_token = get_fcm_access_token($service_account_file);
+        $json_data = json_decode(file_get_contents($service_account_file), true);
+        $project_id = is_array($json_data) ? ($json_data['project_id'] ?? null) : null;
+
+        if (!$access_token || !$project_id) {
+            json_response(['error' => 'Error de autenticación FCM Nube'], 500);
+        }
+
+        $url = "https://fcm.googleapis.com/v1/projects/$project_id/messages:send";
+        $topics = ['alerts_estudiante', 'alerts_personal', 'alerts_familiar'];
+        $sent_count = 0;
+
+        foreach ($topics as $topic) {
+            $fcm_payload = [
+                'message' => [
+                    'topic' => $topic,
+                    'data' => [
+                        'category' => 'HEARTBEAT',
+                        'title' => 'Heartbeat',
+                        'body' => 'Keep-alive Nube',
+                        'sender_name' => 'Sistema Nube',
+                        'sender_role' => 'Mantenimiento 24/7',
+                        'priority' => 'high'
+                    ],
+                    'android' => [
+                        'priority' => 'high',
+                        'ttl' => '86400s'
+                    ]
+                ]
+            ];
+
+            $ch = curl_init($url);
+            curl_setopt($ch, CURLOPT_POST, true);
+            curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($fcm_payload));
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_HTTPHEADER, [
+                'Authorization: Bearer ' . $access_token,
+                'Content-Type: application/json'
+            ]);
+            $response = curl_exec($ch);
+            $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+
+            if ($http_code === 200) {
+                $sent_count++;
+            } else {
+                log_api("Fallo al enviar Heartbeat Nube a $topic (HTTP $http_code): $response", 'WARNING');
+            }
+        }
+
+        log_api("Heartbeat Nube ejecutado exitosamente: $sent_count/" . count($topics) . " canales notificados.");
+        json_response([
+            'status' => 'success',
+            'message' => "Heartbeat Nube FCM enviado exitosamente ($sent_count/" . count($topics) . " tópicos)",
+            'timestamp' => date('Y-m-d H:i:s')
+        ], 200);
+
+    } catch (Exception $e) {
+        log_api("Error en cron_heartbeat_cloud: " . $e->getMessage(), 'ERROR');
+        json_response(['error' => $e->getMessage()], 500);
+    }
+}
+
+/**
  * Envía un mensaje FCM HTTP v1 directo a un dispositivo usando su token FCM.
  */
 function send_fcm_v1_message($fcm_token, $title, $body, $data_payload = [], $key_file = null) {
@@ -1553,10 +1632,14 @@ function get_global_status_cloud() {
                 INNER JOIN (
                     SELECT uid, MAX(received_at) as max_time
                     FROM tb_confirmations
-                    WHERE DATE(timestamp) = :req_date OR DATE(received_at) = :req_date
+                    WHERE (DATE(timestamp) = :req_date OR DATE(received_at) = :req_date)
+                      AND id_alerta NOT LIKE 'ACT-%'
+                      AND id_alerta NOT LIKE 'ROLE_%'
+                      AND id_alerta NOT LIKE 'HEARTBEAT%'
                     GROUP BY uid
                 ) c2 ON c1.uid = c2.uid AND c1.received_at = c2.max_time
             ) c ON u.uid = c.uid
+            WHERE u.active = 1
         ";
 
         $stmt = $pdo->prepare($sql);

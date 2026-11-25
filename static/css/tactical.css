@@ -392,6 +392,210 @@ body {
     color: var(--text-muted);
 }
 
+/* --- CLUSTERS INTELIGENTES POR SEVERIDAD --- */
+.cluster-risk-pulse {
+    border-color: #EF4444 !important;
+    color: #EF4444 !important;
+    background: rgba(220, 38, 38, 0.35) !important;
+    box-shadow: 0 0 20px rgba(239, 68, 68, 1) !important;
+    animation: clusterPulse 1.2s infinite ease-in-out !important;
+}
+
+@keyframes clusterPulse {
+    0% { transform: scale(1); box-shadow: 0 0 10px rgba(239, 68, 68, 0.8); }
+    50% { transform: scale(1.15); box-shadow: 0 0 24px rgba(239, 68, 68, 1); }
+    100% { transform: scale(1); box-shadow: 0 0 10px rgba(239, 68, 68, 0.8); }
+}
+
+.cluster-help-glow {
+    border-color: #F59E0B !important;
+    color: #F59E0B !important;
+    background: rgba(245, 158, 11, 0.3) !important;
+    box-shadow: 0 0 16px rgba(245, 158, 11, 0.8) !important;
+}
+
+/* TAB BAR TÁCTICA DE COLA DE TRIAJE */
+.triage-tabs-bar {
+    display: flex;
+    background: #111827;
+    border-bottom: 1px solid var(--border-color);
+}
+
+.triage-tab-btn {
+    flex: 1;
+    padding: 10px 6px;
+    background: transparent;
+    color: var(--text-muted);
+    border: none;
+    border-bottom: 2px solid transparent;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    text-transform: uppercase;
+}
+
+.triage-tab-btn:hover {
+    color: var(--text-main);
+    background: rgba(255, 255, 255, 0.03);
+}
+
+.triage-tab-btn.active {
+    color: #F8FAFC;
+    border-bottom-color: var(--accent-primary);
+    background: rgba(59, 130, 246, 0.12);
+}
+
+.triage-tab-btn.active.tab-priority {
+    color: #FCA5A5;
+    border-bottom-color: var(--tactical-red);
+    background: rgba(220, 38, 38, 0.15);
+}
+
+/* --- BADGES Y TAXONOMÍA CROMÁTICA DE ROLES NIMS/ICS --- */
+.role-badge {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 800;
+    padding: 2px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    display: inline-block;
+    margin-right: 4px;
+}
+
+.role-badge-estudiante {
+    background: rgba(37, 99, 235, 0.25);
+    color: #93C5FD;
+    border: 1px solid #2563EB;
+}
+
+.role-badge-personal {
+    background: rgba(217, 119, 6, 0.25);
+    color: #FCD34D;
+    border: 1px solid #D97706;
+}
+
+.role-badge-gatillador {
+    background: rgba(124, 58, 237, 0.25);
+    color: #DDD6FE;
+    border: 1px solid #7C3AED;
+}
+
+.role-badge-familia {
+    background: rgba(22, 163, 74, 0.25);
+    color: #86EFAC;
+    border: 1px solid #16A34A;
+}
+
+.chip-grade {
+    background: #374151;
+    color: #F3F4F6;
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 3px;
+    border: 1px solid #4B5563;
+}
+
+/* CONTROLES Y ORDENACIÓN EN EL FEED DERECHO */
+.feed-controls-box {
+    background: #111827;
+    border-bottom: 1px solid var(--border-color);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.feed-search-input {
+    width: 100%;
+    background: var(--card-bg);
+    color: var(--text-main);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    outline: none;
+}
+
+.feed-search-input:focus {
+    border-color: var(--accent-primary);
+}
+
+.sort-pills-row {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+    overflow-x: auto;
+}
+
+.sort-pill-btn {
+    background: var(--card-bg);
+    color: var(--text-muted);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    padding: 3px 7px;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.sort-pill-btn.active {
+    background: var(--accent-primary);
+    color: #FFFFFF;
+    border-color: var(--accent-primary);
+}
+
+/* DENSIDAD RESPONSIVA Y BOTÓN FLOTANTE MÓVIL (< 768px) */
+.mobile-feed-toggle-btn {
+    display: none;
+    position: fixed;
+    bottom: 16px;
+    right: 16px;
+    z-index: 200;
+    background: #1E293B;
+    color: #F8FAFC;
+    border: 2px solid var(--accent-primary);
+    border-radius: 30px;
+    padding: 10px 18px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 800;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+    cursor: pointer;
+}
+
+@media (max-width: 768px) {
+    .mobile-feed-toggle-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+    }
+
+    .dashboard-right {
+        position: fixed;
+        top: auto;
+        bottom: 0;
+        left: 0;
+        right: 0;
+        width: 100% !important;
+        height: 60vh !important;
+        border-radius: 16px 16px 0 0;
+        transform: translateY(100%);
+        transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        z-index: 150;
+    }
+
+    .dashboard-right.mobile-visible {
+        transform: translateY(0);
+    }
+}
+
 .brand-mark {
     display: inline-flex;
     align-items: center;

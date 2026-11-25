@@ -165,20 +165,18 @@
             if (activeBaseLayer) map.removeLayer(activeBaseLayer);
             if (activeLabelsLayer) map.removeLayer(activeLabelsLayer);
 
-            const cartoKey = 'cb1_5da3_1_9104bf9fb5c09d0d78928fe2';
-
             if (styleKey === 'topografico') {
                 activeBaseLayer = L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17 }).addTo(map);
                 activeLabelsLayer = null;
             } else if (styleKey === 'dark') {
-                activeBaseLayer = L.tileLayer(`https://{s}.basemaps.cartocdn.com/rastertiles/dark_all/{z}/{x}/{y}{r}.png?api_key=${cartoKey}`, { maxZoom: 19 }).addTo(map);
+                activeBaseLayer = L.tileLayer('https://a.basemaps.cartocdn.com/rastertiles/dark_all/{z}/{x}/{y}{r}.png', { maxZoom: 19 }).addTo(map);
                 activeLabelsLayer = null;
             } else if (styleKey === 'light') {
-                activeBaseLayer = L.tileLayer(`https://{s}.basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}{r}.png?api_key=${cartoKey}`, { maxZoom: 19 }).addTo(map);
+                activeBaseLayer = L.tileLayer('https://a.basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}{r}.png', { maxZoom: 19 }).addTo(map);
                 activeLabelsLayer = null;
             } else {
                 activeBaseLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 18 }).addTo(map);
-                activeLabelsLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', { pane: 'shadowPane', opacity: 0.6, maxZoom: 18 }).addTo(map);
+                activeLabelsLayer = L.tileLayer('https://a.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', { pane: 'shadowPane', opacity: 0.6, maxZoom: 18 }).addTo(map);
             }
             toggleEditorLayerModal(false);
         }

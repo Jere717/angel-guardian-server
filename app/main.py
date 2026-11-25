@@ -157,8 +157,8 @@ def _create_database_engine(database_url: str) -> Engine:
     database_engine: Engine | None = None
     try:
         database_engine = create_engine(database_url, pool_pre_ping=True)
-        with database_engine.connect():
-            pass
+        with database_engine.begin() as conn:
+            conn.execute(text("ALTER TABLE school_zones ADD COLUMN IF NOT EXISTS color VARCHAR(20) DEFAULT '#2563EB';"))
     except Exception as exc:
         if database_engine is not None:
             database_engine.dispose()
@@ -3027,15 +3027,16 @@ async def receive_confirmation(
             client_host = request.client.host if request.client else "unknown"
             logger.info("CONFIRM DEBUG raw client=%s headers=%s body=%s", client_host, headers, raw_text)
 
-            log_path = os.getenv("AG_CONFIRM_DEBUG_FILE", "").strip() or "confirmations_debug.log"
-            try:
-                with open(log_path, "a", encoding="utf-8") as fh:
-                    fh.write(
-                        f"[{datetime.now(timezone.utc).isoformat()}] "
-                        f"client={client_host} headers={headers} body={raw_text}\n"
-                    )
-            except Exception as file_exc:  # pragma: no cover - debug-only path
-                logger.warning("CONFIRM DEBUG no se pudo escribir archivo: %s", file_exc)
+            log_path = os.getenv("AG_CONFIRM_DEBUG_FILE", "").strip()
+            if log_path:
+                try:
+                    with open(log_path, "a", encoding="utf-8") as fh:
+                        fh.write(
+                            f"[{datetime.now(timezone.utc).isoformat()}] "
+                            f"client={client_host} headers={headers} body={raw_text}\n"
+                        )
+                except Exception as file_exc:  # pragma: no cover - debug-only path
+                    logger.warning("CONFIRM DEBUG no se pudo escribir archivo: %s", file_exc)
         except Exception as exc:  # pragma: no cover - debug-only path
             logger.warning("CONFIRM DEBUG error leyendo request: %s", exc)
 
@@ -3077,15 +3078,16 @@ async def receive_confirmation(
                 estudiantes_cargo,
                 battery
             )
-            log_path = os.getenv("AG_CONFIRM_DEBUG_FILE", "").strip() or "confirmations_debug.log"
-            try:
-                with open(log_path, "a", encoding="utf-8") as fh:
-                    fh.write(
-                        f"[{datetime.now(timezone.utc).isoformat()}] "
-                        f"parsed dni={dni} uid={uid} id_alerta={message_id} timestamp={timestamp_str} metodo={method}\n"
-                    )
-            except Exception as file_exc:  # pragma: no cover - debug-only path
-                logger.warning("CONFIRM DEBUG no se pudo escribir archivo: %s", file_exc)
+            log_path = os.getenv("AG_CONFIRM_DEBUG_FILE", "").strip()
+            if log_path:
+                try:
+                    with open(log_path, "a", encoding="utf-8") as fh:
+                        fh.write(
+                            f"[{datetime.now(timezone.utc).isoformat()}] "
+                            f"parsed dni={dni} uid={uid} id_alerta={message_id} timestamp={timestamp_str} metodo={method}\n"
+                        )
+                except Exception as file_exc:  # pragma: no cover - debug-only path
+                    logger.warning("CONFIRM DEBUG no se pudo escribir archivo: %s", file_exc)
         
         # Validaciones básicas
         if not (dni or uid) or not message_id or not timestamp_str:
@@ -4077,25 +4079,35 @@ def get_today_readings(
                 user = users_by_id.get(conf.user_id) if conf.user_id is not None else None
                 if user is None and conf.dni:
                     user = users_by_dni.get(conf.dni)
-                if not user: continue
 
-                user_id = user.id
-                # Si ya tenemos una confirmación con ubicación para este usuario, no la sobreescribimos con una vacía
-                if user_id in best_confirmations:
-                    existing = best_confirmations[user_id]["conf"]
-                    # Prioridad: 1. Tiene ubicación, 2. Es más reciente
-                    if not existing.location and conf.location:
-                        best_confirmations[user_id] = {"conf": conf, "user": user}
+                # Clave única sólida para desduplicar por usuario
+                if user and user.id is not None:
+                    key = f"user_{user.id}"
+                elif conf.uid and conf.uid != "N/A":
+                    key = f"uid_{conf.uid}"
+                elif conf.dni and conf.dni != "N/A":
+                    key = f"dni_{conf.dni}"
                 else:
-                    best_confirmations[user_id] = {"conf": conf, "user": user}
+                    key = f"conf_{conf.id}"
+
+                if key in best_confirmations:
+                    existing_conf = best_confirmations[key]["conf"]
+                    existing_has_loc = bool(existing_conf.location)
+                    conf_has_loc = bool(conf.location)
+                    existing_has_st = bool(existing_conf.status and existing_conf.status > 0)
+                    conf_has_st = bool(conf.status and conf.status > 0)
+
+                    # Prioridad: 1. Estado registrado, 2. Ubicación capturada, 3. Timestamp más reciente
+                    if (conf_has_st and not existing_has_st) or \
+                       (conf_has_loc and not existing_has_loc) or \
+                       (conf.timestamp > existing_conf.timestamp):
+                        best_confirmations[key] = {"conf": conf, "user": user}
+                else:
+                    best_confirmations[key] = {"conf": conf, "user": user}
 
             for entry in best_confirmations.values():
                 conf = entry["conf"]
                 user = entry["user"]
-
-                normalized_role = (user.role or "").strip().lower()
-                if normalized_role in read_counts_by_role:
-                    read_counts_by_role[normalized_role] += 1
 
                 read_at_val = isoformat_z(conf.timestamp)
 
@@ -4111,25 +4123,51 @@ def get_today_readings(
                         except Exception: pass
                         location_display = conf.location
 
-                read_users.append({
-                    "dni": user.dni or "N/A",
-                    "uid": user.uid or "N/A",
-                    "name": user.name,
-                    "first_name": user.first_name,
-                    "last_name": user.last_name,
-                    "role": user.role,
-                    "grade": user.initial_grade,
-                    "read_at": read_at_val,
-                    "method": conf.communication_method,
-                    "status_code": conf.status,
-                    "location": conf.location,
-                    "location_display": location_display,
-                    "sector": conf.sector,
-                    "estudiantes_cargo": conf.estudiantes_cargo,
-                    "battery": conf.battery, # v7.4
-                    "is_gatillador": user.is_gatillador,
-                    "status": "✅ Leído"
-                })
+                if user:
+                    normalized_role = (user.role or "").strip().lower()
+                    if normalized_role in read_counts_by_role:
+                        read_counts_by_role[normalized_role] += 1
+
+                    read_users.append({
+                        "dni": user.dni or "N/A",
+                        "uid": user.uid or "N/A",
+                        "name": user.name,
+                        "first_name": user.first_name,
+                        "last_name": user.last_name,
+                        "role": user.role,
+                        "grade": user.initial_grade,
+                        "read_at": read_at_val,
+                        "method": conf.communication_method,
+                        "status_code": conf.status,
+                        "location": conf.location,
+                        "location_display": location_display,
+                        "sector": conf.sector,
+                        "estudiantes_cargo": conf.estudiantes_cargo,
+                        "battery": conf.battery, # v7.4
+                        "is_gatillador": user.is_gatillador,
+                        "status": "✅ Leído"
+                    })
+                else:
+                    label_id = conf.dni or conf.uid or f"Conf #{conf.id}"
+                    read_users.append({
+                        "dni": conf.dni or "N/A",
+                        "uid": conf.uid or "N/A",
+                        "name": f"Dispositivo [{label_id}]",
+                        "first_name": "Dispositivo",
+                        "last_name": f"[{label_id}]",
+                        "role": "estudiante",
+                        "grade": "-",
+                        "read_at": read_at_val,
+                        "method": conf.communication_method,
+                        "status_code": conf.status,
+                        "location": conf.location,
+                        "location_display": location_display,
+                        "sector": conf.sector,
+                        "estudiantes_cargo": conf.estudiantes_cargo,
+                        "battery": conf.battery,
+                        "is_gatillador": False,
+                        "status": "✅ Leído"
+                    })
             
             read_count = len(read_users)
 
