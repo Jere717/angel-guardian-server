@@ -315,7 +315,7 @@ DEFAULT_CONFIG = {
     "enable_lan": True,
     "enable_fcm": True,
     "low_resource_mode": detect_low_hardware(),
-    "api_base_url": "http://127.0.0.1:8000",
+    "api_base_url": "http://127.0.0.1:8717",
     "trigger_auth_token": "",
     "max_devices_per_user": 5,
     "institution_name": "Escuela de Agrotécnica N° 717",
