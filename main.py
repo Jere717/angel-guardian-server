@@ -51,7 +51,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--minimized", action="store_true", help="Iniciar minimizado en la bandeja de entrada")
     parser.add_argument("--host", default=os.getenv("HOST", "0.0.0.0"), help="Host API")
-    parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "8000")), help="Puerto API")
+    parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "8717")), help="Puerto API")
 
     return parser.parse_args()
 

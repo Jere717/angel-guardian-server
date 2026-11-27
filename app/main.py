@@ -393,7 +393,7 @@ class BeaconBroadcaster:
         payload = {
             "service": "angel_guardian_server",
             "ip": ip,
-            "port": 8000,
+            "port": 8717,
         }
         signed_packet = lan.build_signed_packet_dict(payload, settings.lan_secret_key)
         signed_packet.update(payload)
