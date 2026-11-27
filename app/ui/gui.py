@@ -4,6 +4,7 @@ import json
 import logging
 import queue
 import socket
+import sys
 import threading
 import tkinter as tk
 from datetime import datetime, timedelta, timezone
@@ -580,6 +581,9 @@ class AlertGui:
         self.root.geometry(f"{window_width}x{window_height}+{x}+{y}")
 
         try:
+            if sys.platform == "win32":
+                import ctypes
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("angelguardian.server.gui.v8")
             from PIL import ImageTk
             from app.ui.system_tray import SystemTray
             icon_img = SystemTray._create_image()
@@ -3256,12 +3260,12 @@ class AlertGui:
 
             columns = ("DNI", "Nombre", "Curso", "Hora", "Batería", "Estado")
             tree = ttk.Treeview(card, columns=columns, show="headings", height=8)
-            tree.column("DNI", anchor="center", width=58, minwidth=48, stretch=False)
-            tree.column("Nombre", anchor="w", width=95, minwidth=75, stretch=True)
-            tree.column("Curso", anchor="center", width=40, minwidth=32, stretch=False)
-            tree.column("Hora", anchor="center", width=48, minwidth=42, stretch=False)
-            tree.column("Batería", anchor="center", width=52, minwidth=45, stretch=False)
-            tree.column("Estado", anchor="center", width=105, minwidth=85, stretch=False)
+            tree.column("DNI", anchor="center", width=70, minwidth=55, stretch=False)
+            tree.column("Nombre", anchor="w", width=130, minwidth=85, stretch=True)
+            tree.column("Curso", anchor="center", width=50, minwidth=36, stretch=False)
+            tree.column("Hora", anchor="center", width=60, minwidth=46, stretch=False)
+            tree.column("Batería", anchor="center", width=60, minwidth=46, stretch=False)
+            tree.column("Estado", anchor="center", width=140, minwidth=110, stretch=True)
             for col_name in columns:
                 tree.heading(col_name, text=col_name)
 
@@ -3271,9 +3275,11 @@ class AlertGui:
             tree.tag_configure("status_risk", background="#3A1D2A", foreground="#EF4444")
 
             scrollbar = ttk.Scrollbar(card, orient="vertical", command=tree.yview)
-            tree.configure(yscroll=scrollbar.set)
+            h_scrollbar = ttk.Scrollbar(card, orient="horizontal", command=tree.xview)
+            tree.configure(yscroll=scrollbar.set, xscroll=h_scrollbar.set)
             tree.grid(row=9, column=0, sticky="nsew", pady=(8, 0))
             scrollbar.grid(row=9, column=1, sticky="ns", pady=(8, 0))
+            h_scrollbar.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(2, 0))
             card.columnconfigure(0, weight=1)
             card.rowconfigure(9, weight=1)
 
@@ -4428,8 +4434,12 @@ class AlertGui:
         if not selected_raw or selected_raw.startswith("━━━") or "sin plantillas" in selected_raw:
             messagebox.showwarning("Selección Requerida", "Seleccione una plantilla válida de la lista para marcarla como predeterminada.", parent=self.root)
             return
+
+        target_msg = getattr(self, "_item_template_map", {}).get(selected_raw)
         if not target_msg:
-            clean_title = selected_raw.strip().lstrip("1234567890. ").strip()
+            clean_title = selected_raw.strip()
+            if "]" in clean_title:
+                clean_title = clean_title.split("]", 1)[1].strip()
             for m in msgs:
                 if m.get("title", "").strip() == clean_title or clean_title in m.get("title", ""):
                     target_msg = m
@@ -4460,15 +4470,10 @@ class AlertGui:
         try:
             save_config(self.config, Path(self.config_path))
             self._refresh_quick_messages_combo()
-            messagebox.showinfo("Predeterminado Guardado", f"⭐ La plantilla [{default_msg.get('title')}] fue marcada como PREDETERMINADA (#1) para {cat} y configurada en los accesos rápidos de la Portada.", parent=self.root)
+            self._apply_quick_message()
+            messagebox.showinfo("Predeterminado Guardado", f"⭐ La plantilla [{default_msg.get('title')}] fue marcada como PREDETERMINADA (#1) para {cat}.", parent=self.root)
         except Exception as e:
             messagebox.showerror("Error", f"No se pudo guardar la plantilla predeterminada: {e}", parent=self.root)
-
-        self._save_config()
-        self._refresh_quick_messages_combo()
-        self._apply_quick_message()
-
-        messagebox.showinfo("Predeterminado Guardado", f"'{default_msg.get('title')}' guardado como predeterminado para acceso rápido en {cat}.")
 
     def _open_quick_messages_manager(self) -> None:
         cat = self._get_current_category_key()

@@ -18,7 +18,7 @@ import requests
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Header
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from sqlalchemy import create_engine, func, text, or_
 from sqlalchemy.engine import Engine
@@ -1864,6 +1864,11 @@ async def validation_exception_handler(_, exc: RequestValidationError) -> JSONRe
 @app.get("/")
 def read_root():
     return RedirectResponse(url="/static/index.html")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return Response(status_code=204)
 
 
 @app.get("/api/v1/status")

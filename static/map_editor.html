@@ -159,25 +159,32 @@
             minZoom: 5
         }).setView(defaultCenter, 18);
 
+        const DEFAULT_CARTO_API_KEY = 'cb1_5da3_2_1db759671e3bef181bfa8782';
+        let storedKey = localStorage.getItem('ag_carto_api_key');
+        if (!storedKey || storedKey.startsWith('cb1_5da3_1_')) {
+            storedKey = DEFAULT_CARTO_API_KEY;
+            localStorage.setItem('ag_carto_api_key', DEFAULT_CARTO_API_KEY);
+        }
+        let cartoApiKey = storedKey;
+
+        function getCartoUrl(style) {
+            const key = (cartoApiKey || DEFAULT_CARTO_API_KEY).trim();
+            const keyParam = key ? `?key=${encodeURIComponent(key)}` : '';
+            return `https://basemaps.cartocdn.com/rastertiles/${style}/{z}/{x}/{y}.png${keyParam}`;
+        }
+
         let activeBaseLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
             maxZoom: 18,
             attribution: 'Esri, Maxar'
         }).addTo(map);
 
-        let activeLabelsLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', {
+        let activeLabelsLayer = L.tileLayer(getCartoUrl('light_only_labels'), {
             pane: 'shadowPane',
             opacity: 0.6,
             maxZoom: 18
         }).addTo(map);
 
         L.control.zoom({ position: 'bottomright' }).addTo(map);
-
-        const DEFAULT_CARTO_API_KEY = 'cb1_5da3_2_1db759671e3bef181bfa8782';
-        let cartoApiKey = localStorage.getItem('ag_carto_api_key') || DEFAULT_CARTO_API_KEY;
-
-        function getCartoUrl(style) {
-            const key = (cartoApiKey || DEFAULT_CARTO_API_KEY).trim();
-            return `https://a.basemaps.cartocdn.com/rastertiles/${style}/{z}/{x}/{y}{r}.png?api_key=${encodeURIComponent(key)}`;
         }
 
         function selectEditorStyle(styleKey) {

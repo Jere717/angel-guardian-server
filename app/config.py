@@ -322,6 +322,7 @@ DEFAULT_CONFIG = {
     "institution_subtitle": "Sistema Táctico de Respuesta Táctica",
     "school_max_years": 7,
     "version": "8.2.0-COMMAND",
+    "carto_api_key": "cb1_5da3_2_1db759671e3bef181bfa8782",
     "default_source": "server",
     "web_admin_token": "",
     "hosting_base_url": "https://agrotecnica717.edu.ar",
