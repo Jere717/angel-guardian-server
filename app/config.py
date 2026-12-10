@@ -317,7 +317,7 @@ DEFAULT_CONFIG = {
     "low_resource_mode": detect_low_hardware(),
     "api_base_url": "http://127.0.0.1:8717",
     "trigger_auth_token": "",
-    "max_devices_per_user": 5,
+    "max_devices_per_user": 1,
     "institution_name": "Escuela de Agrotécnica N° 717",
     "institution_subtitle": "Sistema Táctico de Respuesta Táctica",
     "school_max_years": 7,
@@ -368,6 +368,7 @@ class AppConfig:
     hosting_sync_interval_seconds: int = 30
     hosting_sync_enabled: bool = True
     hosting_user_status_sync_interval_seconds: int = 900
+    carto_api_key: str = "cb1_5da3_2_1db759671e3bef181bfa8782"
     quick_messages: dict[str, list[dict[str, str]]] = field(default_factory=lambda: dict(DEFAULT_QUICK_MESSAGES))
     version: str = "8.2.0-COMMAND"
 

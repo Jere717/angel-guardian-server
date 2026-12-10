@@ -10,15 +10,15 @@ git pull origin main
 
 echo [2/4] Verificando entorno Python...
 if not exist .venv (
-    python -m venv .venv
+    py -3.12 -m venv .venv 2>nul || python -m venv .venv
 )
-call .venv\Scripts\activate.bat
 
-echo [3/4] Instalando dependencias...
-pip install -r requirements.txt --quiet
+echo [3/4] Instalando dependencias con Python Module Launcher...
+call .venv\Scripts\python.exe -m pip install --upgrade pip --quiet --disable-pip-version-check 2>nul
+call .venv\Scripts\python.exe -m pip install -r requirements.txt --quiet --disable-pip-version-check
 
 echo [4/4] Reiniciando servicio de Windows en puerto 8717...
-nssm restart AngelGuardianServer
+nssm restart AngelGuardianServer 2>nul
 
 echo.
 echo =======================================================================

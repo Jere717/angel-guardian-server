@@ -7,8 +7,9 @@ import logging
 import math
 import os
 import socket
-import threading
 import sys
+import time
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -77,7 +78,7 @@ def _detect_environment():
             ]
         )
     else:
-        lines.append(f"Server will be accessible at: http://{detected_ip}:8000")
+        lines.append(f"Server will be accessible at: http://{detected_ip}:8717")
     lines.append("=" * 70)
     if sys.stdout is None:
         logger.info("\n%s", "\n".join(lines))
@@ -155,24 +156,36 @@ def _create_database_engine(database_url: str) -> Engine:
     if not database_url.strip():
         raise RuntimeError("DATABASE_URL debe apuntar a la base de datos operativa")
     database_engine: Engine | None = None
-    try:
-        database_engine = create_engine(database_url, pool_pre_ping=True)
-        with database_engine.begin() as conn:
-            conn.execute(text("ALTER TABLE school_zones ADD COLUMN IF NOT EXISTS color VARCHAR(20) DEFAULT '#2563EB';"))
-    except Exception as exc:
-        if database_engine is not None:
-            database_engine.dispose()
-        logger.critical(
-            "No se pudo inicializar la base de datos configurada (%s)",
-            type(exc).__name__,
-        )
-        raise RuntimeError(
-            "No se pudo conectar a la base de datos configurada; "
-            "el servidor no iniciará con una base de respaldo distinta. Verifica DATABASE_URL, "
-            "que PostgreSQL esté iniciado y accesible, y que usuario/base/permisos sean correctos."
-        ) from None
-    assert database_engine is not None
-    return database_engine
+    last_exception = None
+    max_attempts = 5
+    for attempt in range(1, max_attempts + 1):
+        try:
+            database_engine = create_engine(database_url, pool_pre_ping=True, pool_recycle=3600)
+            with database_engine.begin() as conn:
+                conn.execute(text("ALTER TABLE school_zones ADD COLUMN IF NOT EXISTS color VARCHAR(20) DEFAULT '#2563EB';"))
+            return database_engine
+        except Exception as exc:
+            last_exception = exc
+            if database_engine is not None:
+                try:
+                    database_engine.dispose()
+                except Exception:
+                    pass
+                database_engine = None
+            if attempt < max_attempts:
+                logger.warning("Intento %d/%d: Esperando inicio de PostgreSQL...", attempt, max_attempts)
+                time.sleep(3)
+
+    logger.critical(
+        "No se pudo inicializar la base de datos configurada tras %d reintentos (%s)",
+        max_attempts,
+        type(last_exception).__name__,
+    )
+    raise RuntimeError(
+        "No se pudo conectar a la base de datos configurada; "
+        "el servidor no iniciará con una base de respaldo distinta. Verifica DATABASE_URL, "
+        "que PostgreSQL esté iniciado y accesible, y que usuario/base/permisos sean correctos."
+    ) from None
 
 
 engine = _create_database_engine(settings.database_url)
@@ -564,9 +577,13 @@ def _ensure_activation_fcm_ready(strict: bool = False) -> None:
     credentials_path = Path(settings.firebase_credentials_path)
     if not credentials_path.exists():
         fallback_paths = [
+            Path.cwd() / "firebase" / "firebase-service-account.json",
             Path.cwd() / "firebase" / "serviceAccountKey.json",
+            Path.cwd() / "firebase-service-account.json",
             Path.cwd() / "serviceAccountKey.json",
+            Path(__file__).resolve().parent.parent / "firebase" / "firebase-service-account.json",
             Path(__file__).resolve().parent.parent / "firebase" / "serviceAccountKey.json",
+            Path(__file__).resolve().parent / "firebase" / "firebase-service-account.json",
             Path(__file__).resolve().parent / "firebase" / "serviceAccountKey.json",
         ]
         found = None
@@ -3347,8 +3364,20 @@ def get_pending_confirmations(
 
 
 # ============================================================================
-# GEO-FENCING ENDPOINTS (v5.4 Multi-Perfil)
+# CONFIGURACIÓN Y GEO-FENCING ENDPOINTS (v5.4 Multi-Perfil)
 # ============================================================================
+
+@app.get("/api/v1/config/map-keys")
+def get_map_keys_config():
+    """Retorna las claves públicas de cartografía e interfaces estáticas."""
+    return api_response(
+        "success",
+        "Configuración de mapa obtenida",
+        {
+            "carto_api_key": getattr(server_settings, "carto_api_key", "cb1_5da3_2_1db759671e3bef181bfa8782"),
+            "hosting_base_url": getattr(server_settings, "hosting_base_url", "https://agrotecnica717.edu.ar")
+        }
+    )
 
 @app.get("/api/v1/geo/profiles")
 def get_geo_profiles(db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):

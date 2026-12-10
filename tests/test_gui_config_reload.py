@@ -20,14 +20,14 @@ class GuiConfigReloadTests(unittest.TestCase):
                 "lan_port_familiar": 5107,
                 "broadcast_address": "192.168.1.255",
                 "firebase_credentials_path": "/secure/firebase.json",
-                "api_base_url": "http://127.0.0.1:8000",
+                "api_base_url": "http://127.0.0.1:8717",
                 "enable_lan": False,
                 "enable_fcm": True,
                 "low_resource_mode": True,
                 "use_default_title": False,
             }
         )
-        gui.api_base_url_default = "http://127.0.0.1:8000"
+        gui.api_base_url_default = "http://127.0.0.1:8717"
         for variable_name in (
             "title_var",
             "topic_students_var",

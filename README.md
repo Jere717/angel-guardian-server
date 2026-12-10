@@ -33,7 +33,7 @@ py -3.12 -m venv .venv
 
 Configura la base PostgreSQL en `config.json` con el driver `postgresql+psycopg2://...`.
 Permite la aplicación en el Firewall de Windows solo en redes privadas; para el uso LAN se
-requieren TCP 8000 y UDP 5005–5008. La confirmación del firewall y el acceso a la red deben
+requieren TCP 8717 y UDP 5005–5008. La confirmación del firewall y el acceso a la red deben
 validarse en el equipo de destino. No instales la aplicación dentro de `C:\Program Files` si
 necesitas guardar configuración o respaldos junto al programa.
 

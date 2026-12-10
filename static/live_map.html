@@ -725,7 +725,23 @@
             }
         }
 
+        async function fetchRemoteMapKeys() {
+            try {
+                const resp = await fetch(getApiUrl('config/map-keys'));
+                if (resp.ok) {
+                    const resJson = await resp.json();
+                    if (resJson && resJson.data && resJson.data.carto_api_key) {
+                        cartoApiKey = resJson.data.carto_api_key;
+                        localStorage.setItem('ag_carto_api_key', cartoApiKey);
+                    }
+                }
+            } catch (e) {
+                console.debug("Usando clave de mapa local.");
+            }
+        }
+
         async function init(showError = false) {
+            fetchRemoteMapKeys();
             if (!AG_TOKEN) {
                 AG_TOKEN = localStorage.getItem('ag_token') || '';
             }

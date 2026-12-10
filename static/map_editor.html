@@ -151,6 +151,14 @@
             return `${CLOUD_API_BASE}/${clean}`;
         }
 
+        function getAuthHeaders(extra = {}) {
+            const headers = {
+                'X-API-Key': AG_TOKEN,
+                'Authorization': 'Bearer ' + AG_TOKEN
+            };
+            return Object.assign(headers, extra);
+        }
+
         const defaultCenter = [-42.0392062, -71.5653384]; // Agro-717
         const map = L.map('map', {
             zoomControl: false,
@@ -291,7 +299,23 @@
         let AG_TOKEN = localStorage.getItem('ag_token') || '';
         let zonesData = [];
 
+        async function fetchRemoteMapKeys() {
+            try {
+                const resp = await fetch(getApiUrl('config/map-keys'));
+                if (resp.ok) {
+                    const resJson = await resp.json();
+                    if (resJson && resJson.data && resJson.data.carto_api_key) {
+                        cartoApiKey = resJson.data.carto_api_key;
+                        localStorage.setItem('ag_carto_api_key', cartoApiKey);
+                    }
+                }
+            } catch (e) {
+                logger.debug ? logger.debug("Usando clave de mapa local.") : console.debug("Usando clave de mapa local.");
+            }
+        }
+
         async function init() {
+            fetchRemoteMapKeys();
             if (!AG_TOKEN) {
                 document.getElementById('loginScreen').style.display = 'flex';
                 return;
@@ -319,7 +343,7 @@
             }
 
             try {
-                const resp = await fetch(getApiUrl('geo/profiles'), { headers: {'Authorization': 'Bearer ' + AG_TOKEN} });
+                const resp = await fetch(getApiUrl('geo/profiles'), { headers: getAuthHeaders() });
                 if (resp.ok) {
                     localStorage.setItem('ag_token', AG_TOKEN);
                     document.getElementById('loginScreen').style.display = 'none';
@@ -362,7 +386,7 @@
             try {
                 const resp = await fetch(getApiUrl('geo/profiles'), {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + AG_TOKEN },
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({ name: 'Mapa Principal' })
                 });
                 if (resp.ok) loadProfiles();
@@ -380,7 +404,7 @@
             try {
                 const resp = await fetch(getApiUrl('geo/profiles'), {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + AG_TOKEN },
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({ name: name })
                 });
                 if (resp.ok) loadProfiles();
@@ -391,7 +415,7 @@
             drawnItems.clearLayers();
             try {
                 const resp = await fetch(getApiUrl(`geo/zones?profile_id=${selectedProfileId}`), {
-                    headers: { 'Authorization': 'Bearer ' + AG_TOKEN }
+                    headers: getAuthHeaders()
                 });
                 const data = await resp.json();
                 zonesData = data.data.zones;
@@ -546,7 +570,7 @@
             try {
                 const resp = await fetch(url, {
                     method: method,
-                    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + AG_TOKEN },
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify(payload)
                 });
                 if (resp.ok) {
@@ -557,18 +581,13 @@
                 }
             } catch (e) { alert("Error al guardar la zona: " + e.message); }
         }
-                    cancelEditing();
-                    loadZones();
-                }
-            } catch (e) { alert("Error al guardar"); }
-        }
 
         async function deleteZone(id) {
             if (!confirm("¿Eliminar esta zona del despliegue?")) return;
             try {
                 const resp = await fetch(getApiUrl(`geo/zones/${id}`), {
                     method: 'DELETE',
-                    headers: { 'Authorization': 'Bearer ' + AG_TOKEN }
+                    headers: getAuthHeaders()
                 });
                 if (resp.ok) loadZones();
             } catch (e) { alert("Error al eliminar"); }
@@ -576,12 +595,10 @@
 
         function editZone(id) {
             const zone = zonesData.find(z => z.id === id);
-            // Encontrar el layer correspondiente
             drawnItems.eachLayer(l => {
                 if (l.zoneData && l.zoneData.id === id) currentLayer = l;
             });
             openEditor(zone);
-            // Cerrar sidebar automáticamente en móvil
             if (window.innerWidth <= 768) {
                 const sidebar = document.querySelector('.sidebar');
                 sidebar.classList.remove('sidebar-visible');
@@ -595,14 +612,14 @@
 
             try {
                 // Exportar local
-                const respExport = await fetch(getApiUrl('geo/export'), { headers: {'X-API-Key': '754508ec51eab6df5262705f5f52412c3d84e469647d2c41149f849bfac38611', 'Authorization': 'Bearer ' + AG_TOKEN} });
+                const respExport = await fetch(getApiUrl('geo/export'), { headers: getAuthHeaders() });
                 const localConfig = await respExport.json();
 
                 // Importar en Nube
                 const cloudUrl = 'https://agrotecnica717.edu.ar/api/angel_guardian_v2/geo/import';
                 const respCloud = await fetch(cloudUrl, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'X-API-Key': '754508ec51eab6df5262705f5f52412c3d84e469647d2c41149f849bfac38611', 'Authorization': 'Bearer ' + AG_TOKEN },
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify(localConfig.data)
                 });
 
@@ -617,13 +634,13 @@
             try {
                 // Obtener de Nube
                 const cloudUrl = 'https://agrotecnica717.edu.ar/api/angel_guardian_v2/geo/zones';
-                const respCloud = await fetch(cloudUrl, { headers: { 'X-API-Key': '754508ec51eab6df5262705f5f52412c3d84e469647d2c41149f849bfac38611', 'Authorization': 'Bearer ' + AG_TOKEN } });
+                const respCloud = await fetch(cloudUrl, { headers: getAuthHeaders() });
                 const cloudZones = await respCloud.json();
 
                 // Guardar en Local
                 const respLocal = await fetch(getApiUrl('geo/import'), {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'X-API-Key': '754508ec51eab6df5262705f5f52412c3d84e469647d2c41149f849bfac38611', 'Authorization': 'Bearer ' + AG_TOKEN },
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({ zones: cloudZones.data.zones })
                 });
 
@@ -636,7 +653,7 @@
             if (!selectedProfileId) { alert("Selecciona un perfil de mapa."); return; }
             try {
                 const resp = await fetch(getApiUrl(`geo/profiles/${selectedProfileId}/export`), {
-                    headers: { 'Authorization': 'Bearer ' + AG_TOKEN }
+                    headers: getAuthHeaders()
                 });
                 const result = await resp.json();
                 if (!resp.ok || result.status !== 'success') {
@@ -686,10 +703,7 @@
             try {
                 const resp = await fetch(getApiUrl('geo/profiles/import'), {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Authorization': 'Bearer ' + AG_TOKEN
-                    },
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify(mapConfig)
                 });
                 const result = await resp.json();

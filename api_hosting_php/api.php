@@ -12,7 +12,7 @@ date_default_timezone_set('America/Argentina/Buenos_Aires');
 
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS, DELETE, PUT');
-header('Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key');
+header('Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, X-Cron-Token');
 header('Content-Type: application/json; charset=utf-8');
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') { http_response_code(200); exit; }
@@ -25,14 +25,23 @@ if ($method !== 'GET' || !match_route('dashboard/global-status', $path)) {
     log_api("HTTP $method $path | IP: " . ($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0'));
 }
 
-// Verificar autenticación o Token Secreto de Cron Job
-if (match_route('schedules/cron_process', $path) || match_route('schedules/cron_heartbeat', $path) || match_route('cron/heartbeat', $path)) {
-    $provided_token = $_GET['token'] ?? $_GET['key'] ?? get_api_key_from_request();
-    if ($provided_token !== CRON_TOKEN && !verify_api_key_silent()) {
-        log_api("401 UNAUTHORIZED Cron Job: Token recibido = " . ($provided_token ? $provided_token : 'NINGUNO'), 'WARNING');
+// Cron routes can dispatch notifications and must never be triggered by GET.
+$is_cron_route = (
+    match_route('schedules/cron_process', $path)
+    || match_route('schedules/cron_heartbeat', $path)
+    || match_route('cron/heartbeat', $path)
+);
+if ($is_cron_route) {
+    if ($method !== 'POST') {
+        header('Allow: POST');
+        json_response(['error' => 'Method not allowed'], 405);
+    }
+
+    if (!verify_cron_key_silent()) {
+        log_api('401 UNAUTHORIZED cron request from ' . ($_SERVER['REMOTE_ADDR'] ?? 'unknown IP'), 'WARNING');
         json_response(['error' => 'Unauthorized Cron Token'], 401);
     }
-} else if (!match_route('ver_log.php', $path)) {
+} else {
     verify_api_key();
 }
 
@@ -102,6 +111,9 @@ elseif ($method === 'POST' && match_route('geo/import', $path)) {
 elseif ($method === 'GET' && match_route('geo/export', $path)) {
     export_geo_config_cloud();
 }
+elseif ($method === 'GET' && (match_route('config/map-keys', $path) || match_route('config/map_keys', $path))) {
+    get_map_keys_config_cloud();
+}
 elseif ($method === 'POST' && match_route('activate', $path)) {
     receive_activation_request();
 }
@@ -123,10 +135,10 @@ elseif ($method === 'POST' && match_route('schedules/cloud/cancel', $path)) {
 elseif ($method === 'GET' && match_route('schedules/cloud/list', $path)) {
     list_cloud_schedules();
 }
-elseif (($method === 'GET' || $method === 'POST') && match_route('schedules/cron_process', $path)) {
+elseif ($method === 'POST' && match_route('schedules/cron_process', $path)) {
     process_cloud_schedules();
 }
-elseif (($method === 'GET' || $method === 'POST') && (match_route('schedules/cron_heartbeat', $path) || match_route('cron/heartbeat', $path))) {
+elseif ($method === 'POST' && (match_route('schedules/cron_heartbeat', $path) || match_route('cron/heartbeat', $path))) {
     cron_heartbeat_cloud();
 }
 elseif ($method === 'POST' && match_route('trigger_all_clear', $path)) {
@@ -528,7 +540,7 @@ function receive_activation_request() {
         $is_gatillador_user = ($userRow && (int)($userRow['is_gatillador'] ?? 0) === 1) || (strtolower($real_role) === 'gatillador');
 
         if (!$userRow) {
-            $stInsUsr = $pdo->prepare("INSERT INTO tb_users_status (uid, role, active, created_at, updated_at) VALUES (?, ?, 1, NOW(), NOW()) ON DUPLICATE KEY UPDATE active = 1, updated_at = NOW()");
+            $stInsUsr = $pdo->prepare("INSERT INTO tb_users_status (uid, role, active, updated_at) VALUES (?, ?, 1, NOW()) ON DUPLICATE KEY UPDATE active = 1, updated_at = NOW()");
             $stInsUsr->execute([$uid, $real_role]);
         }
 
@@ -569,8 +581,8 @@ function receive_activation_request() {
                 try {
                     $first_name = (is_array($userRow) && !empty($userRow['first_name'])) ? $userRow['first_name'] : 'Usuario';
 
-                    $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
-                    if (file_exists($service_account_file)) {
+                    $service_account_file = get_firebase_service_account_path();
+                    if ($service_account_file !== null) {
                         $fcm_payload = [
                             'message_id' => 'ACT-WELCOME-' . $uid,
                             'type' => 'ACTIVATION_SUCCESS',
@@ -844,13 +856,14 @@ function process_cloud_schedules() {
                 continue;
             }
 
-            $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
+            $service_account_file = get_firebase_service_account_path();
+            $project_id = get_firebase_project_id($service_account_file);
             $access_token = get_fcm_access_token($service_account_file);
-            $all_targets_sent = (bool)$access_token;
-            if (!$access_token) {
-                error_log("Angel Guardian: FCM token unavailable for cloud schedule {$id}.");
+            $all_targets_sent = (bool)$access_token && $project_id !== null;
+            if (!$access_token || $project_id === null) {
+                error_log("Angel Guardian: Firebase credentials or project ID unavailable for cloud schedule {$id}.");
             } else {
-                $fcm_url = 'https://fcm.googleapis.com/v1/projects/angel-guardian-717/messages:send';
+                $fcm_url = 'https://fcm.googleapis.com/v1/projects/' . rawurlencode($project_id) . '/messages:send';
 
                 foreach ($topics_arr as $topic) {
                     $fcm_payload = [
@@ -963,8 +976,8 @@ function relay_alert_to_firebase() {
             json_encode($targets)
         ]);
 
-        $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
-        if (!file_exists($service_account_file)) {
+        $service_account_file = get_firebase_service_account_path();
+        if ($service_account_file === null) {
             json_response(['error' => 'Servidor de nube mal configurado'], 500);
         }
 
@@ -1040,8 +1053,8 @@ function remote_all_clear() {
 
         $targets = json_decode($alert['targets'] ?? '[]', true) ?: ['estudiantes', 'personal'];
 
-        $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
-        if (!file_exists($service_account_file)) json_response(['error' => 'Configuracion FCM faltante'], 500);
+        $service_account_file = get_firebase_service_account_path();
+        if ($service_account_file === null) json_response(['error' => 'Configuracion FCM faltante'], 500);
 
         $access_token = get_fcm_access_token($service_account_file);
         $service_key_json = json_decode(file_get_contents($service_account_file), true);
@@ -1112,7 +1125,10 @@ function remote_global_all_clear() {
 
         $targets = ['estudiantes', 'personal', 'familia'];
 
-        $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
+        $service_account_file = get_firebase_service_account_path();
+        if ($service_account_file === null) {
+            json_response(['error' => 'Configuracion FCM faltante'], 500);
+        }
         $access_token = get_fcm_access_token($service_account_file);
         $service_key_json = json_decode(file_get_contents($service_account_file), true);
         $project_id = is_array($service_key_json) ? ($service_key_json['project_id'] ?? null) : null;
@@ -1173,9 +1189,9 @@ function remote_global_all_clear() {
 
 function get_fcm_access_token($key_file = null) {
     if (!$key_file) {
-        $key_file = __DIR__ . '/firebase/serviceAccountKey.json';
+        $key_file = get_firebase_service_account_path();
     }
-    if (!file_exists($key_file)) return null;
+    if (!is_string($key_file) || !is_readable($key_file)) return null;
     $data = json_decode(file_get_contents($key_file), true);
     if (!is_array($data) || empty($data['client_email']) || empty($data['private_key'])) {
         error_log("Angel Guardian: Firebase service account file is invalid.");
@@ -1246,8 +1262,8 @@ function resolve_fcm_topics($targets) {
  */
 function cron_heartbeat_cloud() {
     try {
-        $service_account_file = __DIR__ . '/firebase/serviceAccountKey.json';
-        if (!file_exists($service_account_file)) {
+        $service_account_file = get_firebase_service_account_path();
+        if ($service_account_file === null) {
             json_response(['error' => 'Configuración FCM faltante'], 500);
         }
 
@@ -1319,9 +1335,9 @@ function cron_heartbeat_cloud() {
  */
 function send_fcm_v1_message($fcm_token, $title, $body, $data_payload = [], $key_file = null) {
     if (!$key_file) {
-        $key_file = __DIR__ . '/firebase/serviceAccountKey.json';
+        $key_file = get_firebase_service_account_path();
     }
-    if (!file_exists($key_file) || empty($fcm_token) || $fcm_token === 'PENDING_TOKEN') {
+    if (!is_string($key_file) || !is_readable($key_file) || empty($fcm_token) || $fcm_token === 'PENDING_TOKEN') {
         return false;
     }
 
@@ -1334,7 +1350,7 @@ function send_fcm_v1_message($fcm_token, $title, $body, $data_payload = [], $key
     $key_data = json_decode(file_get_contents($key_file), true);
     $project_id = is_array($key_data) ? ($key_data['project_id'] ?? null) : null;
     if (!$project_id) {
-        log_api("send_fcm_v1_message: project_id no encontrado en serviceAccountKey.json", 'WARNING');
+        log_api("send_fcm_v1_message: project_id no encontrado en la credencial de Firebase", 'WARNING');
         return false;
     }
 
@@ -1808,5 +1824,16 @@ function get_today_readings_cloud() {
         log_api("Error en today readings cloud: " . $e->getMessage(), 'ERROR');
         json_response(['error' => $e->getMessage()], 500);
     }
+}
+
+function get_map_keys_config_cloud() {
+    $carto_key = defined('CARTO_MAP_KEY') ? CARTO_MAP_KEY : 'cb1_5da3_2_1db759671e3bef181bfa8782';
+    json_response([
+        'status' => 'success',
+        'message' => 'Configuración de mapa obtenida desde Nube',
+        'data' => [
+            'carto_api_key' => $carto_key
+        ]
+    ], 200);
 }
 ?>

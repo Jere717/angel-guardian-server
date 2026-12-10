@@ -145,3 +145,42 @@ CREATE TABLE IF NOT EXISTS tb_school_zones (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (profile_id) REFERENCES tb_geo_profiles(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Idempotent additive upgrade for installations created before these columns existed.
+SET @ag_v2_add_zone_description = IF(
+    EXISTS(
+        SELECT 1
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'tb_school_zones'
+          AND COLUMN_NAME = 'description'
+    ),
+    'SELECT 1',
+    CONCAT(
+        'ALTER TABLE `tb_school_zones` ADD COLUMN `description` VARCHAR(200) NOT NULL DEFAULT ',
+        QUOTE(''),
+        ''
+    )
+);
+PREPARE ag_v2_migration_stmt FROM @ag_v2_add_zone_description;
+EXECUTE ag_v2_migration_stmt;
+DEALLOCATE PREPARE ag_v2_migration_stmt;
+
+SET @ag_v2_add_zone_color = IF(
+    EXISTS(
+        SELECT 1
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'tb_school_zones'
+          AND COLUMN_NAME = 'color'
+    ),
+    'SELECT 1',
+    CONCAT(
+        'ALTER TABLE `tb_school_zones` ADD COLUMN `color` VARCHAR(20) NOT NULL DEFAULT ',
+        QUOTE('#2563EB'),
+        ''
+    )
+);
+PREPARE ag_v2_migration_stmt FROM @ag_v2_add_zone_color;
+EXECUTE ag_v2_migration_stmt;
+DEALLOCATE PREPARE ag_v2_migration_stmt;

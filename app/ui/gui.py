@@ -259,6 +259,17 @@ class TkLogHandler(logging.Handler):
 
 
 class AlertGui:
+    def _handle_tkinter_exception(self, exc_type, exc_value, exc_traceback) -> None:
+        """Capturador global defensivo para la GUI del Servidor."""
+        logger.error("Excepción no controlada en la GUI del Servidor:", exc_info=(exc_type, exc_value, exc_traceback))
+        try:
+            messagebox.showwarning(
+                "Aviso del Sistema",
+                "Ocurrió un inconveniente temporal en la interfaz. El servidor continúa operando normalmente."
+            )
+        except Exception:
+            pass
+
     def __init__(
         self,
         root: tk.Tk,
@@ -267,9 +278,10 @@ class AlertGui:
         api_base_url: str | None = None,
     ) -> None:
         self.root = root
+        self.root.report_callback_exception = self._handle_tkinter_exception
         self.config = config
         self.config_path = config_path
-        self.api_base_url_default = api_base_url or "http://127.0.0.1:8000"
+        self.api_base_url_default = api_base_url or "http://127.0.0.1:8717"
 
         self._init_vars()
         self._build_styles()
@@ -520,6 +532,25 @@ class AlertGui:
         except tk.TclError:
             pass
 
+    def restore_window_to_foreground(self) -> None:
+        """Restaura la ventana del Servidor trayéndola al frente."""
+        if getattr(self, "_closing", False):
+            return
+        def _do_restore() -> None:
+            try:
+                self.root.deiconify()
+                self.root.state("normal")
+                self.root.lift()
+                self.root.focus_force()
+                self.root.attributes("-topmost", True)
+                self.root.after(150, lambda: self.root.attributes("-topmost", False))
+            except tk.TclError:
+                pass
+        try:
+            self.root.after(0, _do_restore)
+        except (tk.TclError, RuntimeError):
+            pass
+
     def _restore_from_tray(self) -> None:
         if self._closing:
             return
@@ -710,6 +741,7 @@ class AlertGui:
                 [
                     ("config", "settings", "Configuración"),
                     ("activity", "activity", "Actividad e incidencias"),
+                    ("help", "help", "Ayuda / Manual"),
                 ],
             ),
         ]
@@ -739,7 +771,26 @@ class AlertGui:
                 self._nav_buttons[key] = btn
                 self._nav_icons[key] = icon
 
+    def _open_help_manual(self) -> None:
+        """Abre el centro de ayuda y manual de administración táctico en el navegador."""
+        import webbrowser
+        try:
+            port = "8717"
+            if hasattr(self, "config") and getattr(self, "config", None) and getattr(self.config, "api_base_url", None):
+                parts = self.config.api_base_url.split(":")
+                if len(parts) >= 3:
+                    port = parts[-1].split("/")[0]
+            url_http = f"http://127.0.0.1:{port}/static/help/index.html"
+            help_file = Path(__file__).resolve().parent.parent.parent / "static" / "help" / "index.html"
+            target_url = help_file.as_uri() if help_file.exists() else url_http
+            webbrowser.open(target_url)
+        except Exception as e:
+            logger.warning("Error abriendo el manual de ayuda: %s", e)
+
     def _show_view(self, key: str) -> None:
+        if key == "help":
+            self._open_help_manual()
+            return
         view = self._views.get(key)
         if not view:
             return
@@ -4828,7 +4879,7 @@ class AlertGui:
                 from app import models
                 from datetime import datetime, timedelta, timezone
 
-                db_engine = create_engine(self.config.database_url, pool_pre_ping=True)
+                db_engine = create_engine(self.config.database_url, pool_pre_ping=True, pool_recycle=3600)
                 with Session(db_engine) as db_session:
                     query = db_session.query(models.Device)
                     to_delete_ids = []
@@ -5574,7 +5625,7 @@ class AlertGui:
             err_str = str(exc.reason)
             if "113" in err_str or "111" in err_str or "refused" in err_str.lower() or "unreachable" in err_str.lower():
                 if update_base_url and "127.0.0.1" not in base_url and "localhost" not in base_url:
-                    fallback_url = "http://127.0.0.1:8000"
+                    fallback_url = "http://127.0.0.1:8717"
                     url = f"{fallback_url}{path}"
                     try:
                         req_retry = Request(url, data=data, method=method, headers=headers)
@@ -6445,7 +6496,7 @@ class AlertGui:
                 from app import models
                 from datetime import datetime, timedelta, timezone
 
-                db_engine = create_engine(self.config.database_url, pool_pre_ping=True)
+                db_engine = create_engine(self.config.database_url, pool_pre_ping=True, pool_recycle=3600)
                 cutoff = datetime.now(timezone.utc) - timedelta(days=days)
                 deleted = 0
                 with Session(db_engine) as db_session:
@@ -7542,6 +7593,40 @@ class AlertGui:
             ),
         )
 
+    def _test_database_connection(self) -> None:
+        """Comprueba y diagnostica el estado y salud de la base de datos PostgreSQL en 1 clic."""
+        db_url = self.config.database_url or ""
+        if not db_url.strip():
+            messagebox.showwarning("Diagnóstico BD", "No hay URL de base de datos configurada.", parent=self.root)
+            return
+
+        try:
+            from sqlalchemy import create_engine, text
+            from sqlalchemy.orm import Session
+
+            engine = create_engine(db_url, pool_pre_ping=True, pool_recycle=3600)
+            with Session(engine) as session:
+                ver = session.execute(text("SELECT version();")).scalar()
+                users_cnt = session.execute(text("SELECT COUNT(*) FROM users;")).scalar() if session.execute(text("SELECT 1 FROM information_schema.tables WHERE table_name='users';")).scalar() else 0
+
+            engine.dispose()
+            messagebox.showinfo(
+                "🩺 Diagnóstico de Base de Datos",
+                f"✅ Conexión Exitosa a PostgreSQL:\n\n"
+                f"- Estado: Operativo\n"
+                f"- Versión: {str(ver).split(',')[0] if ver else 'OK'}\n"
+                f"- Usuarios en Padrón: {users_cnt}\n\n"
+                f"La base de datos PostgreSQL responde correctamente.",
+                parent=self.root
+            )
+        except Exception as e:
+            messagebox.showerror(
+                "❌ Error de Conexión a Base de Datos",
+                f"No se pudo conectar a PostgreSQL:\n\n{e}\n\n"
+                f"Verifica que el servicio de PostgreSQL esté iniciado en la PC.",
+                parent=self.root
+            )
+
     def _build_right(self, frame: ttk.Frame) -> None:
         self._credentials_entry = None
         self._browse_button = None
@@ -7600,7 +7685,8 @@ class AlertGui:
         self._btn_detect_local = ttk.Button(btn_box, text="Usar Localhost (127.0.0.1)", style="Ghost.TButton", command=self._fill_local_ip_api)
         self._btn_detect_local.pack(side="left", padx=(0, 4))
         self._btn_detect_network = ttk.Button(btn_box, text="Detectar IP de Red", style="Ghost.TButton", command=self._fill_network_ip_api)
-        self._btn_detect_network.pack(side="left")
+        self._btn_detect_network.pack(side="left", padx=(0, 4))
+        ttk.Button(btn_box, text="🩺 Diagnóstico BD", style="Ghost.TButton", command=self._test_database_connection).pack(side="left")
         api_frame.columnconfigure(0, weight=1)
 
         fcm_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
@@ -7794,21 +7880,39 @@ class AlertGui:
         except Exception:
             pass
 
+    def _extract_configured_port(self) -> int:
+        url = ""
+        if hasattr(self, "api_base_url_var"):
+            url = self.api_base_url_var.get().strip()
+        if not url and hasattr(self, "config") and self.config:
+            url = self.config.api_base_url or ""
+        if ":" in url:
+            try:
+                port_str = url.split(":")[-1].split("/")[0]
+                if port_str.isdigit():
+                    return int(port_str)
+            except Exception:
+                pass
+        return 8717
+
     def _fill_local_ip_api(self) -> None:
-        self.api_base_url_var.set("http://127.0.0.1:8000")
+        port = self._extract_configured_port()
+        url = f"http://127.0.0.1:{port}"
+        self.api_base_url_var.set(url)
         if hasattr(self, "config") and self.config:
-            self.config.api_base_url = "http://127.0.0.1:8000"
+            self.config.api_base_url = url
             try:
                 save_config(self.config, Path(self.config_path))
             except Exception:
                 logger.exception("No se pudo guardar la URL local de la API")
-        logger.info("URL de API interna configurada a http://127.0.0.1:8000")
+        logger.info("URL de API interna configurada a %s", url)
         if hasattr(self, "_btn_detect_local") and self._btn_detect_local:
             self._flash_btn_feedback(self._btn_detect_local, "✅ Localhost Guardado", "Usar Localhost (127.0.0.1)")
 
     def _fill_network_ip_api(self) -> None:
         ip = get_ip_local() or "127.0.0.1"
-        url = f"http://{ip}:8000"
+        port = self._extract_configured_port()
+        url = f"http://{ip}:{port}"
         self.api_base_url_var.set(url)
         if hasattr(self, "config") and self.config:
             self.config.api_base_url = url
@@ -7821,13 +7925,40 @@ class AlertGui:
             self._flash_btn_feedback(self._btn_detect_network, f"✅ IP {ip} Guardada", "Detectar IP de Red")
 
 def run_gui(config: AppConfig, config_path: str, api_base_url: str | None = None, start_minimized: bool = False) -> None:
+    # Soporte Nativo High-DPI para Windows 11 (Anti-borrosidad en monitores HD/4K)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                import ctypes
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+    from app.ui.single_instance import SingleInstanceGuard
     root = tk.Tk()
     if start_minimized:
         root.withdraw()
+
     gui = AlertGui(root, config, config_path, api_base_url=api_base_url)
+
+    guard = SingleInstanceGuard(8719, fallback_port=8729, on_focus_callback=gui.restore_window_to_foreground)
+    if not guard.acquire_or_focus():
+        logger.info("GUI del Servidor ya en ejecución. Enfocando ventana primaria...")
+        try:
+            root.destroy()
+        except Exception:
+            pass
+        return
+
     if start_minimized:
         root.withdraw()
     else:
         root.deiconify()
         root.lift()
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        guard.release()
