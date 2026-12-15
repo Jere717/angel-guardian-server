@@ -1,18 +1,17 @@
-/* ===== ÁNGEL GUARDIÁN - MANUAL DE AYUDA Y ADMINISTRACIÓN TÁCTICA ===== */
+/* ===== SERVIDOR CENTRAL - MANUAL DE COMANDO Y CONTROL ===== */
 :root {
-    --bg-dark: #091a10;
-    --bg-card: #12281a;
-    --bg-card-hover: #193824;
-    --bg-sidebar: #0b1f14;
-    --border-color: #1b432a;
-    --border-accent: #2e6943;
-    --text-main: #f0fdf4;
-    --text-muted: #86efac;
-    --accent-green: #139b36;
-    --accent-green-bright: #22c55e;
-    --accent-gold: #fef08a;
-    --accent-blue: #38bdf8;
-    --accent-red: #ef4444;
+    --bg-dark: #0F172A;
+    --bg-card: #1E293B;
+    --bg-card-hover: #334155;
+    --bg-sidebar: #0B132B;
+    --border-color: #334155;
+    --border-accent: #2563EB;
+    --text-main: #F8FAFC;
+    --text-muted: #94A3B8;
+    --accent-blue: #2563EB;
+    --accent-blue-bright: #3B82F6;
+    --accent-gold: #F59E0B;
+    --accent-red: #DC2626;
     --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Courier New', monospace;
 }
@@ -46,7 +45,7 @@ body {
 .sidebar-header {
     padding: 24px 20px;
     border-bottom: 1px solid var(--border-color);
-    background: linear-gradient(180deg, #122c1b 0%, var(--bg-sidebar) 100%);
+    background: linear-gradient(180deg, #1E293B 0%, var(--bg-sidebar) 100%);
 }
 
 .brand {
@@ -58,13 +57,13 @@ body {
 .brand-icon {
     width: 38px;
     height: 38px;
-    background-color: rgba(19, 155, 54, 0.2);
-    border: 1px solid var(--accent-green);
+    background-color: rgba(37, 99, 235, 0.2);
+    border: 1px solid var(--accent-blue);
     border-radius: 10px;
     display: flex;
     align-items: center;
     justify-content: center;
-    color: var(--accent-green-bright);
+    color: var(--accent-blue-bright);
 }
 
 .brand-title {
@@ -88,7 +87,7 @@ body {
 .search-input {
     width: 100%;
     padding: 10px 14px;
-    background-color: #06130b;
+    background-color: #020617;
     border: 1px solid var(--border-color);
     border-radius: 8px;
     color: var(--text-main);
@@ -98,7 +97,7 @@ body {
 }
 
 .search-input:focus {
-    border-color: var(--accent-green-bright);
+    border-color: var(--accent-blue-bright);
 }
 
 .nav-menu {
@@ -122,7 +121,7 @@ body {
     gap: 10px;
     padding: 10px 12px;
     border-radius: 8px;
-    color: #cbd5e1;
+    color: #CBD5E1;
     text-decoration: none;
     font-size: 13px;
     font-weight: 500;
@@ -132,12 +131,12 @@ body {
 }
 
 .nav-item:hover {
-    background-color: rgba(19, 155, 54, 0.15);
+    background-color: rgba(37, 99, 235, 0.15);
     color: var(--text-main);
 }
 
 .nav-item.active {
-    background-color: var(--accent-green);
+    background-color: var(--accent-blue);
     color: #ffffff;
     font-weight: 600;
 }
@@ -193,8 +192,8 @@ body {
 }
 
 .tab-btn:hover, .tab-btn.active {
-    background-color: var(--accent-green);
-    border-color: var(--accent-green);
+    background-color: var(--accent-blue);
+    border-color: var(--accent-blue);
     color: #fff;
 }
 
@@ -249,12 +248,12 @@ h3 {
     font-size: 16px;
     font-weight: 600;
     margin: 20px 0 10px;
-    color: var(--accent-green-bright);
+    color: var(--accent-blue-bright);
 }
 
 p {
     font-size: 14px;
-    color: #e2e8f0;
+    color: #E2E8F0;
     margin-bottom: 16px;
 }
 
@@ -297,8 +296,8 @@ p {
 }
 
 .alert-box {
-    border-left: 4px solid var(--accent-green-bright);
-    background-color: rgba(19, 155, 54, 0.1);
+    border-left: 4px solid var(--accent-blue-bright);
+    background-color: rgba(37, 99, 235, 0.1);
     border-radius: 0 8px 8px 0;
     padding: 16px 20px;
     margin: 20px 0;
@@ -312,7 +311,7 @@ p {
 
 .alert-box.warning {
     border-left-color: var(--accent-gold);
-    background-color: rgba(254, 240, 138, 0.1);
+    background-color: rgba(245, 158, 11, 0.1);
 }
 
 .alert-title {
@@ -345,7 +344,7 @@ p {
     top: 0;
     width: 28px;
     height: 28px;
-    background-color: var(--accent-green);
+    background-color: var(--accent-blue);
     color: #fff;
     font-weight: 700;
     font-size: 13px;
@@ -357,7 +356,7 @@ p {
 
 code {
     font-family: var(--font-mono);
-    background-color: #05140b;
+    background-color: #020617;
     border: 1px solid var(--border-color);
     color: var(--accent-gold);
     padding: 2px 6px;
@@ -392,7 +391,7 @@ code {
 .accordion-content {
     display: none;
     padding: 20px;
-    background-color: #0a170e;
+    background-color: #0B132B;
     border-top: 1px solid var(--border-color);
     font-size: 14px;
 }
@@ -414,4 +413,56 @@ code {
     body { flex-direction: column; overflow: auto; }
     .sidebar { width: 100%; height: auto; }
     .main-content { padding: 20px; }
+}
+
+/* ----- IMPRESIÓN Y PDF (@media print) ----- */
+@media print {
+    body {
+        background-color: #ffffff !important;
+        color: #000000 !important;
+        display: block !important;
+        height: auto !important;
+        overflow: visible !important;
+    }
+
+    .sidebar, .topbar, .search-box, .search-input, .tab-btn, .print-btn {
+        display: none !important;
+    }
+
+    .content-wrapper {
+        overflow: visible !important;
+    }
+
+    .main-content {
+        padding: 0 !important;
+        max-width: 100% !important;
+    }
+
+    .doc-section {
+        display: block !important;
+        page-break-after: always;
+    }
+
+    .card, .glossary-card, .alert-box, details, .accordion-item {
+        background: #ffffff !important;
+        border: 1px solid #cccccc !important;
+        color: #000000 !important;
+        box-shadow: none !important;
+    }
+
+    .card-title, .glossary-term, h1, h2, h3, .alert-title {
+        color: #000000 !important;
+    }
+
+    .accordion-content {
+        display: block !important;
+        background: #ffffff !important;
+        color: #000000 !important;
+    }
+
+    code {
+        background-color: #f1f5f9 !important;
+        color: #0f172a !important;
+        border: 1px solid #cbd5e1 !important;
+    }
 }

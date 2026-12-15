@@ -3,8 +3,56 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Ángel Guardián - Centro de Ayuda y Manual de Administración</title>
+    <title>Ángel Guardián - Manual Completo del Servidor Central y Centro de Mando</title>
     <link rel="stylesheet" href="css/help.css">
+    <style>
+        details {
+            background: rgba(30, 41, 59, 0.7);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 14px;
+            margin-top: 12px;
+        }
+        summary {
+            font-weight: bold;
+            color: var(--accent-blue-bright);
+            cursor: pointer;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12px;
+        }
+        .glossary-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+            gap: 14px;
+            margin-top: 15px;
+        }
+        .glossary-card {
+            background: rgba(15, 23, 42, 0.8);
+            border: 1px solid var(--border-color);
+            border-left: 4px solid var(--accent-blue);
+            padding: 14px;
+            border-radius: 8px;
+        }
+        .glossary-term {
+            font-weight: 800;
+            color: #F8FAFC;
+            font-size: 13.5px;
+        }
+        .glossary-def {
+            font-size: 11.5px;
+            color: #94A3B8;
+            margin-top: 4px;
+            line-height: 1.5;
+        }
+        .color-badge {
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            border-radius: 3px;
+            margin-right: 6px;
+            vertical-align: middle;
+        }
+    </style>
 </head>
 <body>
 
@@ -14,8 +62,8 @@
             <div class="brand">
                 <div class="brand-icon">🛡️</div>
                 <div>
-                    <div class="brand-title">ÁNGEL GUARDIÁN</div>
-                    <div class="brand-subtitle">Manual de Administración</div>
+                    <div class="brand-title">SERVIDOR CENTRAL</div>
+                    <div class="brand-subtitle">Manual Integrado de Mando</div>
                 </div>
             </div>
         </div>
@@ -25,25 +73,26 @@
         </div>
 
         <nav class="nav-menu">
-            <div class="nav-section-label">General</div>
+            <div class="nav-section-label">Uso Diario Escolar</div>
             <a class="nav-item active" data-target="overview">
-                <span class="nav-item-icon">🌐</span> Visión General Ecosistema
+                <span class="nav-item-icon">🌐</span> Guía Básica & Redundancia
+            </a>
+            <a class="nav-item" data-target="emision">
+                <span class="nav-item-icon">🚨</span> Consola de Disparo & Silenciado
+            </a>
+            <a class="nav-item" data-target="evacuacion">
+                <span class="nav-item-icon">📊</span> Monitor de Evacuación en Vivo
+            </a>
+            <a class="nav-item" data-target="mapas">
+                <span class="nav-item-icon">🗺️</span> Mapa Táctico & Editor Geocercas
             </a>
 
-            <div class="nav-section-label">Programas Principales</div>
-            <a class="nav-item" data-target="servidor">
-                <span class="nav-item-icon">🖥️</span> Servidor Central Python
+            <div class="nav-section-label">Ayuda & TI</div>
+            <a class="nav-item" data-target="glosario">
+                <span class="nav-item-icon">📖</span> Glosario Táctico Escolar
             </a>
-            <a class="nav-item" data-target="activador">
-                <span class="nav-item-icon">🎛️</span> Programa Activador
-            </a>
-            <a class="nav-item" data-target="app-movil">
-                <span class="nav-item-icon">📱</span> App Nativa Android
-            </a>
-
-            <div class="nav-section-label">Soporte y Operaciones</div>
-            <a class="nav-item" data-target="faq">
-                <span class="nav-item-icon">🛠️</span> Solución de Problemas (FAQ)
+            <a class="nav-item" data-target="informática">
+                <span class="nav-item-icon">⚙️</span> Guía Completa para TI
             </a>
         </nav>
     </aside>
@@ -51,266 +100,290 @@
     <!-- CONTENIDO PRINCIPAL -->
     <div class="content-wrapper">
         <header class="topbar">
-            <div class="topbar-title">Centro de Mando Escolar — Escuela Agrotécnica N° 717</div>
+            <div class="topbar-title">Servidor Central FastAPI — Escuela Agrotécnica N° 717</div>
             <div class="topbar-actions">
-                <button class="tab-btn active" data-target="overview">Visión General</button>
-                <button class="tab-btn" data-target="servidor">Servidor Central</button>
-                <button class="tab-btn" data-target="activador">Activador</button>
-                <button class="tab-btn" data-target="faq">FAQ / Soporte</button>
+                <button class="tab-btn active" data-target="overview">Inicio</button>
+                <button class="tab-btn" data-target="emision">Disparar Alerta</button>
+                <button class="tab-btn" data-target="evacuacion">Evacuación</button>
+                <button class="tab-btn" data-target="mapas">Mapa Táctico</button>
+                <button class="tab-btn" data-target="glosario">Glosario</button>
+                <button class="tab-btn" data-target="informática">Modo TI</button>
+                <a href="https://agrotecnica717.edu.ar" target="_blank" class="tab-btn" style="text-decoration:none; background: rgba(37, 99, 235, 0.2); border-color: var(--accent-blue); color: var(--text-main);">🌐 Web Oficial 717</a>
+                <button class="tab-btn print-btn" onclick="window.print()" style="background: rgba(37, 99, 235, 0.2); border-color: var(--accent-blue);">🖨️ Imprimir / PDF</button>
             </div>
         </header>
 
         <main class="main-content">
 
-            <!-- 1. VISIÓN GENERAL DEL ECOSISTEMA -->
+            <!-- 1. GUÍA BÁSICA -->
             <section id="overview" class="doc-section active">
-                <h1>🛡️ Ecosistema Táctico "Ángel Guardián"</h1>
+                <h1>🛡️ Guía Rápida para Directivos y Personal de la Escuela</h1>
                 <p class="hero-subtitle">
-                    Sistema Integral de Respuesta ante Emergencias y Evacuación Escolar diseñado específicamente para la
-                    <strong>Escuela Agrotécnica N° 717</strong>. Garantiza comunicación crítica redundante en entornos rurales con conectividad inestable.
+                    Bienvenido al sistema de respuesta ante emergencias de la <strong>Escuela Agrotécnica N° 717</strong>. El Servidor Central gestiona las alertas, el monitoreo de evacuación y la comunicación redundante en todo el establecimiento rural.
                 </p>
 
-                <div class="alert-box warning">
-                    <div class="alert-title">📌 El Desafío Operativo Resuelto:</div>
-                    En el predio rural de la Escuela 717 (con hectáreas de corrales, talleres, invernaderos y aulas dispersas), una sirena tradicional no siempre se escucha. Durante tormentas o cortes de luz, las redes celulares colapsan. Ángel Guardián resuelve esto mediante <strong>Redundancia Híbrida Inteligente</strong>.
-                </div>
-
-                <h2>🔄 Redundancia Híbrida: LAN WiFi + Nube FCM</h2>
-                <div class="grid-2">
-                    <div class="card">
-                        <div class="card-header">
-                            <span class="card-icon">📶</span>
-                            <span class="card-title">1. Modo Aula / LAN Escolar (UDP Broadcast)</span>
+                <div class="alert-box" style="border-left: 6px solid #DC2626; background: rgba(220, 38, 38, 0.15); margin-bottom: 24px;">
+                    <div class="alert-title" style="color: #EF4444; font-size: 16px;">🚨 EMERGENCIA REAL — RESPUESTA RÁPIDA EN 10 SEGUNDOS (CÓDIGO ROJO)</div>
+                    <div style="font-size: 13px; margin-top: 8px; color: #F8FAFC;">
+                        Si ocurre una crisis de verdad (Incendio, Fuga de Gas, Amenaza o Peligro Edilicio):
+                        <ol style="margin-left: 20px; margin-top: 6px; line-height: 1.6;">
+                            <li><strong>1. Abre el Servidor Ángel Guardián</strong> en la PC principal de la escuela.</li>
+                            <li><strong>2. Selecciona "Emisión de Alerta" ➔ "🔴 Emergencia General" ➔ Destinatarios: "Todos".</strong></li>
+                            <li><strong>3. Haz clic en el botón rojo [DISPARAR ALERTA TÁCTICA].</strong> Las sirenas sonarán al instante en todos los celulares.</li>
+                        </ol>
+                        <div style="margin-top: 8px; font-weight: bold; color: #34D399;">
+                            ✅ Al finalizar la evacuación y verificar que todos estén a salvo, presiona el botón verde [PROTOCOLOS FINALIZADOS (TODO DESPEJADO)] para apagar las sirenas de los celulares.
                         </div>
-                        <p>Si la conexión a Internet falla o se interrumpe, el Servidor Central emite ráfagas UDP en la red WiFi interna (puertos <code>5005</code>, <code>5006</code> y <code>5007</code>). Las alertas llegan a los celulares en <strong>menos de 100 milisegundos</strong> sin depender de la nube.</p>
-                    </div>
-
-                    <div class="card">
-                        <div class="card-header">
-                            <span class="card-icon">☁️</span>
-                            <span class="card-title">2. Modo Nube (Firebase Push HTTP v1)</span>
-                        </div>
-                        <p>Las alertas se retransmiten en paralelo mediante Google Firebase FCM a los canales institucionales (<code>alerts_estudiante</code>, <code>alerts_personal</code>, <code>alerts_familiar</code>, <code>todos</code>). Las familias en sus hogares reciben la alerta de inmediato.</p>
                     </div>
                 </div>
 
-                <h2>👥 Perfiles de Usuario en el Sistema</h2>
-                <ul class="steps-list">
-                    <li><strong>👨‍🎓 Alumnos / Estudiantes:</strong> Recepción de alertas, sirena sonora y confirmación en 1-toque <code>"HE LEÍDO"</code>.</li>
-                    <li><strong>👨‍🏫 Personal / Docentes:</strong> Confirmación de lectura y envío de reportes de recuento de alumnos a cargo.</li>
-                    <li><strong>👨‍👩‍👧 Familias / Tutores:</strong> Recepción instantánea de comunicados y estados de emergencia en sus celulares.</li>
-                    <li><strong>👑 Gatilladores Tácticos:</strong> Directivos y preceptores autorizados con consola móvil y autenticación biométrica para emitir alertas.</li>
-                    <li><strong>🖥️ Mando Central Escolar:</strong> PC principal de la escuela con el Servidor FastAPI y el Panel de Evacuación.</li>
-                </ul>
-            </section>
-
-            <!-- 2. SERVIDOR CENTRAL PYTHON -->
-            <section id="servidor" class="doc-section">
-                <h1>🖥️ Servidor Central Python (`PanelAlertasEscolares`)</h1>
-                <p class="hero-subtitle">
-                    Núcleo del sistema ejecutado en la PC de la Escuela Agrotécnica. Administra las alertas, la API REST en el puerto <code>8717</code>, el servicio de Broadcast UDP local y la base de datos PostgreSQL.
-                </p>
-
-                <h2>🚀 Funciones Principales del Servidor</h2>
-                <div class="grid-2">
-                    <div class="card">
-                        <div class="card-header">
-                            <span class="card-icon">🚨</span>
-                            <span class="card-title">Consola de Disparo Rápido</span>
-                        </div>
-                        <p>Permite a los directivos emitir alertas de <strong>Emergencia General</strong>, <strong>Incendio</strong>, <strong>Simulacros</strong> o comunicados por tópicos. Incluye borradores preconfigurados.</p>
-                    </div>
-
-                    <div class="card">
-                        <div class="card-header">
-                            <span class="card-icon">📊</span>
-                            <span class="card-title">Monitor de Evacuación en Tiempo Real</span>
-                        </div>
-                        <p>Proyecta en vivo el progreso de confirmación 1-tap <code>"HE LEÍDO"</code>, contabilizando docentes, alumnos asistidos, batería de dispositivos y sectores despejados.</p>
-                    </div>
-
-                    <div class="card">
-                        <div class="card-header">
-                            <span class="card-icon">🗺️</span>
-                            <span class="card-title">Mapa Táctico e Historial (`live_map.html`)</span>
-                        </div>
-                        <p>Visualización en mapa satelital Esri con <strong>Leaflet.markercluster</strong> (+1,000 puntos a 60 FPS), grilla militar y perimetraje GPS.</p>
-                    </div>
-
-                    <div class="card">
-                        <div class="card-header">
-                            <span class="card-icon">🔄</span>
-                            <span class="card-title">Sincronizador Nube PHP (`SyncService`)</span>
-                        </div>
-                        <p>Sincroniza periódicamente confirmaciones y activaciones entre el servidor local y el servidor en producción <code>agrotecnica717.edu.ar</code>.</p>
-                    </div>
-
-                    <div class="card">
-                        <div class="card-header">
-                            <span class="card-icon">🩺</span>
-                            <span class="card-title">Diagnóstico 1-Click de Base de Datos</span>
-                        </div>
-                        <p>Botonera <code>"🩺 Diagnóstico BD"</code> en Configuración para verificar la conexión, estado y total de usuarios en PostgreSQL en 1 segundo.</p>
-                    </div>
+                <div class="alert-box" style="border-left: 6px solid #2563EB; background: rgba(37, 99, 235, 0.15); margin-bottom: 24px;">
+                    <div class="alert-title" style="color: #3B82F6; font-size: 15px;">⚡ REGLA 80/20: LO MÁS IMPORTANTE DEL SERVIDOR EN 30 SEGUNDOS</div>
+                    <ul style="margin-left: 20px; margin-top: 6px; line-height: 1.6; font-size: 12.5px;">
+                        <li><strong>🚨 Disparar Alerta:</strong> Ir a Emisión ➔ Elegir Tipo (🔴/🟠/🔵) ➔ Presionar botón rojo <code>[DISPARAR ALERTA TÁCTICA]</code>.</li>
+                        <li><strong>🔕 Apagar Sirena:</strong> Al terminar la evacuación, presionar botón verde <code>[PROTOCOLOS FINALIZADOS (TODO DESPEJADO)]</code>.</li>
+                        <li><strong>📊 Monitoreo de Evacuación:</strong> Mirar la barra de <code>Cobertura de Respuesta %</code> y el recuento de alumnos por docente.</li>
+                        <li><strong>🩺 Diagnóstico de Salud BD:</strong> En Configuración, presionar <code>[🩺 Diagnóstico BD]</code> para probar PostgreSQL en 1 segundo.</li>
+                    </ul>
                 </div>
-
-                <h2>📋 Pasos para Emitir una Alerta desde la PC</h2>
-                <ol class="steps-list">
-                    <li>Abre el icono <strong>Servidor Ángel Guardián</strong> en el escritorio o restaura desde la bandeja de sistema.</li>
-                    <li>Selecciona la pestaña <strong>Emisión de Alerta</strong>.</li>
-                    <li>Elige la categoría (<code>Emergencia</code>, <code>Simulacro</code> u <code>Operativo</code>) y el público objetivo (<code>Todos</code>, <code>Estudiantes</code>, <code>Personal</code> o <code>Familias</code>).</li>
-                    <li>Presiona el botón rojo **DISPARAR ALERTA TÁCTICA**. Las sirenas sonarán instantáneamente en los celulares vinculados.</li>
-                </ol>
 
                 <div class="alert-box tip">
-                    <div class="alert-title">💡 Silenciar Sirenas tras Evacuación:</div>
-                    Una vez concluida la emergencia, usa el botón <strong>PROTOCOLOS FINALIZADOS (TODO DESPEJADO)</strong> para detener las alarmas en todos los dispositivos conectados.
+                    <div class="alert-title">💡 ¿Cómo funciona si no hay Internet en la escuela?</div>
+                    El servidor transmite las alertas por la red WiFi interna del colegio mediante <strong>Broadcast UDP (Modo Aula)</strong>. Aunque se interrumpa el acceso a Internet en la zona rural, los celulares dentro de la escuela sonarán igual en menos de un segundo.
                 </div>
+
+                <h2>👥 Roles de Uso en el Colegio</h2>
+                <ul class="steps-list">
+                    <li><strong>👑 Directivos y Preceptores:</strong> Emisión de alertas de emergencia desde la PC del Servidor o desde sus celulares autorizados con huella/autenticación.</li>
+                    <li><strong>👨‍🏫 Docentes / Personal:</strong> Reciben la alerta sonora en su celular y reportan la cantidad de alumnos acompañados hacia el punto de encuentro.</li>
+                    <li><strong>👨‍🎓 Alumnos:</strong> Reciben el aviso con sirena sonora y confirman su seguridad presionando el botón gigante <code>"HE LEÍDO"</code>.</li>
+                    <li><strong>👨‍👩‍👧 Familias / Tutores:</strong> Reciben comunicados informativos o notificaciones de tranquilidad en sus hogares vía Google Firebase.</li>
+                </ul>
             </section>
 
-            <!-- 3. PROGRAMA ACTIVADOR PYTHON -->
-            <section id="activador" class="doc-section">
-                <h1>🎛️ Programa Activador de Usuarios (`Activation Programa`)</h1>
+            <!-- 2. EMISIÓN DE ALERTAS -->
+            <section id="emision" class="doc-section">
+                <h1>🚨 Consola de Disparo Rápido de Alertas y Protocolo de Silenciado</h1>
                 <p class="hero-subtitle">
-                    Herramienta de escritorio reservada para administración y preceptoría. Gestiona el padrón escolar, enlaces tutor-estudiante y emisión de credenciales QR.
+                    Procedimiento sencillo para emitir una alarma de evacuación o simulacro desde la PC principal.
                 </p>
 
-                <h2>🛠️ Herramientas de Gestión</h2>
-                <ul class="steps-list">
-                    <li><strong>Alta y Edición de Padrón:</strong> Registro de alumnos, tutores y personal con notas internas (hasta 100 caracteres con timestamp).</li>
-                    <li><strong>Carga Masiva de Alumnos desde CSV:</strong> Botón <code>"📥 Importar CSV"</code> para importar divisiones o cursos enteros desde archivos Excel/CSV en 1 clic.</li>
-                    <li><strong>Generador de Carnets y QR Monouso:</strong> Emisión de carnets institucionales en PNG con QR de activación rápida para la App.</li>
-                    <li><strong>Vinculación Tutor-Estudiante:</strong> Asociación relacional entre padres e hijos. Incluye filtro de auditoría <code>"⚠️ Estudiantes Sin Tutor"</code>.</li>
-                    <li><strong>Auditoría Anti-Infiltrados:</strong> Escaneo automático de seguridad que detecta usuarios duplicados o intentos de vinculación múltiple.</li>
-                </ul>
+                <h2>📋 Pasos para Emitir una Alerta</h2>
+                <ol class="steps-list">
+                    <li><strong>Paso 1:</strong> Abre el programa <strong>Servidor Ángel Guardián</strong> en el Escritorio.</li>
+                    <li><strong>Paso 2:</strong> Ve a la pestaña <strong>Emisión de Alerta</strong> y elige el tipo de evento:
+                        <ul>
+                            <li>🔴 <strong>Emergencia:</strong> Para casos reales (incendio, fuga de gas, contingencia climática, problemas edilicios).</li>
+                            <li>🟠 <strong>Simulacro:</strong> Para ejercicios de ensayo y práctica cronometrada de evacuación.</li>
+                            <li>🔵 <strong>Operativo:</strong> Para comunicados institucionales y notas informativas.</li>
+                        </ul>
+                    </li>
+                    <li><strong>Paso 3:</strong> Selecciona el <strong>Público Objetivo</strong>: <code>Todos</code>, <code>Estudiantes</code>, <code>Personal</code> o <code>Familias</code>.</li>
+                    <li><strong>Paso 4:</strong> Elige un título preconfigurado de la lista de borradores rápidos o escribe un mensaje personalizado.</li>
+                    <li><strong>Paso 5:</strong> Presiona el botón rojo **DISPARAR ALERTA TÁCTICA**. Las sirenas sonarán al instante en los celulares vinculados.</li>
+                </ol>
 
                 <div class="alert-box warning">
-                    <div class="alert-title">🔒 Política de Dispositivo Único (1 UID = 1 Dispositivo):</div>
-                    El sistema aplica sustitución automática (<em>Last Device Wins</em>). Si un usuario registra un nuevo celular con su mismo UID, el servidor desactiva el dispositivo anterior y le cierra la sesión de forma transparente.
+                    <div class="alert-title">🔕 Cómo detener el sonido de las alarmas ("TODO DESPEJADO"):</div>
+                    Una vez que todos los cursos estén a salvo en el punto de encuentro o concluida la emergencia, presiona el botón verde <strong>PROTOCOLOS FINALIZADOS (TODO DESPEJADO)</strong> para apagar las sirenas de todos los teléfonos móviles de la institución.
                 </div>
 
-                <h2>📋 Pasos para Vincular el Servidor con la App del Usuario</h2>
-                <ol class="steps-list">
-                    <li>En el Activador, abre la pestaña <strong>Configuración / Servidor</strong> y presiona <strong>Mostrar QR del Servidor</strong>.</li>
-                    <li>El usuario abre la App Ángel Guardián y escanea el QR del Servidor para guardar la IP local de la escuela (ej. <code>192.168.1.100:8717</code>).</li>
-                    <li>Busca al usuario en el padrón del Activador y presiona <strong>Generar QR de Activación</strong>.</li>
-                    <li>El usuario escanea su QR personal en la App. La cuenta quedará activada e iniciará la sincronización en tiempo real.</li>
-                </ol>
+                <h2>📊 Matriz Operativa Comparativa por Tipo de Alerta</h2>
+                <div style="overflow-x: auto; margin-top: 15px;">
+                    <table style="width: 100%; border-collapse: collapse; font-size: 12px; background: rgba(15,23,42,0.8); border: 1px solid var(--border-color); border-radius: 8px;">
+                        <thead>
+                            <tr style="background: rgba(30,41,59,0.9); color: var(--text-main); text-align: left;">
+                                <th style="padding: 10px; border-bottom: 1px solid var(--border-color);">Tipo de Alerta</th>
+                                <th style="padding: 10px; border-bottom: 1px solid var(--border-color);">Propósito Operativo</th>
+                                <th style="padding: 10px; border-bottom: 1px solid var(--border-color);">Comportamiento Celulares</th>
+                                <th style="padding: 10px; border-bottom: 1px solid var(--border-color);">Acción Requerida</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr style="border-bottom: 1px solid var(--border-color);">
+                                <td style="padding: 10px; font-weight: bold; color: #EF4444;">🔴 EMERGENCIA REAL</td>
+                                <td style="padding: 10px; color: #E2E8F0;">Incendio, fuga de gas, contingencia climática o peligro edilicio.</td>
+                                <td style="padding: 10px; color: #E2E8F0;">Sirena crítica continua de máxima sonoridad. Ignora silenciadores.</td>
+                                <td style="padding: 10px; color: #34D399;">Evacuación inmediata al punto de encuentro y presionar "HE LEÍDO".</td>
+                            </tr>
+                            <tr style="border-bottom: 1px solid var(--border-color);">
+                                <td style="padding: 10px; font-weight: bold; color: #F59E0B;">🟠 SIMULACRO</td>
+                                <td style="padding: 10px; color: #E2E8F0;">Ensayo institucional de evacuación para medir tiempos de respuesta.</td>
+                                <td style="padding: 10px; color: #E2E8F0;">Sirena de tono de prueba en el colegio. No alarma a tutores lejanos.</td>
+                                <td style="padding: 10px; color: #38BDF8;">Práctica de salida ordenada de aulas y conteo por docentes.</td>
+                            </tr>
+                            <tr>
+                                <td style="padding: 10px; font-weight: bold; color: #38BDF8;">🔵 AVISO OPERATIVO</td>
+                                <td style="padding: 10px; color: #E2E8F0;">Comunicados (suspensión de clases por clima, boletines, actos).</td>
+                                <td style="padding: 10px; color: #E2E8F0;">Notificación sonora estándar institucional sin tono de pánico.</td>
+                                <td style="padding: 10px; color: #CBD5E1;">Lectura informativa por parte de la comunidad educativa.</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
             </section>
 
-            <!-- 4. APP NATIVA ANDROID -->
-            <section id="app-movil" class="doc-section">
-                <h1>📱 App Nativa Android (`SistemaAlertasEscuela`)</h1>
+            <!-- 3. MONITOR DE EVACUACIÓN -->
+            <section id="evacuacion" class="doc-section">
+                <h1>📊 Monitor de Evacuación y Seguridad en Tiempo Real</h1>
                 <p class="hero-subtitle">
-                    Aplicación nativa en Kotlin para celulares Android (`minSdk`: 26, `compileSdk`: 36) optimizada para sonar con máxima sonoridad durante una crisis.
+                    Pantalla que proyecta en vivo el estado del alumnado y personal durante una contingencia.
                 </p>
 
-                <h2>✨ Características Tácticas en la App:</h2>
                 <div class="grid-2">
                     <div class="card">
                         <div class="card-header">
-                            <span class="card-icon">🔊</span>
-                            <span class="card-title">Sirena de Alta Sonoridad</span>
+                            <span class="card-icon">📈</span>
+                            <span class="card-title">Porcentaje de Cobertura de Respuesta</span>
                         </div>
-                        <p>Ignora el modo silencioso o "No Molestar" durante una emergencia crítica para asegurar la escucha de la alarma.</p>
+                        <p>Barra dinámica que calcula qué porcentaje del alumnado y personal ya presionó el botón de respuesta 1-tap <code>"HE LEÍDO"</code> en su celular.</p>
                     </div>
 
                     <div class="card">
                         <div class="card-header">
-                            <span class="card-icon">👇</span>
-                            <span class="card-title">Confirmación 1-Tap ("HE LEÍDO")</span>
+                            <span class="card-icon">👨‍🏫</span>
+                            <span class="card-title">Reporte de Alumnos a Cargo (`estudiantes_cargo`)</span>
                         </div>
-                        <p>Un botón gigante rojo que permite al usuario o docente confirmar su seguridad con 1 solo toque.</p>
+                        <p>Indica la cantidad exacta de estudiantes acompañados y contados por cada docente en el patio principal, talleres o campo.</p>
                     </div>
 
                     <div class="card">
                         <div class="card-header">
-                            <span class="card-icon">🔕</span>
-                            <span class="card-title">Silenciar con Botón de Volumen</span>
+                            <span class="card-icon">🔋</span>
+                            <span class="card-title">Estado de Batería y Conexión</span>
                         </div>
-                        <p>Al presionar cualquier botón físico de volumen durante la alarma, el sonido se silencia de inmediato para permitir la lectura tranquila sin cerrar la alerta.</p>
+                        <p>Monitoreo del nivel de batería de los celulares del personal para garantizar la continuidad de la comunicación durante la crisis.</p>
                     </div>
 
                     <div class="card">
                         <div class="card-header">
-                            <span class="card-icon">🧪</span>
-                            <span class="card-title">Modo Demo (`GOOGLE-TEST-717`)</span>
+                            <span class="card-icon">📍</span>
+                            <span class="card-title">Sectores y Aulas Despejadas</span>
                         </div>
-                        <p>Permite probar los roles (Gatillador, Personal, Estudiante, Familia) sin afectar la base de datos real del establecimiento.</p>
+                        <p>Registro de zonas (Laboratorios, Aulas, Invernaderos, Galpones) confirmadas como totalmente vacías y despejadas.</p>
                     </div>
                 </div>
             </section>
 
-            <!-- 5. PREGUNTAS FRECUENTES Y SOLUCIÓN DE PROBLEMAS -->
-            <section id="faq" class="doc-section">
-                <h1>🛠️ Preguntas Frecuentes y Solución de Problemas (FAQ)</h1>
+            <!-- 4. MAPAS TÁCTICOS -->
+            <section id="mapas" class="doc-section">
+                <h1>🗺️ Mapa Táctico Satelital y Editor de Perímetros</h1>
                 <p class="hero-subtitle">
-                    Respuestas rápidas para emergencias técnicas y procedimientos de mantenimiento.
+                    Visualización espacial satelital Esri y diseño de geocercas en el predio rural de la Escuela 717.
                 </p>
 
-                <div class="accordion-item">
-                    <div class="accordion-header">
-                        <span>⚡ ¿Qué pasa si hay un corte de luz o falla de Internet en la escuela?</span>
-                        <span class="accordion-icon">▼</span>
+                <h2>🌐 Monitor Táctico (`live_map.html`)</h2>
+                <p>Muestra el mapa satelital Esri en tiempo real con <strong>Leaflet.markercluster</strong> (+1,000 posiciones a 60 FPS), grilla militar y estado geolocalizado del personal.</p>
+
+                <h2>📐 Editor de Perímetros (`map_editor.html`) y Código de Colores</h2>
+                <ul class="steps-list">
+                    <li><span class="color-badge" style="background:#2563EB;"></span> <strong>🛡️ Azul (Predio Maestro):</strong> Perímetro general del terreno de la Escuela Agrotécnica.</li>
+                    <li><span class="color-badge" style="background:#16A34A;"></span> <strong>🟢 Verde (Punto de Encuentro):</strong> Zonas seguras de reunión para evacuación.</li>
+                    <li><span class="color-badge" style="background:#D97706;"></span> <strong>🟠 Naranja (Talleres / Trabajo):</strong> Sectores productivos, mecanizados y campo.</li>
+                    <li><span class="color-badge" style="background:#DC2626;"></span> <strong>🔴 Rojo (Peligro / Calderas / Químicos):</strong> Zonas de alta precaución edilicia.</li>
+                    <li><span class="color-badge" style="background:#7C3AED;"></span> <strong>🟣 Púrpura (Aulas / Dirección):</strong> Pabellones académicos y administrativos.</li>
+                    <li><span class="color-badge" style="background:#06B6D4;"></span> <strong>🩵 Cyan (Pista / Campo Abierto):</strong> Terrenos de siembra y establos.</li>
+                </ul>
+
+                <div class="alert-box tip">
+                    <div class="alert-title">☁️ Sincronización Híbrida Nube (Local ↔ Internet):</div>
+                    En el Editor de Mapas, usa el botón <code>"📤 SUBIR"</code> para publicar los polígonos dibujados en la web en producción `agrotecnica717.edu.ar`, o <code>"📥 BAJAR"</code> para actualizar la PC escolar con los cambios hechos desde internet.
+                </div>
+            </section>
+
+            <!-- 5. GLOSARIO DE TÉRMINOS -->
+            <section id="glosario" class="doc-section">
+                <h1>📖 Glosario Táctico Escolar (Diccionario de Términos)</h1>
+                <p class="hero-subtitle">
+                    Explicación sencilla de los términos técnicos utilizados en el sistema.
+                </p>
+
+                <div class="glossary-grid">
+                    <div class="glossary-card">
+                        <div class="glossary-term">📶 LAN / Broadcast UDP</div>
+                        <div class="glossary-def">Señal WiFi interna de la escuela que emite en los puertos 5005, 5006 y 5007. Permite que las alarmas suenen en los celulares aunque no haya Internet.</div>
                     </div>
-                    <div class="accordion-content">
-                        <p>El sistema continúa operando mediante la <strong>Red LAN WiFi Local (Broadcast UDP)</strong>. Si la PC del Servidor cuenta con una UPS o batería (Notebook/PC con respaldo), continuará emitiendo alertas a los celulares en la red escolar sin necesidad de conexión a Internet.</p>
+
+                    <div class="glossary-card">
+                        <div class="glossary-term">☁️ FCM / Notificación Nube</div>
+                        <div class="glossary-def">Mensajes enviados a través de Google Firebase (HTTP v1 OAuth2) hacia los celulares de las familias en sus hogares.</div>
+                    </div>
+
+                    <div class="glossary-card">
+                        <div class="glossary-term">👑 Gatillador</div>
+                        <div class="glossary-def">Nombre que recibe el celular de un directivo o preceptor autorizado para emitir alertas de emergencia con huella/autenticación.</div>
+                    </div>
+
+                    <div class="glossary-card">
+                        <div class="glossary-term">🆔 UID</div>
+                        <div class="glossary-def">Código de identificación único e irrepetible de cada alumno o docente en la base de datos del colegio.</div>
+                    </div>
+
+                    <div class="glossary-card">
+                        <div class="glossary-term">🛡️ Perímetro / Geocerca</div>
+                        <div class="glossary-def">Líneas dibujadas en el mapa que delimitan el terreno de la escuela o zonas de peligro (calderas, talleres).</div>
+                    </div>
+
+                    <div class="glossary-card">
+                        <div class="glossary-term">📱 Sustitución de Celular (Last Device Wins)</div>
+                        <div class="glossary-def">Si un alumno cambia de teléfono, el sistema desactiva el anterior y conecta el nuevo automáticamente.</div>
                     </div>
                 </div>
+            </section>
 
-                <div class="accordion-item">
-                    <div class="accordion-header">
-                        <span>🔄 ¿Cómo reiniciar o actualizar el Servidor Escolar en Windows?</span>
-                        <span class="accordion-icon">▼</span>
-                    </div>
-                    <div class="accordion-content">
-                        <p>En la PC de la escuela (ubicación <code>C:\AngelGuardian\</code>):</p>
-                        <ul class="steps-list">
-                            <li>Para reiniciar el servicio sin reiniciar la PC: Abre una consola como Administrador y ejecuta <code>nssm restart AngelGuardianServer</code>.</li>
-                            <li>Para actualizar el código desde GitHub: Haz doble clic en el acceso directo <code>actualizar_servidor.bat</code> en el Escritorio.</li>
+            <!-- 6. SECCIÓN TÉCNICA Y TI -->
+            <section id="informática" class="doc-section">
+                <h1>⚙️ Guía de Administración para Personal de Informática / TI</h1>
+                <p class="hero-subtitle">
+                    Detalles avanzados de servidor, puertos de red, base de datos y scripts de mantenimiento.
+                </p>
+
+                <details open>
+                    <summary>🛠️ Especificaciones de Red y Servicios de Windows</summary>
+                    <div style="margin-top:10px; font-size:11px; line-height:1.6;">
+                        <ul>
+                            <li><strong>Puerto API FastAPI:</strong> <code>8717</code> (http://127.0.0.1:8717)</li>
+                            <li><strong>Servidor de Base de Datos:</strong> PostgreSQL en puerto <code>5432</code> (pool pre-ping activo y recycle=3600s).</li>
+                            <li><strong>Puertos LAN Broadcast:</strong> <code>5005</code> (Estudiantes), <code>5006</code> (Personal), <code>5007</code> (Familias).</li>
+                            <li><strong>Servicio de Windows:</strong> Manejado con NSSM mediante el comando <code>nssm restart AngelGuardianServer</code>.</li>
+                            <li><strong>Acceso Remoto VPN:</strong> Conexión cifrada vía Tailscale con IP fija privada.</li>
                         </ul>
                     </div>
-                </div>
+                </details>
 
-                <div class="accordion-item">
-                    <div class="accordion-header">
-                        <span>🌐 Acceso Remoto desde la Facultad o el Hogar</span>
-                        <span class="accordion-icon">▼</span>
+                <details>
+                    <summary>🩺 Diagnóstico 1-Click de Base de Datos</summary>
+                    <div style="margin-top:10px; font-size:11px; line-height:1.6;">
+                        En la pestaña <em>Configuración</em> de la app del Servidor, presiona el botón <code>"🩺 Diagnóstico BD"</code>. Se ejecutará una prueba de consulta `SELECT version()` y recuento de registros en PostgreSQL para verificar la integridad del almacenamiento.
                     </div>
-                    <div class="accordion-content">
-                        <p>La PC de la escuela está conectada a la red privada VPN <strong>Tailscale</strong> (con IP fija permanente <code>100.x.y.z</code>). Puedes ingresar de forma segura al panel de administración desde cualquier lugar sin abrir puertos en el router escolar.</p>
-                    </div>
-                </div>
+                </details>
 
-                <div class="accordion-item">
-                    <div class="accordion-header">
-                        <span>✨ ¿Cómo funciona la prevención de ventanas dobles al abrir accesos directos (.bat)?</span>
-                        <span class="accordion-icon">▼</span>
+                <details>
+                    <summary>💾 Exportación e Importación de Respaldos PostgreSQL (.dump)</summary>
+                    <div style="margin-top:10px; font-size:11px; line-height:1.6;">
+                        En la pestaña de Configuración puedes hacer clic en <code>"📤 Exportar respaldo PostgreSQL"</code> para generar un archivo binario `.dump` completo con la estructura y usuarios. Para migrar de PC o restaurar, usa <code>"📥 Importar respaldo"</code>.
                     </div>
-                    <div class="accordion-content">
-                        <p>Los programas incluyen un <strong>Cerrojo de Instancia Única con Handshake (`PING` ➔ `ACK`)</strong> en puertos de control (`8718`/`8719`). Al hacer doble clic en un acceso directo cuando el programa ya está abierto (o minimizado en la bandeja), la segunda ejecución envía la señal <code>FOCUS</code> a la app original y se cierra limpia e inmediatamente. La ventana principal se desminimiza y salta al frente del monitor con foco automático.</p>
-                    </div>
-                </div>
+                </details>
 
-                <div class="accordion-item">
-                    <div class="accordion-header">
-                        <span>🖥️ ¿Es compatible con monitores 4K y Windows 11?</span>
-                        <span class="accordion-icon">▼</span>
+                <details>
+                    <summary>✨ Cerrojo de Instancia Única en Puerto 8719</summary>
+                    <div style="margin-top:10px; font-size:11px; line-height:1.6;">
+                        La GUI del Servidor implementa `SingleInstanceGuard` en el puerto `8719` con Handshake `ANGEL_GUARDIAN_PING` ➔ `ANGEL_GUARDIAN_ACK`. Al hacer doble clic en los accesos directos cuando el servidor ya está abierto, enfoca la ventana primaria sin duplicar subprocesos.
                     </div>
-                    <div class="accordion-content">
-                        <p>Sí. Ambas aplicaciones Python cuentan con <strong>Soporte Nativo High-DPI (`SetProcessDpiAwareness`)</strong>. Al ejecutarse en Windows 11 o Windows 10 con escalado de pantalla (125%, 150%, 175%), la interfaz Tkinter, fuentes e íconos se renderizan con máxima nitidez sin borrosidad.</p>
-                    </div>
-                </div>
+                </details>
 
-                <div class="accordion-item">
-                    <div class="accordion-header">
-                        <span>🔑 Rotación o actualización de llaves secretas API</span>
-                        <span class="accordion-icon">▼</span>
+                <details>
+                    <summary>🔄 Actualización en 1-Clic por Script (.bat) con Auto-Limpieza</summary>
+                    <div style="margin-top:10px; font-size:11px; line-height:1.6;">
+                        El script <code>actualizar_servidor.bat</code> ejecuta automáticamente:
+                        <ol>
+                            <li><code>git checkout .</code> y <code>git clean -fd</code> para descartar cambios accidentales en la PC local.</li>
+                            <li><code>git pull origin main</code> para descargar el código más reciente.</li>
+                            <li><code>call .venv\Scripts\python.exe -m pip install -r requirements.txt --quiet --disable-pip-version-check</code> usando el lanzador nativo de Python sin problemas de PATH.</li>
+                            <li><code>nssm restart AngelGuardianServer</code> para reiniciar el servicio en el puerto 8717.</li>
+                        </ol>
                     </div>
-                    <div class="accordion-content">
-                        <p>Las claves de sincronización están configuradas en <code>local.properties</code> (Android), <code>config.json</code> (Servidor Python) y en el archivo privado cPanel <code>angel-guardian-v2.php</code> (PHP Hosting). Al actualizar una clave, asegúrate de refrescar los tres componentes.</p>
-                    </div>
-                </div>
+                </details>
             </section>
 
         </main>

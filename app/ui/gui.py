@@ -772,18 +772,20 @@ class AlertGui:
                 self._nav_icons[key] = icon
 
     def _open_help_manual(self) -> None:
-        """Abre el centro de ayuda y manual de administración táctico en el navegador."""
+        """Abre el centro de ayuda y manual de administración táctico exclusivamente en el navegador web (Edge/Chrome)."""
         import webbrowser
+        import os
         try:
-            port = "8717"
-            if hasattr(self, "config") and getattr(self, "config", None) and getattr(self.config, "api_base_url", None):
-                parts = self.config.api_base_url.split(":")
-                if len(parts) >= 3:
-                    port = parts[-1].split("/")[0]
+            port = self._extract_configured_port()
             url_http = f"http://127.0.0.1:{port}/static/help/index.html"
-            help_file = Path(__file__).resolve().parent.parent.parent / "static" / "help" / "index.html"
-            target_url = help_file.as_uri() if help_file.exists() else url_http
-            webbrowser.open(target_url)
+            if sys.platform == "win32":
+                res = os.system(f'start msedge "{url_http}" 2>nul')
+                if res != 0:
+                    res = os.system(f'start chrome "{url_http}" 2>nul')
+                if res != 0:
+                    os.system(f'start "" "{url_http}" 2>nul')
+            else:
+                webbrowser.open(url_http)
         except Exception as e:
             logger.warning("Error abriendo el manual de ayuda: %s", e)
 

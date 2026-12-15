@@ -5,7 +5,9 @@ echo   SISTEMA DE ACTUALIZACION REMOTA - PANEL ALERTAS ESCOLARES
 echo =======================================================================
 cd /d "C:\AngelGuardian\PanelAlertasEscolares"
 
-echo [1/4] Descargando ultimos cambios de GitHub...
+echo [1/4] Limpiando cambios locales y descargando ultimos cambios de GitHub...
+git checkout . 2>nul
+git clean -fd 2>nul
 git pull origin main
 
 echo [2/4] Verificando entorno Python...

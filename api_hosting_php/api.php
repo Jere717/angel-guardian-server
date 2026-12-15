@@ -481,8 +481,11 @@ function receive_alert() {
 
 function receive_activation_request() {
     try {
-        $input = json_decode(file_get_contents('php://input'), true);
+        $raw_input = file_get_contents('php://input');
+        log_api("ACTIVATION REQUEST | RAW INPUT: " . substr($raw_input, 0, 300), "INFO");
+        $input = json_decode($raw_input, true);
         if (!is_array($input)) {
+            log_api("ACTIVATION ERROR | JSON Invalido", "WARNING");
             json_response(['error' => 'JSON inválido'], 400);
         }
 
@@ -492,11 +495,14 @@ function receive_activation_request() {
         $uuid = $input['device_uuid'] ?? null;
         $auto_approve = isset($input['auto_approve']) ? (bool)$input['auto_approve'] : true;
 
+        log_api("ACTIVATION PARSED | UID: $uid | CODE: $code | UUID: $uuid", "INFO");
+
         if (!$uid || !$code || !$uuid) {
             $missing = [];
             if (!$uid) $missing[] = 'uid/user_id';
             if (!$code) $missing[] = 'code';
             if (!$uuid) $missing[] = 'device_uuid';
+            log_api("ACTIVATION ERROR | Faltan datos: " . implode(', ', $missing), "WARNING");
             json_response(['error' => 'Datos incompletos. Faltan: ' . implode(', ', $missing)], 400);
         }
 

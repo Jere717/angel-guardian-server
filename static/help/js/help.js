@@ -73,6 +73,16 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- 3. Buscador Instantáneo en Tiempo Real ---
     const searchInput = document.getElementById('searchInput');
     if (searchInput) {
+        searchInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                const visibleItem = Array.from(navItems).find(item => item.style.display !== 'none');
+                if (visibleItem) {
+                    const target = visibleItem.getAttribute('data-target');
+                    switchSection(target);
+                }
+            }
+        });
         searchInput.addEventListener('input', (e) => {
             const query = e.target.value.toLowerCase().trim();
             if (!query) {

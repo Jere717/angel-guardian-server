@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ángel Guardián - Manual del Programa Activador de Padrón</title>
+    <link rel="stylesheet" href="css/help.css">
+    <style>
+        details {
+            background: rgba(19, 28, 46, 0.8);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 14px;
+            margin-top: 12px;
+        }
+        summary {
+            font-weight: bold;
+            color: var(--accent-emerald-bright);
+            cursor: pointer;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12px;
+        }
+        .glossary-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+            gap: 14px;
+            margin-top: 15px;
+        }
+        .glossary-card {
+            background: rgba(19, 28, 46, 0.9);
+            border: 1px solid var(--border-color);
+            border-left: 4px solid var(--accent-emerald);
+            padding: 14px;
+            border-radius: 8px;
+        }
+        .glossary-term {
+            font-weight: 800;
+            color: #F9FAFB;
+            font-size: 13.5px;
+        }
+        .glossary-def {
+            font-size: 11.5px;
+            color: #9CA3AF;
+            margin-top: 4px;
+            line-height: 1.5;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- BARRA LATERAL / NAVEGACIÓN -->
+    <aside class="sidebar">
+        <div class="sidebar-header">
+            <div class="brand">
+                <div class="brand-icon">🎛️</div>
+                <div>
+                    <div class="brand-title">PROGRAMA ACTIVADOR</div>
+                    <div class="brand-subtitle">Manual Integrado de Secretaría encargada del programa</div>
+                </div>
+            </div>
+        </div>
+
+        <div class="search-box">
+            <input type="text" id="searchInput" class="search-input" placeholder="🔍 Buscar función de Secretaría...">
+        </div>
+
+        <nav class="nav-menu">
+            <div class="nav-section-label">Pestañas de Trabajo</div>
+            <a class="nav-item active" data-target="activar">
+                <span class="nav-item-icon">🎫</span> 1. Activar Celular (QR)
+            </a>
+            <a class="nav-item" data-target="usuarios">
+                <span class="nav-item-icon">👥</span> 2. Cargar Cursos & Alumnos
+            </a>
+            <a class="nav-item" data-target="gatilladores">
+                <span class="nav-item-icon">📱</span> 3. Autorizar Directivos
+            </a>
+            <a class="nav-item" data-target="detalle">
+                <span class="nav-item-icon">📋</span> 4. Carnets e Imprimir PNG
+            </a>
+
+            <div class="nav-section-label">Ayuda & TI</div>
+            <a class="nav-item" data-target="glosario">
+                <span class="nav-item-icon">📖</span> Glosario de Secretaría encargada del programa
+            </a>
+            <a class="nav-item" data-target="ti">
+                <span class="nav-item-icon">⚙️</span> Panel de Informática / TI
+            </a>
+        </nav>
+    </aside>
+
+    <!-- CONTENIDO PRINCIPAL -->
+    <div class="content-wrapper">
+        <header class="topbar">
+            <div class="topbar-title">Programa Activador de Padrón — Escuela Agrotécnica N° 717</div>
+            <div class="topbar-actions">
+                <button class="tab-btn active" data-target="activar">1. Activar</button>
+                <button class="tab-btn" data-target="usuarios">2. Alumnos</button>
+                <button class="tab-btn" data-target="gatilladores">3. Directivos</button>
+                <button class="tab-btn" data-target="detalle">4. Carnets</button>
+                <button class="tab-btn" data-target="glosario">Glosario</button>
+                <button class="tab-btn" data-target="ti">Modo TI</button>
+                <a href="https://agrotecnica717.edu.ar" target="_blank" class="tab-btn" style="text-decoration:none; background: rgba(16, 185, 129, 0.2); border-color: var(--accent-emerald); color: var(--text-main);">🌐 Web Oficial 717</a>
+                <button class="tab-btn print-btn" onclick="window.print()" style="background: rgba(16, 185, 129, 0.2); border-color: var(--accent-emerald);">🖨️ Imprimir / PDF</button>
+            </div>
+        </header>
+
+        <main class="main-content">
+
+            <!-- 1. PESTAÑA ACTIVAR -->
+            <section id="activar" class="doc-section active">
+                <div class="alert-box" style="border-left: 6px solid #10B981; background: rgba(16, 185, 129, 0.15); margin-bottom: 24px;">
+                    <div class="alert-title" style="color: #34D399; font-size: 15px;">⚡ REGLA 80/20: PRECEPTORÍA Y PADRÓN EN 30 SEGUNDOS</div>
+                    <ul style="margin-left: 20px; margin-top: 6px; line-height: 1.6; font-size: 12.5px;">
+                        <li><strong>🎫 Activar 1 Alumno:</strong> Buscar Alumno ➔ Presionar <code>[Generar QR de Activación]</code> ➔ Escanear desde la App móvil.</li>
+                        <li><strong>📥 Cargar un Curso Entero:</strong> Presionar botón verde <code>[📥 Importar CSV]</code> ➔ Seleccionar archivo Excel/CSV.</li>
+                        <li><strong>📝 Nota Interna de Alumno:</strong> Escribir anotación rápida en la ficha del estudiante (guarda con fecha y hora).</li>
+                        <li><strong>📱 Cambio de Celular:</strong> Generar nuevo QR. El sistema desactiva el teléfono viejo automáticamente <em>(Last Device Wins)</em>.</li>
+                    </ul>
+                </div>
+
+                <h1>🎫 Pestaña 1: Cómo Activar el Celular de un Alumno</h1>
+                <p class="hero-subtitle">
+                    Procedimiento sencillo para vincular la aplicación del colegio en el celular de un estudiante, docente o tutor.
+                </p>
+
+                <ol class="steps-list">
+                    <li><strong>Paso 1:</strong> En la pestaña <strong>Usuarios</strong>, busca al alumno o docente por su nombre, apellido o DNI.</li>
+                    <li><strong>Paso 2:</strong> Presiona el botón <strong>Generar QR de Activación</strong>. Aparecerá en pantalla el QR y el código numérico de 6 dígitos.</li>
+                    <li><strong>Paso 3:</strong> El usuario activa su App de 2 formas sencillas:
+                        <ul>
+                            <li><strong>📷 Opción A (Escaneo QR):</strong> Presiona "Escanear QR de Activación" y apunta la cámara de la App al código en pantalla.</li>
+                            <li><strong>✍️ Opción B (Ingreso Manual):</strong> Si no usa la cámara, ingresa su DNI/UID y el código de 6 dígitos brindado por Secretaría encargada del programa.</li>
+                        </ul>
+                    </li>
+                </ol>
+
+                <div class="grid-2">
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-icon">⏱️</span>
+                            <span class="card-title">Tiempo de Expiración y Auto-Aprobación</span>
+                        </div>
+                        <p>Configura minutos de validez del QR (ej. 15 minutos). Al escanearse con auto-aprobación activa, la cuenta se vincula inmediatamente.</p>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-icon">🔄</span>
+                            <span class="card-title">Re-despliegue de QRs del Historial</span>
+                        </div>
+                        <p>Permite volver a mostrar en pantalla un QR activo previamente generado sin necesidad de resetear la credencial.</p>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-icon">🌐</span>
+                            <span class="card-title">QR de Configuración de Servidor</span>
+                        </div>
+                        <p>En la pestaña <em>Configuración</em>, presiona <strong>Mostrar QR del Servidor</strong>. Al escanearlo desde la App móvil por primera vez, el teléfono guardará la IP del colegio (`192.168.1.X:8717`).</p>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 2. PESTAÑA USUARIOS Y CARGA CSV -->
+            <section id="usuarios" class="doc-section">
+                <h1>👥 Pestaña 2: Cargar y Administrar Alumnos y Cursos</h1>
+                <p class="hero-subtitle">
+                    Herramientas de Secretaría para alta, baja, anotaciones internas y carga masiva de divisiones completas.
+                </p>
+
+                <h2>📥 Cómo Cargar un Curso Entero desde Excel (Carga Masiva CSV)</h2>
+                <p>Al inicio del ciclo lectivo, no necesitas ingresar alumno por alumno. Puedes cargar divisiones completas en 1 segundo:</p>
+                <ol class="steps-list">
+                    <li>Presiona el botón verde <strong><code>📥 Importar CSV</code></strong> en la barra superior de la pestaña Usuarios.</li>
+                    <li>Selecciona tu archivo de Excel guardado como formato `.csv` (que contenga las columnas: `dni, nombre, apellido, rol, curso`).</li>
+                    <li>El sistema cargará la lista completa en el padrón y te mostrará un resumen de la cantidad de alumnos procesados.</li>
+                </ol>
+
+                <div class="grid-2" style="margin-top:15px;">
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-icon">📝</span>
+                            <span class="card-title">Anotaciones Internas de Secretaría encargada del programa</span>
+                        </div>
+                        <p>Escribe notas o recordatorios en la ficha del alumno (hasta 100 caracteres). Se guardarán en `user_notes.json` con fecha y hora automática.</p>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-icon">📈</span>
+                            <span class="card-title">Promoción Masiva de Cursos</span>
+                        </div>
+                        <p>Al finalizar el año escolar, selecciona múltiples estudiantes y presiona <strong>Promoción Masiva</strong> para avanzarlos de curso en 1 clic.</p>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-icon">🔍</span>
+                            <span class="card-title">Filtros Rápido de Padrón</span>
+                        </div>
+                        <p>Smart chips interactivos para filtrar rápidamente por <code>⚠️ Sin Tutor</code>, <code>🔴 Pendientes</code> o <code>🟢 Activados</code>.</p>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-icon">📊</span>
+                            <span class="card-title">Exportación de Padrón a Excel</span>
+                        </div>
+                        <p>Presiona <strong>📥 Padrón CSV</strong> para descargar una copia oficial en CSV legible por Microsoft Excel.</p>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 3. PESTAÑA GATILLADORES -->
+            <section id="gatilladores" class="doc-section">
+                <h1>📱 Pestaña 3: Celulares de Directivos y Autorizaciones</h1>
+                <p class="hero-subtitle">
+                    Gestión de permisos para las autoridades que pueden emitir alertas desde sus teléfonos.
+                </p>
+
+                <p>En la pestaña <strong>Gatilladores</strong> puedes autorizar o retirar la facultad de emitir alertas de emergencia a los teléfonos de Directivos, Jefes de Taller o Preceptores de Turno.</p>
+
+                <div class="alert-box warning">
+                    <div class="alert-title">🔒 Protección por Cambio de Celular (Last Device Wins):</div>
+                    Si un alumno o docente cambia de celular y registra el nuevo teléfono, el servidor <strong>desconecta automáticamente el teléfono viejo</strong> para evitar que queden dispositivos duplicados.
+                </div>
+            </section>
+
+            <!-- 4. PESTAÑA CARNETS -->
+            <section id="detalle" class="doc-section">
+                <h1>📋 Pestaña 4: Imprimir Carnets Institucionales en PNG</h1>
+                <p class="hero-subtitle">
+                    Generación de credenciales estudiantiles físicas con código QR impreso.
+                </p>
+
+                <ol class="steps-list">
+                    <li>Selecciona al estudiante en la lista del padrón.</li>
+                    <li>Presiona el botón <strong>Generar Carnet PNG</strong>.</li>
+                    <li>Se creará una imagen en alta calidad con el logo de la Escuela 717, la foto y el código QR de activación rápida para imprimir o plastificar.</li>
+                </ol>
+
+                <div class="alert-box tip">
+                    <div class="alert-title">📁 Ubicación de Guardado Resiliente:</div>
+                    Los carnets generados se guardan en la carpeta de imágenes del usuario. Si cambias los permisos en Windows, el programa guarda automáticamente en la carpeta de respaldo sin arrojar errores.
+                </div>
+            </section>
+
+            <!-- 5. GLOSARIO DE TÉRMINOS -->
+            <section id="glosario" class="doc-section">
+                <h1>📖 Glosario Táctico de Secretaría encargada del programa</h1>
+                <p class="hero-subtitle">
+                    Diccionario amigable para entender las palabras técnicas del programa.
+                </p>
+
+                <div class="glossary-grid">
+                    <div class="glossary-card">
+                        <div class="glossary-term">📥 Carga Masiva (CSV)</div>
+                        <div class="glossary-def">Función que lee una planilla de Excel y carga un curso completo de alumnos en 1 segundo.</div>
+                    </div>
+
+                    <div class="glossary-card">
+                        <div class="glossary-term">🎫 QR Monouso</div>
+                        <div class="glossary-def">Código de un solo uso que se le muestra al alumno en pantalla para activar su aplicación.</div>
+                    </div>
+
+                    <div class="glossary-card">
+                        <div class="glossary-term">📱 Sustitución Automática (Last Device Wins)</div>
+                        <div class="glossary-def">Si un alumno pierde o cambia de celular, al conectar el nuevo el sistema desactiva el anterior sin intervención.</div>
+                    </div>
+
+                    <div class="glossary-card">
+                        <div class="glossary-term">⚠️ Sin Tutor</div>
+                        <div class="glossary-def">Filtro de Secretaría que muestra qué alumnos todavía no tienen un familiar vinculado.</div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 6. SECCIÓN TÉCNICA TI -->
+            <section id="ti" class="doc-section">
+                <h1>⚙️ Información Técnica para Administradores de TI</h1>
+                <p class="hero-subtitle">
+                    Configuraciones de red, sockets e integración con la API del Servidor.
+                </p>
+
+                <details open>
+                    <summary>🛠️ Formato de Columnas para Carga Masiva CSV</summary>
+                    <div style="margin-top:10px; font-size:11px; line-height:1.6;">
+                        El parser de CSV acepta delimitadores por coma (<code>,</code>) o punto y coma (<code>;</code>) y codificación UTF-8 / Latin-1.
+                        Columnas admitidas en la cabecera:
+                        <code>dni</code>, <code>first_name</code> (o <code>nombre</code>), <code>last_name</code> (o <code>apellido</code>), <code>role</code> (o <code>rol</code>), <code>grade</code> (o <code>curso</code>/<code>año</code>).
+                    </div>
+                </details>
+
+                <details>
+                    <summary>✨ Cerrojo de Instancia Única en Puerto 8718</summary>
+                    <div style="margin-top:10px; font-size:11px; line-height:1.6;">
+                        El Activador abre un socket de control en `127.0.0.1:8718` con Handshake `ANGEL_GUARDIAN_PING` ➔ `ANGEL_GUARDIAN_ACK`. Al intentar ejecutar una segunda copia en Windows, envía el comando `FOCUS` a la app abierta y se cierra en milisegundos.
+                    </div>
+                </details>
+
+                <details>
+                    <summary>🖥️ Soporte Windows 11 High-DPI y Script .bat</summary>
+                    <div style="margin-top:10px; font-size:11px; line-height:1.6;">
+                        Renderizado nítido en pantallas 4K (`SetProcessDpiAwareness`). El script <code>actualizar_activador.bat</code> incluye `git checkout .`, `git clean -fd` y `python.exe -m pip install` para una actualización limpia en 1 clic.
+                    </div>
+                </details>
+            </section>
+
+        </main>
+    </div>
+
+    <script src="js/help.js"></script>
+</body>
+</html>
