@@ -127,6 +127,12 @@ def main() -> None:
             pass
         raise SystemExit(2) from None
 
+    try:
+        from app.dependency_guard import ensure_dependencies
+        ensure_dependencies()
+    except Exception as exc:
+        logger.warning("Auto-diagnóstico de dependencias omitido por error: %s", exc)
+
     run_gui_only = args.gui
     run_api_only = args.api
 

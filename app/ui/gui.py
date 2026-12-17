@@ -15,6 +15,11 @@ from zoneinfo import ZoneInfo
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+# Asegurar que el directorio raíz esté en sys.path para ejecuciones directas
+project_root = Path(__file__).resolve().parent.parent.parent
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
+
 from app.config import AppConfig, load_config, load_test_quick_messages, save_config
 from app.dispatcher import dispatch_alert
 from app.logging_utils import configure_logging
@@ -362,8 +367,13 @@ class AlertGui:
         self._toggle_title()
         self._sync_category_buttons()
         self._refresh_quick_messages_combo()
+        self._active_gui_draft_role = "todos"
+        self._save_current_gui_draft("todos")
+        self._update_gui_draft_buttons()
 
     def _init_vars(self) -> None:
+        self._active_gui_draft_role = "todos"
+        self._gui_topic_drafts = {}
         self.event_id_var = tk.StringVar()
         self.title_var = tk.StringVar()
         self.topic_students_var = tk.StringVar()
@@ -533,7 +543,7 @@ class AlertGui:
             pass
 
     def restore_window_to_foreground(self) -> None:
-        """Restaura la ventana del Servidor trayéndola al frente."""
+        """Restaura la ventana del Servidor trayéndola al frente (Windows 11 Win32 Native Focus)."""
         if getattr(self, "_closing", False):
             return
         def _do_restore() -> None:
@@ -543,6 +553,14 @@ class AlertGui:
                 self.root.lift()
                 self.root.focus_force()
                 self.root.attributes("-topmost", True)
+                if sys.platform == "win32":
+                    try:
+                        import ctypes
+                        hwnd = self.root.winfo_id()
+                        ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                        ctypes.windll.user32.SetForegroundWindow(hwnd)
+                    except Exception:
+                        pass
                 self.root.after(150, lambda: self.root.attributes("-topmost", False))
             except tk.TclError:
                 pass
@@ -2368,34 +2386,45 @@ class AlertGui:
             self._enable_on_release = False
             self._set_action_buttons_state("normal")
 
+    def _clear_all_editor_inputs(self) -> None:
+        self._clear_title_input()
+        self._clear_message_input()
+
     def _build_left(self, frame: ttk.Frame) -> None:
         ttk.Label(frame, text="1. Redacción de Alerta", style="Section.TLabel").grid(
             row=0, column=0, columnspan=3, sticky="w"
         )
         ttk.Label(
             frame,
-            text="Selecciona la categoría, carga o redacta el título y mensaje.",
+            text="Configura el canal, categoría y redacta el mensaje de transmisión.",
             style="Muted.TLabel",
         ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 10))
 
-        # --- SECCIÓN CATEGORÍA (AL INICIO / ARRIBA DE TODO) ---
-        cat_card = ttk.Frame(frame, padding=10, style="Card.TFrame")
+        # --- 1. SECCIÓN CATEGORÍA DE ALERTA (FILA ANCHA COMPLETA) ---
+        cat_card = ttk.Frame(frame, padding=12, style="Card.TFrame")
         cat_card.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 10))
         cat_card.columnconfigure(0, weight=1)
 
         cat_header = ttk.Frame(cat_card, style="Card.TFrame")
         cat_header.pack(fill="x")
-        ttk.Label(cat_header, text="Categoría de Alerta", style="Muted.TLabel").pack(side="left")
+        ttk.Label(cat_header, text="⚡ Categoría de Alerta", style="Section.TLabel").pack(side="left")
         ttk.Button(
             cat_header,
-            text="i",
+            text="ℹ️",
             width=3,
             style="Ghost.TButton",
             command=self._show_category_info,
-        ).pack(side="right")
+        ).pack(side="left", padx=(6, 0))
+
+        self._operational_credits_label = ttk.Label(
+            cat_header,
+            text="Avisos operativos restantes hoy: -/9",
+            style="Muted.TLabel",
+        )
+        self._operational_credits_label.pack(side="right")
 
         category_buttons = ttk.Frame(cat_card, style="Card.TFrame")
-        category_buttons.pack(fill="x", pady=(6, 4))
+        category_buttons.pack(fill="x", pady=(8, 2))
         category_buttons.columnconfigure(0, weight=1)
         category_buttons.columnconfigure(1, weight=1)
         category_buttons.columnconfigure(2, weight=1)
@@ -2403,67 +2432,81 @@ class AlertGui:
         self._category_buttons = {
             "OPERATIONAL": ttk.Button(
                 category_buttons,
-                text="Aviso operativo ",
+                text="Aviso operativo",
                 command=lambda: self._set_alert_category("OPERATIONAL"),
             ),
             "EMERGENCY": ttk.Button(
                 category_buttons,
-                text="Emergencia ",
+                text="Emergencia",
                 command=lambda: self._set_alert_category("EMERGENCY"),
             ),
             "SIMULACRO": ttk.Button(
                 category_buttons,
-                text="Simulacro ",
+                text="Simulacro",
                 command=lambda: self._set_alert_category("SIMULACRO"),
             ),
         }
-        self._category_buttons["OPERATIONAL"].grid(row=0, column=0, sticky="ew", padx=(0, 2))
-        self._category_buttons["EMERGENCY"].grid(row=0, column=1, sticky="ew", padx=(2, 2))
-        self._category_buttons["SIMULACRO"].grid(row=0, column=2, sticky="ew", padx=(2, 0))
+        self._category_buttons["OPERATIONAL"].grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self._category_buttons["EMERGENCY"].grid(row=0, column=1, sticky="ew", padx=(3, 3))
+        self._category_buttons["SIMULACRO"].grid(row=0, column=2, sticky="ew", padx=(3, 0))
 
-        self._operational_credits_label = ttk.Label(
-            cat_card,
-            text="Avisos operativos restantes hoy: -/9",
-            style="Muted.TLabel",
-        )
-        self._operational_credits_label.pack(anchor="w", pady=(4, 0))
+        # --- 2. MENSAJES RÁPIDOS PREDEFINIDOS (FILA ANCHA COMPLETA DEBAJO DE CATEGORÍA) ---
+        qm_card = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        qm_card.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        qm_card.columnconfigure(0, weight=1)
 
-        # --- MENSAJES RÁPIDOS PREDEFINIDOS (JUSTO DEBAJO DE LA CATEGORÍA) ---
-        qm_frame = ttk.Frame(frame, padding=10, style="Card.TFrame")
-        qm_frame.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        qm_frame.columnconfigure(0, weight=1)
+        qm_hdr = ttk.Frame(qm_card, style="Card.TFrame")
+        qm_hdr.pack(fill="x", pady=(0, 6))
+        ttk.Label(qm_hdr, text="⚡ Mensajes Rápidos Predefinidos", style="Section.TLabel").pack(side="left")
 
-        qm_hdr = ttk.Frame(qm_frame)
-        qm_hdr.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 4))
-        ttk.Label(qm_hdr, text="Mensajes Rápidos Predefinidos", style="Muted.TLabel").pack(side="left")
         ttk.Checkbutton(
             qm_hdr,
-            text="Modo Pruebas (Sandbox)",
+            text="🧪 Modo Pruebas (Sandbox)",
             variable=self.show_test_messages_var,
             command=self._refresh_quick_messages_combo,
         ).pack(side="right")
 
+        qm_controls = ttk.Frame(qm_card, style="Card.TFrame")
+        qm_controls.pack(fill="x")
+        qm_controls.columnconfigure(0, weight=1)
+
         self.quick_message_var = tk.StringVar()
         self.quick_message_combo = ttk.Combobox(
-            qm_frame,
+            qm_controls,
             textvariable=self.quick_message_var,
             state="readonly",
-            width=32,
         )
-        self.quick_message_combo.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+        self.quick_message_combo.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.quick_message_combo.bind("<<ComboboxSelected>>", lambda _e: self._apply_quick_message())
 
-        ttk.Button(qm_frame, text="Predeterminado", style="Ghost.TButton", command=self._set_quick_message_as_default).grid(
-            row=1, column=1, padx=2
+        ttk.Button(qm_controls, text="Predeterminado", style="Ghost.TButton", command=self._set_quick_message_as_default).grid(
+            row=0, column=1, padx=3
         )
-        ttk.Button(qm_frame, text="Gestionar Plantillas", style="Ghost.TButton", command=self._open_quick_messages_manager).grid(
-            row=1, column=2, padx=(2, 0)
+        ttk.Button(qm_controls, text="⚙️ Plantillas", style="Ghost.TButton", command=self._open_quick_messages_manager).grid(
+            row=0, column=2, padx=(3, 0)
         )
 
-        # --- BARRA DE BORRADORES POR AUDIENCIA ---
-        draft_bar = ttk.Frame(frame, padding=6, style="Card.TFrame")
-        draft_bar.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 6))
-        ttk.Label(draft_bar, text="📝 Borrador por Tópico:", style="Section.TLabel").pack(side="left", padx=(0, 6))
+        # --- 3. BARRA DE AUDIENCIA & BORRADORES POR TÓPICO ---
+        draft_card = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        draft_card.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        draft_card.columnconfigure(0, weight=1)
+
+        draft_bar_top = ttk.Frame(draft_card, style="Card.TFrame")
+        draft_bar_top.pack(fill="x", pady=(0, 6))
+
+        lbl_draft_title = ttk.Label(draft_bar_top, text="🎯 Audiencia & Borrador por Tópico", style="Section.TLabel")
+        lbl_draft_title.pack(side="left")
+
+        self._draft_status_lbl = ttk.Label(
+            draft_bar_top,
+            text="Borrador activo: 🌐 Todos (Toda la comunidad)",
+            style="Muted.TLabel",
+            font=self.fonts["small_bold"],
+        )
+        self._draft_status_lbl.pack(side="right")
+
+        draft_btns_frame = ttk.Frame(draft_card, style="Card.TFrame")
+        draft_btns_frame.pack(fill="x")
 
         self._gui_draft_buttons = {}
         draft_roles = [
@@ -2472,62 +2515,139 @@ class AlertGui:
             ("personal", "🏫 Personal"),
             ("familiar", "👨‍👩‍👧 Familias"),
         ]
-        for r_key, r_label in draft_roles:
+
+        for index, (r_key, r_label) in enumerate(draft_roles):
             btn = ttk.Button(
-                draft_bar,
+                draft_btns_frame,
                 text=r_label,
-                style="Ghost.TButton",
+                style="Accent.TButton" if r_key == "todos" else "Ghost.TButton",
                 command=lambda r=r_key: self._switch_gui_draft_context(r)
             )
-            btn.pack(side="left", padx=2)
+            btn.grid(row=0, column=index, sticky="ew", padx=2, pady=2)
+            draft_btns_frame.columnconfigure(index, weight=1)
             self._gui_draft_buttons[r_key] = btn
 
-        # --- TÍTULO DE LA ALERTA ---
-        title_header = ttk.Frame(frame, style="Toolbar.TFrame")
-        title_header.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(4, 0))
-        ttk.Label(title_header, text="Título de la Alerta").pack(side="left")
+        self._active_gui_draft_role = "todos"
+        self._update_gui_draft_buttons()
 
-        ttk.Button(
-            title_header,
+        def _reflow_draft_buttons(event: tk.Event) -> None:
+            width = event.width
+            if width < 320:
+                cols = 1
+            elif width < 480:
+                cols = 2
+            else:
+                cols = 4
+
+            for i in range(4):
+                draft_btns_frame.columnconfigure(i, weight=1 if i < cols else 0)
+
+            for idx, (r_key, _) in enumerate(draft_roles):
+                btn = self._gui_draft_buttons[r_key]
+                r = idx // cols
+                c = idx % cols
+                btn.grid_configure(row=r, column=c, sticky="ew", padx=2, pady=2)
+
+        draft_card.bind("<Configure>", _reflow_draft_buttons)
+
+        # --- 4. EDITOR PRINCIPAL DE ALERTA (UNIFICADO) ---
+        editor_card = ttk.Frame(frame, padding=12, style="Card.TFrame")
+        editor_card.grid(row=5, column=0, columnspan=3, sticky="nsew", pady=(0, 10))
+        editor_card.columnconfigure(0, weight=1)
+        editor_card.rowconfigure(4, weight=1)
+
+        # Header del Editor con Toolbar de Acciones Apiladas en 2 Filas
+        editor_hdr = ttk.Frame(editor_card, style="Card.TFrame")
+        editor_hdr.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+
+        ttk.Label(editor_hdr, text="✏️ Redacción del Mensaje", style="Section.TLabel").pack(side="left", anchor="n", pady=4)
+
+        # Lado Derecho: Bloque de Acciones Apiladas (2 Filas)
+        editor_actions_frame = ttk.Frame(editor_hdr, style="Card.TFrame")
+        editor_actions_frame.pack(side="right")
+
+        # Fila 1 de Acciones (Plantilla & Borrador)
+        actions_row1 = ttk.Frame(editor_actions_frame, style="Card.TFrame")
+        actions_row1.pack(anchor="e", pady=(0, 4))
+
+        btn_save_tpl = ttk.Button(
+            actions_row1,
+            text="⭐ Guardar Plantilla",
+            style="Ghost.TButton",
+            command=self._save_current_draft_as_quick_message,
+        )
+        btn_save_tpl.pack(side="left", padx=(0, 4))
+
+        btn_clear_drf = ttk.Button(
+            actions_row1,
+            text="🗑️ Vaciar Borrador Tópico",
+            style="Ghost.TButton",
+            command=self._clear_gui_draft,
+        )
+        btn_clear_drf.pack(side="left")
+
+        # Fila 2 de Acciones (Limpiezas específicas)
+        actions_row2 = ttk.Frame(editor_actions_frame, style="Card.TFrame")
+        actions_row2.pack(anchor="e")
+
+        btn_clear_title = ttk.Button(
+            actions_row2,
             text="❌ Limpiar Título",
             style="Ghost.TButton",
             command=self._clear_title_input,
-        ).pack(side="right", padx=(6, 0))
+        )
+        btn_clear_title.pack(side="left", padx=(0, 4))
+
+        btn_clear_msg = ttk.Button(
+            actions_row2,
+            text="❌ Limpiar Mensaje",
+            style="Ghost.TButton",
+            command=self._clear_message_input,
+        )
+        btn_clear_msg.pack(side="left", padx=(0, 4))
+
+        btn_clear_all = ttk.Button(
+            actions_row2,
+            text="🧹 Limpiar Todo",
+            style="Ghost.TButton",
+            command=self._clear_all_editor_inputs,
+        )
+        btn_clear_all.pack(side="left")
+
+        # Título de la Alerta
+        title_header = ttk.Frame(editor_card, style="Card.TFrame")
+        title_header.grid(row=1, column=0, sticky="ew", pady=(4, 2))
+        ttk.Label(title_header, text="Título de la Alerta", style="Muted.TLabel", font=self.fonts["small_bold"]).pack(side="left")
 
         self.title_count_label = ttk.Label(title_header, text=f"{0}/{TITLE_LIMIT}", style="Muted.TLabel")
         self.title_count_label.pack(side="right")
 
-        self.title_entry = ttk.Entry(frame, textvariable=self.title_var)
-        self.title_entry.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        self.title_entry = ttk.Entry(editor_card, textvariable=self.title_var)
+        self.title_entry.grid(row=2, column=0, sticky="ew", pady=(0, 4))
 
         self.use_default_title_check = ttk.Checkbutton(
-            frame,
+            editor_card,
             text="Usar título por defecto según categoría",
             variable=self.use_default_title_var,
             command=self._toggle_title,
         )
-        self.use_default_title_check.grid(row=7, column=0, columnspan=3, sticky="w", pady=(4, 6))
+        self.use_default_title_check.grid(row=3, column=0, sticky="w", pady=(0, 8))
 
-        # --- CUERPO DEL MENSAJE ---
-        message_header = ttk.Frame(frame, style="Toolbar.TFrame")
-        message_header.grid(row=8, column=0, columnspan=3, sticky="ew")
-        ttk.Label(message_header, text="Mensaje").pack(side="left")
-        ttk.Button(
+        # Cuerpo del Mensaje
+        message_header = ttk.Frame(editor_card, style="Card.TFrame")
+        message_header.grid(row=4, column=0, sticky="ew", pady=(0, 2))
+        ttk.Label(message_header, text="Cuerpo del Mensaje", style="Muted.TLabel", font=self.fonts["small_bold"]).pack(side="left")
+
+        self._payload_bytes_label = ttk.Label(
             message_header,
-            text="Limpiar Borrador",
-            style="Ghost.TButton",
-            command=self._clear_gui_draft,
-        ).pack(side="right", padx=(4, 0))
-        ttk.Button(
-            message_header,
-            text="⭐ Guardar Plantilla",
-            style="Ghost.TButton",
-            command=self._save_current_draft_as_quick_message,
-        ).pack(side="right")
+            text=f"Cuerpo del mensaje: 0/{MESSAGE_BODY_LIMIT} caracteres",
+            style="Muted.TLabel",
+        )
+        self._payload_bytes_label.pack(side="right")
 
         self.message_text = scrolledtext.ScrolledText(
-            frame,
-            height=7,
+            editor_card,
+            height=6,
             wrap="word",
             font=self.fonts["body"],
             background=self.colors["input_bg"],
@@ -2537,21 +2657,15 @@ class AlertGui:
             borderwidth=1,
         )
         self._style_text_surface(self.message_text)
-        self.message_text.grid(row=8, column=0, columnspan=3, sticky="nsew", pady=(4, 6))
+        self.message_text.grid(row=5, column=0, sticky="nsew", pady=(0, 4))
         self.message_text.bind("<<Modified>>", self._on_message_change)
 
-        self._payload_bytes_label = ttk.Label(
-            frame,
-            text=f"Cuerpo del mensaje: 0/{MESSAGE_BODY_LIMIT} caracteres",
-            style="Muted.TLabel",
-        )
-        self._payload_bytes_label.grid(row=9, column=0, columnspan=3, sticky="w")
-        self._limit_hint_label = ttk.Label(frame, text="", style="Muted.TLabel")
-        self._limit_hint_label.grid(row=10, column=0, columnspan=3, sticky="w")
+        self._limit_hint_label = ttk.Label(editor_card, text="", style="Muted.TLabel")
+        self._limit_hint_label.grid(row=6, column=0, sticky="w")
 
-        # --- TARJETA DE VISTA PREVIA NOTIFICACIÓN MÓVIL ANDROID ---
+        # --- 5. TARJETA DE VISTA PREVIA EN VIVO (CELULAR ANDROID) ---
         preview_card = ttk.Frame(frame, padding=10, style="Card.TFrame")
-        preview_card.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        preview_card.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, 10))
         preview_card.columnconfigure(0, weight=1)
 
         prev_hdr = ttk.Frame(preview_card, style="Card.TFrame")
@@ -2568,16 +2682,16 @@ class AlertGui:
         )
         self.preview_body_lbl.pack(anchor="w", pady=(4, 0))
 
-        # --- OPCIONES AVANZADAS (COLLAPSIBLE / OCULTO POR DEFECTO) ---
-        adv_card = ttk.Frame(frame, style="Card.TFrame", padding=6)
-        adv_card.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        # --- 6. OPCIONES AVANZADAS (COLLAPSIBLE / OCULTO POR DEFECTO) ---
+        adv_card = ttk.Frame(frame, style="Card.TFrame", padding=8)
+        adv_card.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(0, 0))
 
         self._adv_open_var = tk.BooleanVar(value=False)
 
-        adv_header = ttk.Frame(adv_card)
+        adv_header = ttk.Frame(adv_card, style="Card.TFrame")
         adv_header.pack(fill="x")
 
-        adv_body = ttk.Frame(adv_card)
+        adv_body = ttk.Frame(adv_card, style="Card.TFrame")
 
         def _toggle_adv():
             if self._adv_open_var.get():
@@ -2587,7 +2701,7 @@ class AlertGui:
 
         adv_chk = ttk.Checkbutton(
             adv_header,
-            text="Parámetros Avanzados (Event ID)",
+            text="⚙️ Parámetros Avanzados (Event ID)",
             variable=self._adv_open_var,
             command=_toggle_adv,
         )
@@ -2599,7 +2713,7 @@ class AlertGui:
         ttk.Button(adv_body, text="Generar", style="Ghost.TButton", command=self._generate_event_id).pack(side="left")
 
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(8, weight=1)
+        frame.rowconfigure(5, weight=1)
 
         self.title_var.trace_add("write", self._on_title_change)
         self.event_id_var.trace_add("write", self._on_event_id_change)
@@ -2957,35 +3071,131 @@ class AlertGui:
             command=lambda: self._set_schedule_in(30),
         ).pack(side="left")
 
-        dispatch_mode = ttk.Frame(frame, padding=(8, 4), style="Card.TFrame")
-        dispatch_mode.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(6, 0))
-        ttk.Radiobutton(
-            dispatch_mode,
-            text="Local (Python)",
+        # --- SELECCIÓN DE VÍA DE EJECUCIÓN (LOCAL VS NUBE) ---
+        dispatch_header = ttk.Frame(frame, style="Card.TFrame")
+        dispatch_header.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(12, 6))
+
+        ttk.Label(dispatch_header, text="🌐 Motor de Ejecución (¿Dónde se despachará?)", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(
+            dispatch_header,
+            text="Selecciona quién enviará la alerta programada a la hora fijada:",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(2, 0))
+
+        dispatch_cards_frame = ttk.Frame(frame, style="Card.TFrame")
+        dispatch_cards_frame.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(0, 4))
+        dispatch_cards_frame.columnconfigure(0, weight=1)
+        dispatch_cards_frame.columnconfigure(1, weight=1)
+
+        # 1. Card Local (Servidor de la Escuela)
+        card_local = ttk.Frame(dispatch_cards_frame, padding=10, style="HomeCardHover.TFrame")
+        card_local.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+
+        # 2. Card Nube (Servidor en Internet)
+        card_cloud = ttk.Frame(dispatch_cards_frame, padding=10, style="HomeCard.TFrame")
+        card_cloud.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+
+        def _update_dispatch_card_styles():
+            current_mode = self.schedule_dispatch_mode_var.get()
+            if current_mode == "local":
+                card_local.configure(style="HomeCardHover.TFrame")
+                card_cloud.configure(style="HomeCard.TFrame")
+            else:
+                card_local.configure(style="HomeCard.TFrame")
+                card_cloud.configure(style="HomeCardHover.TFrame")
+
+        # Contenido Card Local
+        rb_local = ttk.Radiobutton(
+            card_local,
+            text="🖥️ Servidor de la Escuela (WiFi LAN + Nube)",
             variable=self.schedule_dispatch_mode_var,
             value="local",
-        ).pack(side="left", anchor="w")
-        ttk.Radiobutton(
-            dispatch_mode,
-            text="Nube PHP (FCM únicamente)",
-            variable=self.schedule_dispatch_mode_var,
-            value="cloud",
-        ).pack(side="left", anchor="w", padx=(12, 0))
-        cloud_description = ttk.Label(
-            dispatch_mode,
+            command=_update_dispatch_card_styles,
+        )
+        rb_local.pack(anchor="w")
+
+        lbl_badge_local = ttk.Label(
+            card_local,
+            text="🟢 Recomendado en Horario Escolar",
+            style="Muted.TLabel",
+            font=self.fonts["small_bold"],
+        )
+        lbl_badge_local.pack(anchor="w", pady=(2, 4))
+
+        desc_local = ttk.Label(
+            card_local,
             text=(
-                "Elige un solo despachador. Local usa los canales seleccionados. Nube usa "
-                "solo FCM, depende del cron PHP y aparece en la tabla combinada mientras siga pendiente."
+                "• Transmite por la red WiFi interna (LAN) y Nube FCM.\n"
+                "• Funciona aunque falle Internet en la escuela.\n"
+                "⚠️ Requiere mantener esta PC encendida."
             ),
             style="Muted.TLabel",
+            justify="left",
         )
-        cloud_description.pack(side="left", padx=(12, 0), fill="x", expand=True)
-        dispatch_mode.bind(
-            "<Configure>",
-            lambda event: cloud_description.configure(
-                wraplength=max(140, event.width - 300)
+        desc_local.pack(anchor="w")
+
+        # Contenido Card Nube
+        rb_cloud = ttk.Radiobutton(
+            card_cloud,
+            text="☁️ Servidor en la Nube (Sin depender de esta PC)",
+            variable=self.schedule_dispatch_mode_var,
+            value="cloud",
+            command=_update_dispatch_card_styles,
+        )
+        rb_cloud.pack(anchor="w")
+
+        lbl_badge_cloud = ttk.Label(
+            card_cloud,
+            text="💡 Ideal si la PC estará apagada",
+            style="Muted.TLabel",
+            font=self.fonts["small_bold"],
+        )
+        lbl_badge_cloud.pack(anchor="w", pady=(2, 4))
+
+        desc_cloud = ttk.Label(
+            card_cloud,
+            text=(
+                "• Disparo 100% automático desde Internet.\n"
+                "• Puedes apagar esta computadora tranquilamente.\n"
+                "📱 Envía notificaciones Push (Firebase FCM) a los celulares."
             ),
+            style="Muted.TLabel",
+            justify="left",
         )
+        desc_cloud.pack(anchor="w")
+
+        # Hacer las tarjetas clickeables completas
+        def _select_local(_e=None):
+            self.schedule_dispatch_mode_var.set("local")
+            _update_dispatch_card_styles()
+
+        def _select_cloud(_e=None):
+            self.schedule_dispatch_mode_var.set("cloud")
+            _update_dispatch_card_styles()
+
+        card_local.bind("<Button-1>", _select_local)
+        lbl_badge_local.bind("<Button-1>", _select_local)
+        desc_local.bind("<Button-1>", _select_local)
+
+        card_cloud.bind("<Button-1>", _select_cloud)
+        lbl_badge_cloud.bind("<Button-1>", _select_cloud)
+        desc_cloud.bind("<Button-1>", _select_cloud)
+
+        # Reflow responsivo de las tarjetas de despacho
+        def _reflow_dispatch_cards(event: tk.Event) -> None:
+            compact = event.width < 550
+            if compact:
+                dispatch_cards_frame.columnconfigure(0, weight=1)
+                dispatch_cards_frame.columnconfigure(1, weight=0)
+                card_local.grid_configure(row=0, column=0, padx=0, pady=(0, 6))
+                card_cloud.grid_configure(row=1, column=0, padx=0, pady=0)
+            else:
+                dispatch_cards_frame.columnconfigure(0, weight=1)
+                dispatch_cards_frame.columnconfigure(1, weight=1)
+                card_local.grid_configure(row=0, column=0, padx=(0, 4), pady=0)
+                card_cloud.grid_configure(row=0, column=1, padx=(4, 0), pady=0)
+
+        dispatch_cards_frame.bind("<Configure>", _reflow_dispatch_cards)
 
         frame.columnconfigure(0, weight=1)
 
@@ -4206,7 +4416,7 @@ class AlertGui:
     def _on_title_change(self, *_: object) -> None:
         if self._title_updating:
             return
-        if self._suppress_text_events:
+        if getattr(self, "_suppress_text_events", False):
             return
         self._title_updating = True
         value = self.title_var.get()
@@ -4219,6 +4429,8 @@ class AlertGui:
         if not self._enforce_payload_limit():
             self._last_title = self.title_var.get()
         self._update_payload_bytes()
+        self._save_current_gui_draft()
+        self._update_gui_draft_buttons()
 
     def _set_event_id(self, value: str, auto: bool) -> None:
         self._event_id_updating = True
@@ -4280,7 +4492,7 @@ class AlertGui:
     def _on_message_change(self, event: tk.Event) -> None:
         if getattr(self, "message_text", None) is None:
             return
-        if self._suppress_text_events:
+        if getattr(self, "_suppress_text_events", False):
             self.message_text.edit_modified(False)
             return
         if self.message_text.edit_modified():
@@ -4288,6 +4500,8 @@ class AlertGui:
             if not self._enforce_payload_limit():
                 self._last_message = self._get_message_text()
             self._update_payload_bytes()
+            self._save_current_gui_draft()
+            self._update_gui_draft_buttons()
 
     def _get_message_text(self) -> str:
         if getattr(self, "message_text", None) is None:
@@ -5254,9 +5468,9 @@ class AlertGui:
         active = (self.alert_category_var.get() or "OPERATIONAL").strip().upper()
 
         labels = {
-            "OPERATIONAL": ("  AVISO OPERATIVO", "  Aviso Operativo"),
-            "EMERGENCY": ("  EMERGENCIA", "  Emergencia"),
-            "SIMULACRO": ("  SIMULACRO", "  Simulacro"),
+            "OPERATIONAL": ("⚠️ AVISO OPERATIVO", "⚠️ Aviso Operativo"),
+            "EMERGENCY": ("🚨 EMERGENCIA", "🚨 Emergencia"),
+            "SIMULACRO": ("📋 SIMULACRO", "📋 Simulacro"),
         }
         styles = {
             "OPERATIONAL": ("OperationalActive.TButton", "OperationalInactive.TButton"),
@@ -6608,9 +6822,9 @@ class AlertGui:
             self._set_event_id(generate_event_id(), auto=True)
         self._refresh_operational_credits()
 
-    def _get_active_draft_key(self, target_role: str = "todos") -> tuple[str, str]:
-        cat = (getattr(self, "alert_category_var", None) and self.alert_category_var.get() or "OPERATIONAL").strip().upper()
-        active_r = getattr(self, "_active_gui_draft_role", target_role)
+    def _get_active_draft_key(self, target_role: str | None = None) -> tuple[str, str]:
+        cat = self._get_current_category_key()
+        active_r = target_role if target_role is not None else getattr(self, "_active_gui_draft_role", "todos")
         return (cat, active_r.strip().lower())
 
     def _switch_gui_draft_context(self, target_role: str) -> None:
@@ -6652,7 +6866,16 @@ class AlertGui:
         for r_key, btn in self._gui_draft_buttons.items():
             key = (cat, r_key)
             draft = getattr(self, "_gui_topic_drafts", {}).get(key, {})
-            has_text = bool((draft.get("title") or "").strip() or (draft.get("body") or "").strip())
+            title_text = (draft.get("title") or "").strip()
+            body_text = (draft.get("body") or "").strip()
+
+            if r_key == active_role:
+                curr_body = (self.message_text.get("1.0", "end-1c") if hasattr(self, "message_text") else "").strip()
+                curr_title = (self.title_var.get() if hasattr(self, "title_var") else "").strip()
+                has_text = bool(curr_title or curr_body or title_text or body_text)
+            else:
+                has_text = bool(title_text or body_text)
+
             base_lbl = labels.get(r_key, r_key)
             disp = f"{base_lbl} •" if has_text else base_lbl
 
@@ -6662,18 +6885,30 @@ class AlertGui:
             else:
                 btn.configure(style="Ghost.TButton")
 
-    def _save_current_gui_draft(self, target_role: str = "todos") -> None:
+        if hasattr(self, "_draft_status_lbl") and self._draft_status_lbl:
+            role_names = {
+                "todos": "🌐 Todos (Toda la comunidad)",
+                "estudiante": "🎓 Estudiantes",
+                "personal": "🏫 Personal / Docentes",
+                "familiar": "👨‍👩‍👧 Familias / Tutores",
+            }
+            active_desc = role_names.get(active_role, active_role)
+            self._draft_status_lbl.configure(text=f"Borrador activo: {active_desc}")
+
+    def _save_current_gui_draft(self, target_role: str | None = None) -> None:
         if not hasattr(self, "_gui_topic_drafts"):
             self._gui_topic_drafts = {}
-        key = self._get_active_draft_key(target_role)
+        role = target_role if target_role is not None else getattr(self, "_active_gui_draft_role", "todos")
+        key = self._get_active_draft_key(role)
         title = getattr(self, "title_var", None) and self.title_var.get() or ""
         body = self.message_text.get("1.0", "end-1c") if hasattr(self, "message_text") else ""
         self._gui_topic_drafts[key] = {"title": title, "body": body}
 
-    def _load_gui_draft(self, target_role: str = "todos") -> None:
+    def _load_gui_draft(self, target_role: str | None = None) -> None:
         if not hasattr(self, "_gui_topic_drafts"):
             self._gui_topic_drafts = {}
-        key = self._get_active_draft_key(target_role)
+        role = target_role if target_role is not None else getattr(self, "_active_gui_draft_role", "todos")
+        key = self._get_active_draft_key(role)
         draft = self._gui_topic_drafts.get(key)
         if draft:
             if hasattr(self, "title_var"):
@@ -6683,13 +6918,34 @@ class AlertGui:
                 self.message_text.insert("1.0", draft.get("body", ""))
 
     def _clear_gui_draft(self) -> None:
-        key = self._get_active_draft_key()
+        active_role = getattr(self, "_active_gui_draft_role", "todos")
+        role_labels = {
+            "todos": "Todos",
+            "estudiante": "Estudiantes",
+            "personal": "Personal",
+            "familiar": "Familias",
+        }
+        role_name = role_labels.get(active_role, active_role)
+
+        confirm = messagebox.askyesno(
+            "Vaciar Borrador de Tópico",
+            f"¿Desea vaciar el borrador guardado únicamente para la audiencia '{role_name}'?\n\nEsto borrará el título y mensaje guardados solo para este tópico.",
+            parent=self.root
+        )
+        if not confirm:
+            return
+
+        key = self._get_active_draft_key(active_role)
         if hasattr(self, "_gui_topic_drafts") and key in self._gui_topic_drafts:
             del self._gui_topic_drafts[key]
+
         if hasattr(self, "title_var"):
             self.title_var.set("")
         if hasattr(self, "message_text"):
             self.message_text.delete("1.0", "end")
+
+        self._update_gui_draft_buttons()
+        messagebox.showinfo("Borrador Vaciado", f"🗑️ Se vació el borrador del tópico '{role_name}'.", parent=self.root)
         messagebox.showinfo("Borrador Limpiado", "🗑️ El borrador de este tópico/categoría fue limpiado.", parent=self.root)
 
     def _save_current_draft_as_quick_message(self) -> None:
@@ -7927,17 +8183,21 @@ class AlertGui:
             self._flash_btn_feedback(self._btn_detect_network, f"✅ IP {ip} Guardada", "Detectar IP de Red")
 
 def run_gui(config: AppConfig, config_path: str, api_base_url: str | None = None, start_minimized: bool = False) -> None:
-    # Soporte Nativo High-DPI para Windows 11 (Anti-borrosidad en monitores HD/4K)
+    # Soporte Nativo High-DPI V2 para Windows 11/10 (Anti-borrosidad en monitores HD/4K)
     if sys.platform == "win32":
         try:
             import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_ssize_t(-2))
         except Exception:
             try:
                 import ctypes
-                ctypes.windll.user32.SetProcessDPIAware()
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
             except Exception:
-                pass
+                try:
+                    import ctypes
+                    ctypes.windll.user32.SetProcessDPIAware()
+                except Exception:
+                    pass
 
     from app.ui.single_instance import SingleInstanceGuard
     root = tk.Tk()

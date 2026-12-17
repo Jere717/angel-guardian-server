@@ -70,11 +70,20 @@ class SingleInstanceGuard:
 
     def _start_listener(self) -> None:
         self._running = True
+        if self.server_socket:
+            self.server_socket.settimeout(1.0)
 
         def _listen() -> None:
             while self._running and self.server_socket:
                 try:
                     conn, _ = self.server_socket.accept()
+                except (socket.timeout, OSError):
+                    continue
+                except Exception:
+                    break
+
+                try:
+                    conn.settimeout(1.0)
                     data = conn.recv(1024).decode("utf-8", errors="ignore")
                     if PING_MSG in data:
                         conn.sendall(f"{ACK_MSG}\n".encode("utf-8"))
@@ -82,7 +91,10 @@ class SingleInstanceGuard:
                     if "FOCUS" in data and self.on_focus_callback:
                         self.on_focus_callback()
                 except Exception:
-                    break
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
         t = threading.Thread(target=_listen, daemon=True)
         t.start()
@@ -90,6 +102,10 @@ class SingleInstanceGuard:
     def release(self) -> None:
         self._running = False
         if self.server_socket:
+            try:
+                self.server_socket.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
             try:
                 self.server_socket.close()
             except Exception:
