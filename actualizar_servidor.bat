@@ -9,6 +9,14 @@ echo =======================================================================
 :: Cambiar al directorio del propio script (portabilidad total)
 cd /d "%~dp0"
 
+:: Auto-elevar a Administrador solo si la sesión actual no tiene privilegios
+net session >nul 2>&1
+if %errorlevel% neq 0 (
+    echo [INFO] Solicitando permisos de Administrador...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    exit /b
+)
+
 echo.
 echo ┌──────────────────────────────────────────────────────────────────┐
 echo │ [1/4] [████░░░░░░░░░░░░] 25%% - Git Pull (Descargando GitHub)...  │
@@ -63,25 +71,32 @@ echo └────────────────────────
 set "NSSM_EXE=%~dp0..\tools\nssm.exe"
 if not exist "%NSSM_EXE%" set "NSSM_EXE=C:\AngelGuardian\tools\nssm.exe"
 
+set "SERVICE_OK=0"
 if exist "%NSSM_EXE%" (
     "%NSSM_EXE%" restart AngelGuardianServer
-    if errorlevel 1 (
-        echo [AVISO] NSSM falló al reiniciar. Intentando vía SC...
-        sc stop AngelGuardianServer
-        timeout /t 2 /nobreak >nul
-        sc start AngelGuardianServer
-    )
-) else (
-    echo [INFORMACION] NSSM no encontrado. Reiniciando vía SC...
+    if not errorlevel 1 set "SERVICE_OK=1"
+)
+
+if "%SERVICE_OK%"=="0" (
+    echo [AVISO] NSSM no disponible o falló al reiniciar. Intentando vía SC...
     sc stop AngelGuardianServer
     timeout /t 2 /nobreak >nul
     sc start AngelGuardianServer
+    if not errorlevel 1 set "SERVICE_OK=1"
 )
 
 echo.
-echo =======================================================================
-echo   ✅ EL SERVIDOR SE HA ACTUALIZADO Y REINICIADO CORRECTAMENTE (PUERTO 8717)
-echo   La ventana se cerrará automáticamente en 10 segundos...
-echo =======================================================================
-echo.
-timeout /t 10
+if "%SERVICE_OK%"=="1" (
+    echo =======================================================================
+    echo   ✅ EL SERVIDOR SE HA ACTUALIZADO Y REINICIADO CORRECTAMENTE (PUERTO 8717)
+    echo   La ventana se cerrará automáticamente en 10 segundos...
+    echo =======================================================================
+    timeout /t 10
+) else (
+    echo =======================================================================
+    echo   🛑 ERROR: NO SE PUDO REINICIAR AngelGuardianServer
+    echo   Revisa permisos de Administrador o el estado del servicio en NSSM.
+    echo =======================================================================
+    pause
+    exit /b 1
+)
