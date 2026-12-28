@@ -155,6 +155,34 @@ def get_user_data_dir() -> Path:
     return data_dir / "angel-guardian" / "server"
 
 
+def get_full_backup_marker_path() -> Path:
+    return get_user_data_dir() / "full_backup_marker.json"
+
+
+def mark_full_system_backup(timestamp: str | None = None) -> Path:
+    marker_path = get_full_backup_marker_path()
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_timestamp = timestamp or isoformat_z(utcnow())
+    temp_path = marker_path.with_suffix(".tmp")
+    temp_path.write_text(
+        json.dumps({"last_backup_at": marker_timestamp}, ensure_ascii=True),
+        encoding="utf-8",
+    )
+    os.replace(temp_path, marker_path)
+    return marker_path
+
+
+def read_full_system_backup_at() -> str:
+    marker_path = get_full_backup_marker_path()
+    try:
+        data = json.loads(marker_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return str(data.get("last_backup_at", "") or "")
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        pass
+    return ""
+
+
 def get_default_config_path() -> str:
     env_path = os.getenv("AG_CONFIG_PATH")
     if env_path:
@@ -684,3 +712,36 @@ def get_ip_local() -> Optional[str]:
 
     logger.error("Could not determine local IP address - server may not be reachable from network")
     return None
+
+
+def parse_flexible_date(date_str: str | None) -> datetime:
+    """
+    Parsea de forma flexible cadenas de fecha en formatos ISO (YYYY-MM-DD),
+    formato argentino/visual (DD/MM/AAAA) o estampas de tiempo ISO 8601.
+    Si date_str es None o está vacío, retorna la fecha y hora actual.
+    """
+    if not date_str or not str(date_str).strip():
+        return datetime.now()
+
+    raw = str(date_str).strip()
+
+    # Si contiene separador de hora ('T' o espacio), tomar únicamente la parte de fecha
+    if "T" in raw:
+        raw = raw.split("T")[0]
+    elif " " in raw:
+        raw = raw.split(" ")[0]
+
+    formats = [
+        "%Y-%m-%d",  # ISO standard: 2026-12-23
+        "%d/%m/%Y",  # Formato Argentino / Visual: 23/12/2026
+        "%d-%m-%Y",  # Formato Guiones: 23-12-2026
+        "%Y/%m/%d",  # Formato Alternativo: 2026/12/23
+    ]
+
+    for fmt in formats:
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+
+    raise ValueError(f"Formato de fecha no reconocido: '{date_str}'. Usar YYYY-MM-DD o DD/MM/AAAA.")

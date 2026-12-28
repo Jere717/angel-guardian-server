@@ -28,12 +28,14 @@
   "institution_subtitle": "Sistema Táctico de Respuesta Táctica",
   "school_max_years": 7,
   "version": "8.2.0-COMMAND",
-  "carto_api_key": "cb1_5da3_2_1db759671e3bef181bfa8782",
+  "carto_api_key": "",
   "default_source": "server",
   "web_admin_token": "adminEscuela717_token_32chars_long",
   "hosting_base_url": "https://agrotecnica717.edu.ar",
   "hosting_api_key": "",
   "hosting_sync_interval_seconds": 30,
   "hosting_sync_enabled": true,
-  "hosting_user_status_sync_interval_seconds": 900
+  "hosting_user_status_sync_interval_seconds": 900,
+  "hosting_retention_days": 180,
+  "last_backup_at": ""
 }

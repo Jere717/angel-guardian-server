@@ -295,13 +295,13 @@
         let lastTacticalZonesRefresh = 0;
 
         // --- CATÁLOGO DE MAPAS BASE (CARTO API KEY + ESRI + OPEN TOPO) ---
-        const DEFAULT_CARTO_API_KEY = 'cb1_5da3_2_1db759671e3bef181bfa8782';
+        const DEFAULT_CARTO_API_KEY = '';
         let storedKey = localStorage.getItem('ag_carto_api_key');
-        if (!storedKey || storedKey.startsWith('cb1_5da3_1_')) {
-            storedKey = DEFAULT_CARTO_API_KEY;
-            localStorage.setItem('ag_carto_api_key', DEFAULT_CARTO_API_KEY);
+        if (storedKey && storedKey.startsWith('cb1_5da3_1_')) {
+            storedKey = '';
+            localStorage.removeItem('ag_carto_api_key');
         }
-        let cartoApiKey = storedKey;
+        let cartoApiKey = storedKey || '';
 
         function getCartoUrl(style) {
             const key = (cartoApiKey || DEFAULT_CARTO_API_KEY).trim();
@@ -702,8 +702,10 @@
                 const nameClean = (u.name || '').replace(/,/g, ' ');
                 const sectorClean = (u.sector || 'N/A').replace(/,/g, ' ');
                 const locClean = (u.location || 'N/A').replace(/,/g, ';');
+                const readDate = new Date(u.read_at);
+                const readAtFormatted = isNaN(readDate) ? (u.read_at || '') : `${readDate.toLocaleDateString('es-AR')} ${readDate.toLocaleTimeString('es-AR')}`;
 
-                csv += `"${u.uid}","${nameClean}","${roleText}","${u.grade || ''}","${statusName}","${batteryText}","${sectorClean}","${u.estudiantes_cargo || 0}","${u.read_at || ''}","${locClean}"\n`;
+                csv += `"${u.uid}","${nameClean}","${roleText}","${u.grade || ''}","${statusName}","${batteryText}","${sectorClean}","${u.estudiantes_cargo || 0}","${readAtFormatted}","${locClean}"\n`;
             });
 
             const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -827,21 +829,32 @@
                 const { area, perimeter } = calculateLayerDimensions(innerLayer);
                 const areaText = area >= 10000 ? `${(area / 10000).toFixed(2)} ha` : `${area.toLocaleString()} m²`;
 
+                const descriptionHtml = z.description
+                    ? `<div style="color:var(--text-main); font-size:10px; opacity:0.85; margin-bottom:6px; line-height:1.35;">${escapeHtml(z.description)}</div>`
+                    : '';
+
                 const popupHtml = `
-                    <div style="font-family:'JetBrains Mono',monospace; font-size:11px; padding:4px;">
+                    <div style="font-family:'JetBrains Mono',monospace; font-size:11px; padding:4px; max-width:220px;">
                         <div style="font-weight:800; color:${strokeColor}; margin-bottom:4px;">${isMaster ? '🛡️' : '📍'} ${escapeHtml(z.name)}</div>
+                        ${descriptionHtml}
                         <div style="color:var(--text-muted); font-size:10px;">📐 Superficie: <b>${areaText}</b></div>
                         <div style="color:var(--text-muted); font-size:10px;">📏 Perímetro: <b>${perimeter.toLocaleString()} m</b></div>
                     </div>
                 `;
                 layer.bindPopup(popupHtml);
 
-                // Aplicar etiquetas legibles
-                layer.bindTooltip(z.name, {
+                // Aplicar etiquetas legibles respetando el color configurado
+                const tooltipEl = document.createElement('span');
+                tooltipEl.textContent = z.name;
+                layer.bindTooltip(tooltipEl, {
                     permanent: true,
                     direction: 'center',
                     className: 'zone-label' + (isMaster ? ' zone-label-master' : '')
                 });
+                setTimeout(() => {
+                    const el = layer.getTooltip && layer.getTooltip()?.getElement();
+                    if (el) el.style.borderColor = strokeColor;
+                }, 0);
 
                 if (fitMap && isMaster && layer.getBounds) map.fitBounds(layer.getBounds());
             });
@@ -1461,9 +1474,9 @@
 
                 const color = user.status_code === 1 ? '#10B981' : (user.status_code === 2 ? '#F59E0B' : '#EF4444');
 
-                // --- CONVERSIÓN A HORA LOCAL (v6.5.6) ---
+                // --- CONVERSIÓN A FECHA Y HORA LOCAL ARGENTINA ---
                 const localDate = new Date(user.read_at);
-                const timeStr = localDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+                const timeStr = isNaN(localDate) ? user.read_at : `${localDate.toLocaleDateString('es-AR')} ${localDate.toLocaleTimeString('es-AR', { hour12: false })}`;
 
                 // Preparar contenido del Popup (v7.0.8: Actualización constante)
                 let tacticalInfo = '';

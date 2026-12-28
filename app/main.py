@@ -19,9 +19,9 @@ import requests
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Header
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
-from sqlalchemy import create_engine, func, text, or_
+from sqlalchemy import create_engine, func, text, or_, and_, cast, String
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -37,6 +37,7 @@ from app.utils import (
     get_ip_local,
     isoformat_z,
     load_settings,
+    parse_flexible_date,
     utcnow,
     validate_topics,
 )
@@ -157,12 +158,19 @@ def _create_database_engine(database_url: str) -> Engine:
         raise RuntimeError("DATABASE_URL debe apuntar a la base de datos operativa")
     database_engine: Engine | None = None
     last_exception = None
-    max_attempts = 5
+    is_sqlite = database_url.startswith("sqlite")
+    max_attempts = 1 if is_sqlite else 5
+
     for attempt in range(1, max_attempts + 1):
         try:
-            database_engine = create_engine(database_url, pool_pre_ping=True, pool_recycle=3600)
-            with database_engine.begin() as conn:
-                conn.execute(text("ALTER TABLE school_zones ADD COLUMN IF NOT EXISTS color VARCHAR(20) DEFAULT '#2563EB';"))
+            connect_args = {"check_same_thread": False} if is_sqlite else {}
+            database_engine = create_engine(database_url, pool_pre_ping=not is_sqlite, connect_args=connect_args)
+            if is_sqlite:
+                from app import models
+                models.Base.metadata.create_all(bind=database_engine)
+            else:
+                with database_engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE school_zones ADD COLUMN IF NOT EXISTS color VARCHAR(20) DEFAULT '#2563EB';"))
             return database_engine
         except Exception as exc:
             last_exception = exc
@@ -1905,8 +1913,52 @@ def gateway_status() -> dict:
             "server_time": isoformat_z(utcnow()),
             "version": app.version,
             "hosting_sync": hosting_sync_status,
+            "last_backup_at": getattr(settings, "last_backup_at", "") or "",
         },
     )
+
+
+@app.get("/api/v1/system/backup")
+def download_system_backup(
+    token: str = Depends(authenticate_request),
+) -> FileResponse:
+    """Genera y sirve para descarga el paquete de respaldo completo (.AGBACKUP) del sistema."""
+    try:
+        from app.services.system_backup import export_full_system_backup
+        from app.utils import get_default_config_path
+        import tempfile
+
+        config_path = get_default_config_path()
+        temp_dir = Path(tempfile.mkdtemp(prefix="ag_api_backup_"))
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        backup_filename = f"angel_guardian_respaldo_completo_{timestamp}.agbackup"
+        destination = temp_dir / backup_filename
+
+        export_full_system_backup(config_path, settings.database_url, destination)
+
+        now_iso = isoformat_z(utcnow())
+        try:
+            from app.utils import mark_full_system_backup
+            mark_full_system_backup(now_iso)
+        except Exception as e:
+            logger.warning("No se pudo persistir la marca local del respaldo completo: %s", e)
+        try:
+            from app.config import load_config, save_config
+            cfg = load_config(config_path)
+            cfg.last_backup_at = now_iso
+            save_config(cfg, config_path)
+            settings.last_backup_at = now_iso
+        except Exception as e:
+            logger.warning("No se pudo persistir last_backup_at en config.json: %s", e)
+
+        return FileResponse(
+            path=destination,
+            filename=backup_filename,
+            media_type="application/octet-stream",
+        )
+    except Exception as exc:
+        logger.error("Error generando respaldo del sistema vía API: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Error al exportar respaldo completo: {exc}")
 
 
 @app.get("/api/v1/operational-credits")
@@ -1918,9 +1970,9 @@ def get_operational_credits(
     token: str = Depends(authenticate_request),
 ) -> dict:
     try:
-        credit_date = datetime.strptime(date, "%Y-%m-%d").date() if date else _credit_date_for()
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Fecha invalida. Usar YYYY-MM-DD")
+        credit_date = parse_flexible_date(date).date() if date else _credit_date_for()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     metadata = {
         "sender_name": sender_name or SERVER_SENDER_NAME,
         "sender_role": sender_role or SERVER_SENDER_ROLE,
@@ -3374,25 +3426,242 @@ def get_map_keys_config():
         "success",
         "Configuración de mapa obtenida",
         {
-            "carto_api_key": getattr(server_settings, "carto_api_key", "cb1_5da3_2_1db759671e3bef181bfa8782"),
-            "hosting_base_url": getattr(server_settings, "hosting_base_url", "https://agrotecnica717.edu.ar")
+            "carto_api_key": getattr(settings, "carto_api_key", ""),
+            "hosting_base_url": getattr(settings, "hosting_base_url", "https://agrotecnica717.edu.ar")
         }
     )
 
+def _normalize_zone_color(value: object, default: str = "#2563EB", allow_default: bool = True) -> str:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if allow_default:
+            return default
+        raise HTTPException(status_code=400, detail="El color de la zona debe tener formato hexadecimal #RRGGBB.")
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="El color de la zona debe tener formato hexadecimal #RRGGBB.")
+    candidate = value.strip().upper()
+    if len(candidate) != 7 or not candidate.startswith("#") or any(ch not in "0123456789ABCDEF" for ch in candidate[1:]):
+        raise HTTPException(status_code=400, detail=f"Color inválido '{candidate}'. Use formato hexadecimal #RRGGBB.")
+    return candidate
+
+
+def _normalize_zone_description(value: object) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="La descripción de la zona debe ser texto.")
+    cleaned = value.strip()
+    if len(cleaned) > 200:
+        raise HTTPException(status_code=400, detail="La descripción de la zona no puede superar los 200 caracteres.")
+    return cleaned
+
+
+def _serialize_geo_profile(profile: models.GeoProfile, zone_count: int = 0) -> dict:
+    return {
+        "id": profile.id,
+        "name": profile.name,
+        "is_active": bool(profile.is_active),
+        "zone_count": zone_count,
+        "created_at": profile.created_at.isoformat() if getattr(profile, "created_at", None) else None,
+    }
+
+
+def _serialize_geo_zone(zone: models.SchoolZone) -> dict:
+    is_master = bool(getattr(zone, "is_master_perimeter", False))
+    color = getattr(zone, "color", None) or ("#2563EB" if is_master else "#16A34A")
+    return {
+        "id": zone.id,
+        "profile_id": zone.profile_id,
+        "name": zone.name,
+        "description": getattr(zone, "description", "") or "",
+        "is_master_perimeter": is_master,
+        "is_master": is_master,
+        "color": color,
+        "coordinates": zone.coordinates,
+        "created_at": zone.created_at.isoformat() if getattr(zone, "created_at", None) else None,
+    }
+
+
+def _validate_zone_fields(payload: dict, *, partial: bool = False) -> dict:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="El cuerpo de la zona no es válido.")
+
+    cleaned: dict = {}
+    if not partial or "name" in payload:
+        name = payload.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+            raise HTTPException(status_code=400, detail="El nombre de la zona debe tener entre 1 y 100 caracteres.")
+        cleaned["name"] = name.strip()
+
+    if not partial or "description" in payload:
+        cleaned["description"] = _normalize_zone_description(payload.get("description", ""))
+
+    has_master_key = "is_master" in payload or "is_master_perimeter" in payload
+    if not partial or has_master_key:
+        raw_master = payload.get("is_master") if "is_master" in payload else payload.get("is_master_perimeter", False)
+        if not isinstance(raw_master, bool):
+            raise HTTPException(status_code=400, detail="El tipo de perímetro debe ser booleano.")
+        cleaned["is_master_perimeter"] = raw_master
+
+    if not partial or "color" in payload:
+        default_color = "#2563EB" if cleaned.get("is_master_perimeter", False) else "#16A34A"
+        cleaned["color"] = _normalize_zone_color(payload.get("color"), default=default_color, allow_default=not ("color" in payload and payload.get("color") is not None))
+
+    if not partial or "coordinates" in payload:
+        coords = payload.get("coordinates")
+        if not _validate_geojson_polygon(coords):
+            raise HTTPException(status_code=400, detail="La geometría de la zona no es un polígono GeoJSON válido.")
+        cleaned["coordinates"] = coords
+
+    return cleaned
+
+
+def _validate_geo_zone_list(zones: object, *, allow_empty: bool = False) -> list[dict]:
+    if not isinstance(zones, list) or len(zones) > 500:
+        raise HTTPException(status_code=400, detail="La lista de zonas no es válida (máximo 500).")
+    if not zones and not allow_empty:
+        raise HTTPException(status_code=400, detail="La lista de zonas está vacía. Se canceló para evitar borrar datos.")
+
+    validated = []
+    for index, zone in enumerate(zones, start=1):
+        if not isinstance(zone, dict):
+            raise HTTPException(status_code=400, detail=f"La zona {index} no tiene un formato válido.")
+        name = zone.get("name")
+        raw_master = zone.get("is_master") if "is_master" in zone else zone.get("is_master_perimeter")
+        coordinates = zone.get("coordinates")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+            raise HTTPException(status_code=400, detail=f"El nombre de la zona {index} no es válido.")
+        if not isinstance(raw_master, bool) or not _validate_geojson_polygon(coordinates):
+            raise HTTPException(status_code=400, detail=f"La geometría o el tipo de la zona {index} no es válido.")
+        default_color = "#2563EB" if raw_master else "#16A34A"
+        validated.append(
+            {
+                "name": name.strip(),
+                "description": _normalize_zone_description(zone.get("description", "")),
+                "is_master": raw_master,
+                "color": _normalize_zone_color(zone.get("color"), default=default_color, allow_default=True),
+                "coordinates": coordinates,
+            }
+        )
+    return validated
+
+
+def _cloud_geo_request(
+    method: str,
+    endpoint: str,
+    *,
+    json_body: dict | None = None,
+    params: dict | None = None,
+    timeout: float = 12.0,
+) -> dict:
+    base_url = (settings.hosting_base_url or "").strip().rstrip("/")
+    api_key = (settings.hosting_api_key or "").strip()
+    if not base_url or not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Sincronización con la nube no configurada (faltan hosting_base_url o hosting_api_key en config.json).",
+        )
+    clean_endpoint = endpoint.lstrip("/")
+    url = f"{base_url}/api/angel_guardian_v2/{clean_endpoint}"
+    headers = {"X-API-Key": api_key, "Accept": "application/json"}
+    try:
+        response = requests.request(
+            method,
+            url,
+            json=json_body,
+            params=params,
+            headers=headers,
+            timeout=timeout,
+        )
+    except requests.exceptions.Timeout as exc:
+        raise HTTPException(status_code=504, detail=f"Tiempo de espera agotado al conectar con la nube ({timeout:.0f}s).") from exc
+    except requests.exceptions.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"No se pudo conectar con la nube: {exc}") from exc
+
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+
+    if not response.ok:
+        detail = body.get("error") or body.get("detail") or body.get("message") or f"HTTP {response.status_code}"
+        raise HTTPException(status_code=502, detail=f"Error de la nube ({response.status_code}): {detail}")
+
+    return body if isinstance(body, dict) else {}
+
+
 @app.get("/api/v1/geo/profiles")
 def get_geo_profiles(db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
-    profiles = db.query(models.GeoProfile).all()
-    return api_response("success", "Perfiles obtenidos", {"profiles": profiles})
+    profiles = db.query(models.GeoProfile).order_by(models.GeoProfile.id.asc()).all()
+    counts = dict(
+        db.query(models.SchoolZone.profile_id, func.count(models.SchoolZone.id))
+        .group_by(models.SchoolZone.profile_id)
+        .all()
+    )
+    return api_response(
+        "success",
+        "Perfiles obtenidos",
+        {"profiles": [_serialize_geo_profile(p, int(counts.get(p.id, 0))) for p in profiles]},
+    )
 
 @app.post("/api/v1/geo/profiles")
 def create_geo_profile(payload: dict, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
-    name = payload.get("name", "Nuevo Mapa")
-    # Desactivar otros si este será activo
+    raw_name = payload.get("name", "Nuevo Mapa")
+    if not isinstance(raw_name, str) or not raw_name.strip() or len(raw_name.strip()) > 100:
+        raise HTTPException(status_code=400, detail="El nombre del perfil debe tener entre 1 y 100 caracteres.")
+    activate = bool(payload.get("activate", False))
     is_first = db.query(models.GeoProfile).count() == 0
-    profile = models.GeoProfile(name=name, is_active=is_first)
+    should_activate = is_first or activate
+    if should_activate:
+        db.query(models.GeoProfile).update({models.GeoProfile.is_active: False})
+    profile = models.GeoProfile(name=raw_name.strip(), is_active=should_activate)
     db.add(profile)
     db.commit()
-    return api_response("success", "Perfil creado", {"id": profile.id})
+    db.refresh(profile)
+    return api_response("success", "Perfil creado", _serialize_geo_profile(profile, 0))
+
+
+@app.patch("/api/v1/geo/profiles/{profile_id}")
+def update_geo_profile(
+    profile_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+):
+    profile = db.query(models.GeoProfile).filter(models.GeoProfile.id == profile_id).one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Perfil de mapa no encontrado.")
+    raw_name = payload.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip() or len(raw_name.strip()) > 100:
+        raise HTTPException(status_code=400, detail="El nombre del perfil debe tener entre 1 y 100 caracteres.")
+    profile.name = raw_name.strip()
+    db.commit()
+    count = db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == profile.id).count()
+    return api_response("success", "Perfil actualizado", _serialize_geo_profile(profile, count))
+
+
+@app.delete("/api/v1/geo/profiles/{profile_id}")
+def delete_geo_profile(
+    profile_id: int,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+):
+    profile = db.query(models.GeoProfile).filter(models.GeoProfile.id == profile_id).one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Perfil de mapa no encontrado.")
+    total_profiles = db.query(models.GeoProfile).count()
+    if total_profiles <= 1:
+        raise HTTPException(status_code=400, detail="No se puede eliminar el único perfil existente.")
+    was_active = bool(profile.is_active)
+    db.delete(profile)
+    db.flush()
+    new_active_id = None
+    if was_active:
+        replacement = db.query(models.GeoProfile).order_by(models.GeoProfile.id.asc()).first()
+        if replacement:
+            replacement.is_active = True
+            new_active_id = replacement.id
+    db.commit()
+    return api_response("success", "Perfil eliminado", {"deleted_id": profile_id, "new_active_id": new_active_id})
 
 def _validate_geojson_ring(ring: object) -> bool:
     if not isinstance(ring, list) or len(ring) < 4:
@@ -3446,24 +3715,7 @@ def _validate_tactical_map(payload: object) -> tuple[str, list[dict]]:
     if not isinstance(profile_name, str) or not profile_name.strip() or len(profile_name.strip()) > 100:
         raise HTTPException(status_code=400, detail="El nombre del mapa debe tener entre 1 y 100 caracteres.")
 
-    validated_zones = []
-    for index, zone in enumerate(zones, start=1):
-        if not isinstance(zone, dict):
-            raise HTTPException(status_code=400, detail=f"La zona {index} no tiene un formato válido.")
-        name = zone.get("name")
-        is_master = zone.get("is_master")
-        coordinates = zone.get("coordinates")
-        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
-            raise HTTPException(status_code=400, detail=f"El nombre de la zona {index} no es válido.")
-        if not isinstance(is_master, bool) or not _validate_geojson_polygon(coordinates):
-            raise HTTPException(status_code=400, detail=f"La geometría o el tipo de la zona {index} no es válido.")
-        validated_zones.append(
-            {
-                "name": name.strip(),
-                "is_master": is_master,
-                "coordinates": coordinates,
-            }
-        )
+    validated_zones = _validate_geo_zone_list(zones, allow_empty=True)
     return profile_name.strip(), validated_zones
 
 
@@ -3487,7 +3739,8 @@ def export_geo_profile(
             "zones": [
                 {
                     "name": zone.name,
-                    "is_master": zone.is_master_perimeter,
+                    "description": getattr(zone, "description", "") or "",
+                    "is_master": bool(zone.is_master_perimeter),
                     "color": getattr(zone, "color", "#2563EB") or "#2563EB",
                     "coordinates": zone.coordinates,
                 }
@@ -3514,6 +3767,7 @@ def import_geo_profile(
                 models.SchoolZone(
                     profile_id=profile.id,
                     name=zone_data["name"],
+                    description=zone_data.get("description", ""),
                     is_master_perimeter=zone_data["is_master"],
                     color=zone_data.get("color", "#2563EB"),
                     coordinates=zone_data["coordinates"],
@@ -3532,64 +3786,135 @@ def import_geo_profile(
 
 @app.post("/api/v1/geo/profiles/{profile_id}/activate")
 def activate_geo_profile(profile_id: int, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
+    profile = db.query(models.GeoProfile).filter(models.GeoProfile.id == profile_id).one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Perfil de mapa no encontrado.")
     db.query(models.GeoProfile).update({models.GeoProfile.is_active: False})
-    db.query(models.GeoProfile).filter(models.GeoProfile.id == profile_id).update({models.GeoProfile.is_active: True})
+    profile.is_active = True
     db.commit()
-    return api_response("success", "Perfil activado")
+    return api_response("success", "Perfil activado", {"id": profile.id, "name": profile.name})
 
 @app.get("/api/v1/geo/zones")
 def get_school_zones(profile_id: int | None = None, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
+    profile_name = None
     if profile_id:
-        zones = db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == profile_id).all()
+        profile = db.query(models.GeoProfile).filter(models.GeoProfile.id == profile_id).one_or_none()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Perfil de mapa no encontrado.")
+        zones = db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == profile_id).order_by(models.SchoolZone.id.asc()).all()
+        profile_name = profile.name
     else:
         # Por defecto devolver zonas del perfil activo
         active = db.query(models.GeoProfile).filter(models.GeoProfile.is_active == True).first()
-        if not active: return api_response("success", "No hay perfil activo", {"zones": [], "profile_id": None})
-        zones = db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == active.id).all()
+        if not active:
+            return api_response("success", "No hay perfil activo", {"zones": [], "profile_id": None, "profile_name": None})
+        zones = db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == active.id).order_by(models.SchoolZone.id.asc()).all()
         profile_id = active.id
+        profile_name = active.name
 
-    return api_response("success", "Zonas obtenidas", {"zones": zones, "profile_id": profile_id})
+    return api_response(
+        "success",
+        "Zonas obtenidas",
+        {
+            "zones": [_serialize_geo_zone(z) for z in zones],
+            "profile_id": profile_id,
+            "profile_name": profile_name,
+        },
+    )
 
 @app.post("/api/v1/geo/zones")
 def save_school_zone(payload: dict, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
-    name = payload.get("name")
-    description = payload.get("description", "")
-    is_master = payload.get("is_master", False)
-    color = payload.get("color", "#2563EB")
-    coords = payload.get("coordinates")
+    fields = _validate_zone_fields(payload, partial=False)
     profile_id = payload.get("profile_id")
 
-    if not profile_id:
+    if profile_id is not None:
+        profile = db.query(models.GeoProfile).filter(models.GeoProfile.id == profile_id).one_or_none()
+        if not profile:
+            raise HTTPException(status_code=404, detail="El perfil seleccionado no existe.")
+        target_profile_id = profile.id
+    else:
         active = db.query(models.GeoProfile).filter(models.GeoProfile.is_active == True).first()
-        if not active: raise HTTPException(status_code=400, detail="Cree un perfil primero")
-        profile_id = active.id
+        if not active:
+            raise HTTPException(status_code=400, detail="Cree un perfil primero")
+        target_profile_id = active.id
 
-    zone = models.SchoolZone(name=name, description=description, is_master_perimeter=is_master, color=color, coordinates=coords, profile_id=profile_id)
+    zone = models.SchoolZone(
+        profile_id=target_profile_id,
+        name=fields["name"],
+        description=fields["description"],
+        is_master_perimeter=fields["is_master_perimeter"],
+        color=fields["color"],
+        coordinates=fields["coordinates"],
+    )
     db.add(zone)
     db.commit()
-    return api_response("success", "Zona guardada", {"id": zone.id})
+    db.refresh(zone)
+    return api_response("success", "Zona guardada", _serialize_geo_zone(zone))
+
+
+@app.patch("/api/v1/geo/zones/{zone_id}")
+def update_school_zone(
+    zone_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+):
+    zone = db.query(models.SchoolZone).filter(models.SchoolZone.id == zone_id).one_or_none()
+    if not zone:
+        raise HTTPException(status_code=404, detail="Zona no encontrada")
+
+    fields = _validate_zone_fields(payload, partial=True)
+    if not fields:
+        raise HTTPException(status_code=400, detail="No se enviaron campos para actualizar.")
+
+    for key, value in fields.items():
+        setattr(zone, key, value)
+
+    db.commit()
+    db.refresh(zone)
+    return api_response("success", "Zona actualizada", _serialize_geo_zone(zone))
+
 
 @app.delete("/api/v1/geo/zones/{zone_id}")
 def delete_school_zone(zone_id: int, db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
     zone = db.query(models.SchoolZone).filter(models.SchoolZone.id == zone_id).one_or_none()
-    if not zone: raise HTTPException(status_code=404, detail="Zona no encontrada")
+    if not zone:
+        raise HTTPException(status_code=404, detail="Zona no encontrada")
     db.delete(zone)
     db.commit()
-    return api_response("success", "Zona eliminada")
+    return api_response("success", "Zona eliminada", {"id": zone_id})
 
 @app.get("/api/v1/geo/export")
-def export_geo_config(db: Session = Depends(get_db), token: str = Depends(authenticate_web_admin)):
-    zones = db.query(models.SchoolZone).all()
-    data = []
-    for z in zones:
-        data.append({
+def export_geo_config(
+    profile_id: int | None = None,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+):
+    if profile_id is not None:
+        profile = db.query(models.GeoProfile).filter(models.GeoProfile.id == profile_id).one_or_none()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Perfil de mapa no encontrado.")
+    else:
+        profile = db.query(models.GeoProfile).filter(models.GeoProfile.is_active == True).first()
+    if not profile:
+        return api_response("success", "Sin perfil para exportar", {"profile": None, "zones": []})
+
+    zones = db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == profile.id).order_by(models.SchoolZone.id.asc()).all()
+    data = [
+        {
             "name": z.name,
             "description": getattr(z, "description", "") or "",
-            "is_master": z.is_master_perimeter,
+            "is_master": bool(z.is_master_perimeter),
             "color": getattr(z, "color", "#2563EB") or "#2563EB",
-            "coordinates": z.coordinates
-        })
-    return api_response("success", "Configuración exportada", {"zones": data})
+            "coordinates": z.coordinates,
+        }
+        for z in zones
+    ]
+    return api_response(
+        "success",
+        "Configuración exportada",
+        {"profile": {"id": profile.id, "name": profile.name}, "zones": data},
+    )
 
 @app.post("/api/v1/geo/import")
 def import_geo_config(
@@ -3598,36 +3923,178 @@ def import_geo_config(
     token: str = Depends(authenticate_web_admin),
 ) -> dict:
     """
-    Importa una configuración completa de zonas (PULL de la Nube).
+    Importa una configuración de zonas en un perfil local (replace o new_profile).
     """
+    allow_empty = bool(payload.get("allow_empty", False))
+    zones_data = _validate_geo_zone_list(payload.get("zones", []), allow_empty=allow_empty)
+    mode = payload.get("mode", "replace")
+    raw_profile_name = payload.get("profile_name")
+    if not raw_profile_name and isinstance(payload.get("profile"), dict):
+        raw_profile_name = payload["profile"].get("name")
+    profile_name = raw_profile_name.strip()[:100] if isinstance(raw_profile_name, str) and raw_profile_name.strip() else "Mapa Sincronizado"
+    target_profile_id = payload.get("profile_id")
+
     try:
-        zones_data = payload.get("zones", [])
-        # 1. Obtener o crear perfil activo
-        profile = db.query(models.GeoProfile).filter(models.GeoProfile.is_active == True).first()
-        if not profile:
-            profile = models.GeoProfile(name="Mapa Sincronizado", is_active=True)
+        if mode == "new_profile":
+            db.query(models.GeoProfile).update({models.GeoProfile.is_active: False})
+            profile = models.GeoProfile(name=profile_name, is_active=True)
             db.add(profile)
             db.flush()
+        else:
+            if target_profile_id is not None:
+                profile = db.query(models.GeoProfile).filter(models.GeoProfile.id == target_profile_id).one_or_none()
+                if not profile:
+                    raise HTTPException(status_code=404, detail="El perfil destino no existe.")
+            else:
+                profile = db.query(models.GeoProfile).filter(models.GeoProfile.is_active == True).first()
+                if not profile:
+                    profile = models.GeoProfile(name=profile_name, is_active=True)
+                    db.add(profile)
+                    db.flush()
+            db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == profile.id).delete()
 
-        # 2. Limpiar zonas actuales del perfil
-        db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == profile.id).delete()
-
-        # 3. Insertar nuevas
         for z_data in zones_data:
-            zone = models.SchoolZone(
-                name=z_data["name"],
-                is_master_perimeter=z_data.get("is_master", False),
-                color=z_data.get("color", "#2563EB"),
-                coordinates=z_data["coordinates"],
-                profile_id=profile.id
+            db.add(
+                models.SchoolZone(
+                    name=z_data["name"],
+                    description=z_data.get("description", ""),
+                    is_master_perimeter=z_data.get("is_master", False),
+                    color=z_data.get("color", "#2563EB"),
+                    coordinates=z_data["coordinates"],
+                    profile_id=profile.id,
+                )
             )
-            db.add(zone)
 
         db.commit()
-        return api_response("success", "Mapa sincronizado desde la nube correctamente")
+        return api_response(
+            "success",
+            "Mapa sincronizado correctamente",
+            {"profile_id": profile.id, "profile_name": profile.name, "zones": len(zones_data), "mode": mode},
+        )
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=f"Error al importar: {str(e)}")
+
+
+@app.get("/api/v1/geo/cloud/preview")
+def preview_cloud_geo(token: str = Depends(authenticate_web_admin)):
+    """Consulta el perfil activo y sus zonas en la nube usando la HOSTING_API_KEY del servidor."""
+    cloud_resp = _cloud_geo_request("GET", "geo/export")
+    cloud_data = cloud_resp.get("data") if isinstance(cloud_resp.get("data"), dict) else {}
+    raw_zones = cloud_data.get("zones", [])
+    profile_info = cloud_data.get("profile") if isinstance(cloud_data.get("profile"), dict) else {}
+    profile_name = profile_info.get("name") or "Perfil Activo (Nube)"
+
+    zones = []
+    for z in raw_zones if isinstance(raw_zones, list) else []:
+        if not isinstance(z, dict):
+            continue
+        is_master = bool(z.get("is_master") if "is_master" in z else z.get("is_master_perimeter", False))
+        zones.append({
+            "name": z.get("name", "Zona"),
+            "description": z.get("description", "") or "",
+            "is_master": is_master,
+            "color": z.get("color") or ("#2563EB" if is_master else "#16A34A"),
+            "coordinates": z.get("coordinates"),
+        })
+
+    return api_response(
+        "success",
+        "Vista previa de nube obtenida",
+        {
+            "profile": {"name": profile_name},
+            "zones": zones,
+            "total": len(zones),
+        },
+    )
+
+
+@app.post("/api/v1/geo/cloud/push")
+def push_geo_to_cloud(
+    payload: dict | None = None,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+):
+    """Sube un único perfil local (el indicado o el activo) hacia la nube vía proxy seguro."""
+    payload = payload or {}
+    profile_id = payload.get("profile_id")
+    if profile_id is not None:
+        profile = db.query(models.GeoProfile).filter(models.GeoProfile.id == profile_id).one_or_none()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Perfil de mapa no encontrado.")
+    else:
+        profile = db.query(models.GeoProfile).filter(models.GeoProfile.is_active == True).first()
+        if not profile:
+            raise HTTPException(status_code=400, detail="No hay perfil activo para subir.")
+
+    zones = db.query(models.SchoolZone).filter(models.SchoolZone.profile_id == profile.id).order_by(models.SchoolZone.id.asc()).all()
+    if not zones and not bool(payload.get("allow_empty", False)):
+        raise HTTPException(status_code=400, detail="El perfil seleccionado no tiene zonas. Se canceló la subida para proteger la nube.")
+
+    export_payload = {
+        "profile": {"name": profile.name},
+        "profile_name": profile.name,
+        "allow_empty": bool(payload.get("allow_empty", False)),
+        "zones": [
+            {
+                "name": z.name,
+                "description": getattr(z, "description", "") or "",
+                "is_master": bool(z.is_master_perimeter),
+                "color": getattr(z, "color", "#2563EB") or "#2563EB",
+                "coordinates": z.coordinates,
+            }
+            for z in zones
+        ],
+    }
+
+    cloud_resp = _cloud_geo_request("POST", "geo/import", json_body=export_payload, timeout=15.0)
+    return api_response(
+        "success",
+        f"Perfil '{profile.name}' subido a la nube ({len(zones)} zonas)",
+        {
+            "profile_id": profile.id,
+            "profile_name": profile.name,
+            "pushed_zones": len(zones),
+            "cloud_status": cloud_resp.get("status", "success"),
+        },
+    )
+
+
+@app.post("/api/v1/geo/cloud/pull")
+def pull_geo_from_cloud(
+    payload: dict | None = None,
+    db: Session = Depends(get_db),
+    token: str = Depends(authenticate_web_admin),
+):
+    """Descarga el perfil activo de la nube y lo importa localmente (replace o new_profile)."""
+    payload = payload or {}
+    mode = payload.get("mode", "new_profile")
+    if mode not in {"replace", "new_profile"}:
+        raise HTTPException(status_code=400, detail="Modo de importación inválido (use 'replace' o 'new_profile').")
+    target_profile_id = payload.get("target_profile_id")
+    allow_empty = bool(payload.get("allow_empty", False))
+
+    cloud_resp = _cloud_geo_request("GET", "geo/export")
+    cloud_data = cloud_resp.get("data") if isinstance(cloud_resp.get("data"), dict) else {}
+    raw_zones = cloud_data.get("zones", [])
+    profile_info = cloud_data.get("profile") if isinstance(cloud_data.get("profile"), dict) else {}
+    cloud_profile_name = (
+        payload.get("profile_name")
+        or profile_info.get("name")
+        or "Mapa Nube"
+    )
+
+    import_payload = {
+        "mode": mode,
+        "profile_id": target_profile_id,
+        "profile_name": cloud_profile_name,
+        "zones": raw_zones,
+        "allow_empty": allow_empty,
+    }
+    return import_geo_config(import_payload, db=db, token=token)
 
 
 @app.delete("/api/v1/geo/clear")
@@ -3938,38 +4405,53 @@ def get_global_status(
     try:
         if date:
             try:
-                target_date = datetime.strptime(date, "%Y-%m-%d")
-            except ValueError:
-                raise HTTPException(status_code=400, detail="Fecha inválida")
+                target_date = parse_flexible_date(date)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
         else:
             target_date = datetime.now()
 
-        # Rango del día
-        now_local = target_date.astimezone()
-        local_today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        # Rango del día local y UTC
+        local_today_start = target_date.replace(hour=0, minute=0, second=0, microsecond=0)
         local_today_end = local_today_start + timedelta(days=1)
-        today_start = local_today_start.astimezone(timezone.utc)
-        today_end = local_today_end.astimezone(timezone.utc)
+        today_start_utc = local_today_start.astimezone(timezone.utc)
+        today_end_utc = local_today_end.astimezone(timezone.utc)
 
         crisis_active = _is_crisis_active_now(db)
 
-        conf_query = (
-            db.query(func.max(models.ReadingConfirmation.id))
-            .filter(models.ReadingConfirmation.timestamp >= today_start)
-            .filter(models.ReadingConfirmation.timestamp < today_end)
+        user_key = func.coalesce(
+            models.ReadingConfirmation.uid,
+            models.ReadingConfirmation.dni,
+            cast(models.ReadingConfirmation.user_id, String),
         )
+
+        conf_filter = or_(
+            and_(models.ReadingConfirmation.timestamp >= local_today_start, models.ReadingConfirmation.timestamp < local_today_end),
+            and_(models.ReadingConfirmation.timestamp >= today_start_utc, models.ReadingConfirmation.timestamp < today_end_utc),
+            and_(models.ReadingConfirmation.received_at >= local_today_start, models.ReadingConfirmation.received_at < local_today_end),
+            and_(models.ReadingConfirmation.received_at >= today_start_utc, models.ReadingConfirmation.received_at < today_end_utc),
+        )
+
+        conf_query = db.query(func.max(models.ReadingConfirmation.id)).filter(conf_filter)
 
         if message_id:
             conf_query = conf_query.filter(models.ReadingConfirmation.message_id == message_id)
         elif category:
             conf_query = conf_query.join(models.Message, models.Message.message_id == models.ReadingConfirmation.message_id).filter(models.Message.category == category.upper())
 
-        latest_conf_ids = conf_query.group_by(models.ReadingConfirmation.uid).scalar_subquery()
+        latest_conf_ids = conf_query.group_by(user_key).scalar_subquery()
 
-        # Consulta principal con JOIN a usuarios y mensajes
+        # Consulta principal con OUTER JOIN a usuarios y mensajes
         confirmations = (
             db.query(models.ReadingConfirmation, models.User, models.Message)
-            .join(models.User, models.User.id == models.ReadingConfirmation.user_id)
+            .outerjoin(
+                models.User,
+                or_(
+                    models.User.id == models.ReadingConfirmation.user_id,
+                    and_(models.ReadingConfirmation.uid.is_not(None), models.User.uid == models.ReadingConfirmation.uid),
+                    and_(models.ReadingConfirmation.dni.is_not(None), models.User.dni == models.ReadingConfirmation.dni),
+                ),
+            )
             .outerjoin(models.Message, models.Message.message_id == models.ReadingConfirmation.message_id)
             .filter(models.ReadingConfirmation.id.in_(latest_conf_ids))
             .all()
@@ -3977,32 +4459,40 @@ def get_global_status(
 
         global_users = []
         for conf, user, msg in confirmations:
+            user_name = (user.name if user else None) or conf.uid or conf.dni or f"Usuario #{conf.id}"
+            user_dni = (user.dni if user else conf.dni) or "N/A"
+            user_uid = (user.uid if user else conf.uid) or "N/A"
+            user_role = (user.role if user else "estudiante") or "estudiante"
+            user_grade = (user.initial_grade if user else "-") or "-"
+            user_gatillador = bool(user.is_gatillador) if user else False
+
             location_display = "N/A"
             if conf.location and "," in conf.location:
                 try:
                     lat, lon = map(float, conf.location.split(','))
                     analysis = LocationAnalysisService.analyze_position(db, lat, lon)
                     location_display = analysis["display"]
-                except: pass
+                except Exception:
+                    pass
 
             msg_cat = (msg.category if msg else "OPERATIONAL") or "OPERATIONAL"
             msg_title = (msg.title if msg else "Alerta General") or "Alerta General"
             is_crisis_resp = msg_cat.upper() in ["EMERGENCY", "SIMULACRO"]
 
             global_users.append({
-                "dni": user.dni or "N/A",
-                "uid": user.uid or "N/A",
-                "name": user.name,
-                "role": user.role,
-                "grade": user.initial_grade,
+                "dni": user_dni,
+                "uid": user_uid,
+                "name": user_name,
+                "role": user_role,
+                "grade": user_grade,
                 "read_at": isoformat_z(conf.timestamp),
                 "status_code": conf.status,
                 "location": conf.location,
                 "location_display": location_display,
                 "sector": conf.sector,
                 "estudiantes_cargo": conf.estudiantes_cargo,
-                "battery": conf.battery, # v7.4
-                "is_gatillador": user.is_gatillador,
+                "battery": conf.battery,
+                "is_gatillador": user_gatillador,
                 "alert_title": msg_title,
                 "alert_category": msg_cat.upper(),
                 "is_crisis_response": is_crisis_resp,
@@ -4036,9 +4526,9 @@ def get_today_readings(
         # Resolver fecha solicitada
         if date:
             try:
-                target_date = datetime.strptime(date, "%Y-%m-%d")
-            except ValueError:
-                raise HTTPException(status_code=400, detail="Formato de fecha inválido. Usar YYYY-MM-DD")
+                target_date = parse_flexible_date(date)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
         else:
             target_date = datetime.now()
 
@@ -4058,18 +4548,20 @@ def get_today_readings(
             if normalized in role_totals:
                 role_totals[normalized] = count
 
-        # Usar limites del dia en zona horaria local, pero filtrar en UTC
-        now_local = target_date.astimezone()
-        local_today_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        local_today_start = target_date.replace(hour=0, minute=0, second=0, microsecond=0)
         local_today_end = local_today_start + timedelta(days=1)
-        today_start = local_today_start.astimezone(timezone.utc)
-        today_end = local_today_end.astimezone(timezone.utc)
+        today_start_utc = local_today_start.astimezone(timezone.utc)
+        today_end_utc = local_today_end.astimezone(timezone.utc)
         
         # Obtener mensajes operativos y emergencias de la fecha (excluyendo comandos internos del sistema)
         messages = (
             db.query(models.Message)
-            .filter(models.Message.created_at >= today_start)
-            .filter(models.Message.created_at < today_end)
+            .filter(
+                or_(
+                    and_(models.Message.created_at >= local_today_start, models.Message.created_at < local_today_end),
+                    and_(models.Message.created_at >= today_start_utc, models.Message.created_at < today_end_utc),
+                )
+            )
             .filter(~models.Message.category.in_(["SYSTEM", "SISTEMA", "HEARTBEAT"]))
             .filter(~models.Message.message_id.like("ACT-%"))
             .filter(~models.Message.message_id.like("ROLE_%"))

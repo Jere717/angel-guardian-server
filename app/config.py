@@ -322,7 +322,7 @@ DEFAULT_CONFIG = {
     "institution_subtitle": "Sistema Táctico de Respuesta Táctica",
     "school_max_years": 7,
     "version": "8.2.0-COMMAND",
-    "carto_api_key": "cb1_5da3_2_1db759671e3bef181bfa8782",
+    "carto_api_key": "",
     "default_source": "server",
     "web_admin_token": "",
     "hosting_base_url": "https://agrotecnica717.edu.ar",
@@ -330,6 +330,9 @@ DEFAULT_CONFIG = {
     "hosting_sync_interval_seconds": 30,
     "hosting_sync_enabled": True,
     "hosting_user_status_sync_interval_seconds": 900,
+    "hosting_retention_days": 180,
+    "last_backup_at": "",
+    "ram_profile": "auto",
     "quick_messages": DEFAULT_QUICK_MESSAGES,
 }
 
@@ -368,7 +371,10 @@ class AppConfig:
     hosting_sync_interval_seconds: int = 30
     hosting_sync_enabled: bool = True
     hosting_user_status_sync_interval_seconds: int = 900
-    carto_api_key: str = "cb1_5da3_2_1db759671e3bef181bfa8782"
+    hosting_retention_days: int = 180
+    last_backup_at: str = ""
+    ram_profile: str = "auto"
+    carto_api_key: str = ""
     quick_messages: dict[str, list[dict[str, str]]] = field(default_factory=lambda: dict(DEFAULT_QUICK_MESSAGES))
     version: str = "8.2.0-COMMAND"
 
@@ -448,6 +454,9 @@ class AppConfig:
             hosting_sync_interval_seconds=int(merged.get("hosting_sync_interval_seconds", DEFAULT_CONFIG["hosting_sync_interval_seconds"])),
             hosting_sync_enabled=bool(merged.get("hosting_sync_enabled", DEFAULT_CONFIG["hosting_sync_enabled"])),
             hosting_user_status_sync_interval_seconds=int(merged.get("hosting_user_status_sync_interval_seconds", DEFAULT_CONFIG["hosting_user_status_sync_interval_seconds"])),
+            hosting_retention_days=int(merged.get("hosting_retention_days", DEFAULT_CONFIG["hosting_retention_days"])),
+            last_backup_at=str(merged.get("last_backup_at", "")),
+            ram_profile=str(merged.get("ram_profile", "auto")),
             quick_messages=quick_messages,
             version=str(merged.get("version", DEFAULT_CONFIG["version"])),
         )
@@ -489,6 +498,10 @@ class AppConfig:
             "hosting_sync_interval_seconds": self.hosting_sync_interval_seconds,
             "hosting_sync_enabled": self.hosting_sync_enabled,
             "hosting_user_status_sync_interval_seconds": self.hosting_user_status_sync_interval_seconds,
+            "hosting_retention_days": self.hosting_retention_days,
+            "last_backup_at": self.last_backup_at,
+            "ram_profile": self.ram_profile,
+            "carto_api_key": self.carto_api_key,
         }
 
 
@@ -640,7 +653,16 @@ def load_config(path: str) -> AppConfig:
         }
 
     try:
-        return AppConfig.from_dict(data)
+        cfg = AppConfig.from_dict(data)
+        # Auto-reparación atómica: Si faltaban claves en config.json local, re-guardar para autocompletar
+        missing_keys = set(DEFAULT_CONFIG.keys()) - set(data.keys())
+        if missing_keys and config_path.exists():
+            try:
+                save_config(cfg, str(config_path))
+                logger.info("Auto-completadas %d claves faltantes en %s", len(missing_keys), config_path.name)
+            except Exception:
+                pass
+        return cfg
     except (TypeError, ValueError, OverflowError) as exc:
         raise RuntimeError(
             f"{config_path.name} contiene un valor incompatible ({type(exc).__name__}). "

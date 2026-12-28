@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from app import models
-from app.utils import activation_expires_at, generate_activation_code, generate_message_id, utcnow
+from app.utils import activation_expires_at, generate_activation_code, generate_message_id, parse_flexible_date, utcnow
 
 
 def safe_commit(db: Session) -> None:
@@ -438,9 +438,17 @@ def get_reading_confirmations_by_message_ids(
     if not clean_message_ids:
         return {}
 
+    # Tolerancia y normalización de sufijos de canal (-lan, -fcm)
+    extended_ids = set(clean_message_ids)
+    for msg_id in clean_message_ids:
+        extended_ids.add(f"{msg_id}-lan")
+        extended_ids.add(f"{msg_id}-fcm")
+        extended_ids.add(f"{msg_id}-LAN")
+        extended_ids.add(f"{msg_id}-FCM")
+
     confirmations = (
         db.query(models.ReadingConfirmation)
-        .filter(models.ReadingConfirmation.message_id.in_(clean_message_ids))
+        .filter(models.ReadingConfirmation.message_id.in_(extended_ids))
         .order_by(
             models.ReadingConfirmation.message_id.asc(),
             models.ReadingConfirmation.timestamp.asc(),
@@ -449,8 +457,16 @@ def get_reading_confirmations_by_message_ids(
     )
 
     grouped: dict[str, list[models.ReadingConfirmation]] = {}
+    clean_set = set(clean_message_ids)
     for confirmation in confirmations:
-        grouped.setdefault(confirmation.message_id, []).append(confirmation)
+        raw_id = confirmation.message_id
+        normalized_id = raw_id
+        for suf in ["-lan", "-fcm", "-LAN", "-FCM"]:
+            if raw_id.endswith(suf):
+                normalized_id = raw_id[:-len(suf)]
+                break
+        target_key = normalized_id if normalized_id in clean_set else raw_id
+        grouped.setdefault(target_key, []).append(confirmation)
     return grouped
 
 
@@ -1154,17 +1170,62 @@ def get_message_readers_with_details(
 
 def delete_old_confirmations(
     db: Session,
-    days: int = 30,
+    days: int = 180,
 ) -> int:
-    """Elimina confirmaciones procesadas más antiguas que X días."""
+    """Elimina confirmaciones más antiguas que X días (incluso si processed es False o processed_at es NULL)."""
     cutoff_date = datetime.now(timezone.utc) - timedelta(days=days)
     deleted = (
         db.query(models.ReadingConfirmation)
         .filter(
-            models.ReadingConfirmation.processed == True,
-            models.ReadingConfirmation.processed_at < cutoff_date,
+            or_(
+                models.ReadingConfirmation.processed_at < cutoff_date,
+                models.ReadingConfirmation.received_at < cutoff_date,
+                models.ReadingConfirmation.timestamp < cutoff_date,
+            )
         )
-        .delete()
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return deleted
+
+
+def delete_old_activations(
+    db: Session,
+    days: int = 180,
+) -> int:
+    """Elimina solicitudes de activación en BD local usadas o vencidas más antiguas que X días (180 por defecto)."""
+    cutoff_date = datetime.now(timezone.utc) - timedelta(days=days)
+    deleted = (
+        db.query(models.Activation)
+        .filter(
+            models.Activation.expires_at < cutoff_date,
+        )
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return deleted
+
+
+def delete_old_scheduled_notifications(
+    db: Session,
+    days: int = 180,
+) -> int:
+    """Elimina notificaciones programadas concluidas (sent, expired, cancelled) más antiguas que X días (180 por defecto)."""
+    cutoff_date = datetime.now(timezone.utc) - timedelta(days=days)
+    deleted = (
+        db.query(models.ScheduledNotification)
+        .filter(
+            models.ScheduledNotification.status.in_([
+                models.SCHEDULE_STATUS_SENT,
+                models.SCHEDULE_STATUS_EXPIRED,
+                models.SCHEDULE_STATUS_CANCELLED,
+            ]),
+            or_(
+                models.ScheduledNotification.scheduled_for < cutoff_date,
+                models.ScheduledNotification.created_at < cutoff_date,
+            ),
+        )
+        .delete(synchronize_session=False)
     )
     db.commit()
     return deleted
@@ -1179,7 +1240,7 @@ def get_forensic_timeline(db: Session, message_id: str | None = None, date_str: 
         query = query.filter(models.Message.message_id == message_id)
     elif date_str:
         try:
-            target_date = datetime.strptime(date_str, "%Y-%m-%d")
+            target_date = parse_flexible_date(date_str)
             now_local = target_date.astimezone()
             start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
             end_local = start_local + timedelta(days=1)

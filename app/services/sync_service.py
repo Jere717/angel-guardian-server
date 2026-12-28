@@ -85,9 +85,11 @@ def _retry_policy(
         )
         return delay, "response_error", "invalid_response", status_code
     if isinstance(error, requests.exceptions.RequestException):
+        # Circuit Breaker: Si acumula 3+ fallos consecutivos, aplicar backoff progresivo para ahorrar recursos
+        max_backoff = MAX_CONFIG_ERROR_BACKOFF_SECONDS if failures >= 3 else MAX_SYNC_BACKOFF_SECONDS
         delay = min(
-            MAX_SYNC_BACKOFF_SECONDS,
-            interval_seconds * (2 ** max(0, failures - 1)),
+            max_backoff,
+            interval_seconds * (2 ** max(0, min(failures - 1, 6))),
         )
         return delay, "degraded", "network_or_http", status_code
     delay = min(
@@ -125,7 +127,8 @@ class SyncService:
             "last_error_code": None,
         }
         self._last_request_error: Exception | None = None
-        
+        self._last_purge_time: datetime | None = None
+
         # Headers con autenticación y User-Agent real para evitar bloqueos de hosting
         self.headers = {
             "Content-Type": "application/json",
@@ -734,14 +737,21 @@ class SyncService:
                                 "No se pudieron reconocer alertas sincronizadas en Nube PHP"
                             )
 
-                # Limpiar confirmaciones antiguas (cada 100 iteraciones)
-                if iteration % 100 == 0:
+                # Mantenimiento automático semanal (cada 7 días / 604,800 s, retención de 180 días)
+                now_utc = datetime.now(timezone.utc)
+                if self._last_purge_time is None or (now_utc - self._last_purge_time).total_seconds() >= 604800:
                     try:
-                        deleted = crud.delete_old_confirmations(db, days=30)
-                        if deleted > 0:
-                            logger.info(f"Se eliminaron {deleted} confirmaciones antiguas")
+                        deleted_conf = crud.delete_old_confirmations(db, days=180)
+                        deleted_act = crud.delete_old_activations(db, days=180)
+                        deleted_sched = crud.delete_old_scheduled_notifications(db, days=180)
+                        self._last_purge_time = now_utc
+                        if deleted_conf > 0 or deleted_act > 0 or deleted_sched > 0:
+                            logger.info(
+                                f"Mantenimiento automático (180 días): eliminadas {deleted_conf} confirmaciones, "
+                                f"{deleted_act} activaciones y {deleted_sched} programadas antiguas."
+                            )
                     except Exception as e:
-                        logger.warning(f"Error limpiando confirmaciones: {e}")
+                        logger.warning(f"Error en mantenimiento automático semanal: {e}")
 
                 if activation_retry_needed:
                     raise RuntimeError(

@@ -26,6 +26,7 @@ from app.logging_utils import configure_logging
 from app.models import AlertPayload, generate_event_id
 from app.services.config_backup import export_config_bundle, import_config_bundle
 from app.services.database_backup import export_database, import_database
+from app.services.system_backup import export_full_system_backup, import_full_system_backup
 from app.services.fcm import FcmSender
 from app.ui.icons import create_icon, set_icon_color
 from app.ui.system_tray import SystemTray
@@ -33,6 +34,9 @@ from app.ui.theme import apply_theme
 from app.utils import (
     get_user_data_dir,
     load_settings,
+    mark_full_system_backup,
+    parse_flexible_date,
+    read_full_system_backup_at,
     resolve_broadcast_address_with_source,
     get_ip_local,
 )
@@ -263,6 +267,187 @@ class TkLogHandler(logging.Handler):
         super().close()
 
 
+class TooltipManager:
+    """Reusable tooltip manager that keeps a single Toplevel alive."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.tipwindow: tk.Toplevel | None = None
+        self.label: tk.Label | None = None
+        self._bindings: dict[tk.Widget, list[tuple[str, str]]] = {}
+        self._tooltips: dict[tk.Widget, dict[str, object]] = {}
+        self._after_id: str | None = None
+        self._scheduled_widget: tk.Widget | None = None
+        self._active_widget: tk.Widget | None = None
+        self._palette = {
+            "tooltip_bg": "#1E293B",
+            "tooltip_fg": "#F8FAFC",
+            "tooltip_border": "#3B82F6",
+        }
+        self._font: tuple = ("Segoe UI", 9)
+
+        try:
+            self.root.bind_all("<Button-1>", lambda _e: self._hide(), add="+")
+        except Exception:
+            pass
+
+    def bind(self, widget: tk.Widget, text: str, delay: int = 400) -> None:
+        if not text:
+            return
+
+        self._tooltips[widget] = {"text": text, "delay": max(0, int(delay))}
+        bindings = [
+            ("<Enter>", widget.bind("<Enter>", lambda _event, w=widget: self._on_enter(w), add="+")),
+            ("<Leave>", widget.bind("<Leave>", lambda _event, w=widget: self._on_leave(w), add="+")),
+            ("<Motion>", widget.bind("<Motion>", lambda event, w=widget: self._on_motion(w, event), add="+")),
+            ("<Button-1>", widget.bind("<Button-1>", lambda _event, w=widget: self._on_click(w), add="+")),
+            ("<ButtonRelease-1>", widget.bind("<ButtonRelease-1>", lambda _event, w=widget: self._on_click(w), add="+")),
+            ("<Unmap>", widget.bind("<Unmap>", lambda _event, w=widget: self._on_leave(w), add="+")),
+            ("<Destroy>", widget.bind("<Destroy>", lambda _event, w=widget: self._on_destroy(w), add="+")),
+        ]
+        self._bindings[widget] = [(sequence, bind_id) for sequence, bind_id in bindings if bind_id]
+
+    def _on_click(self, widget: tk.Widget) -> None:
+        self._cancel_pending_show()
+        if self._scheduled_widget is widget:
+            self._scheduled_widget = None
+        self._hide()
+
+    def destroy(self) -> None:
+        self._cancel_pending_show()
+        self._hide()
+        for widget, bindings in list(self._bindings.items()):
+            for sequence, bind_id in bindings:
+                try:
+                    widget.unbind(sequence, bind_id)
+                except tk.TclError:
+                    continue
+        self._bindings.clear()
+        self._tooltips.clear()
+
+    def set_palette(self, palette: dict[str, str], font: tuple | None = None) -> None:
+        self._palette = {
+            "tooltip_bg": palette.get("tooltip_bg", self._palette["tooltip_bg"]),
+            "tooltip_fg": palette.get("tooltip_fg", self._palette["tooltip_fg"]),
+            "tooltip_border": palette.get("tooltip_border", self._palette["tooltip_border"]),
+        }
+        if font is not None:
+            self._font = font
+        if self.label is not None:
+            try:
+                self.label.configure(
+                    background=self._palette["tooltip_bg"],
+                    foreground=self._palette["tooltip_fg"],
+                    highlightbackground=self._palette["tooltip_border"],
+                    highlightcolor=self._palette["tooltip_border"],
+                    font=self._font,
+                )
+            except tk.TclError:
+                return
+
+    def _on_enter(self, widget: tk.Widget) -> None:
+        tooltip = self._tooltips.get(widget)
+        if not tooltip:
+            return
+        self._cancel_pending_show()
+        self._active_widget = None
+        self._scheduled_widget = widget
+        try:
+            self._after_id = self.root.after(int(tooltip["delay"]), lambda w=widget: self._show(w))
+        except (tk.TclError, RuntimeError):
+            self._after_id = None
+            self._scheduled_widget = None
+
+    def _on_leave(self, widget: tk.Widget) -> None:
+        if self._scheduled_widget is widget:
+            self._scheduled_widget = None
+        self._cancel_pending_show()
+        if self._active_widget is widget:
+            self._hide()
+
+    def _on_motion(self, widget: tk.Widget, event: tk.Event) -> None:
+        if self._active_widget is not widget or self.tipwindow is None:
+            return
+        try:
+            self.tipwindow.geometry(f"+{event.x_root + 10}+{event.y_root + 10}")
+        except tk.TclError:
+            self._hide()
+
+    def _on_destroy(self, widget: tk.Widget) -> None:
+        self._tooltips.pop(widget, None)
+        self._bindings.pop(widget, None)
+        if self._scheduled_widget is widget:
+            self._scheduled_widget = None
+
+    def _cancel_pending_show(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.root.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+
+    def _show(self, widget: tk.Widget) -> None:
+        if self._scheduled_widget is not widget:
+            return
+        tooltip = self._tooltips.get(widget)
+        if not tooltip:
+            return
+
+        self._active_widget = widget
+        self._scheduled_widget = None
+
+        if self.tipwindow is None:
+            tw = tk.Toplevel(self.root)
+            tw.wm_overrideredirect(True)
+            tw.attributes("-topmost", True)
+
+            lbl = tk.Label(
+                tw,
+                text=str(tooltip["text"]),
+                justify="left",
+                background=self._palette["tooltip_bg"],
+                foreground=self._palette["tooltip_fg"],
+                relief="solid",
+                borderwidth=1,
+                highlightbackground=self._palette["tooltip_border"],
+                highlightcolor=self._palette["tooltip_border"],
+                font=self._font,
+                padx=8,
+                pady=5,
+            )
+            lbl.pack(ipadx=1)
+            self.tipwindow = tw
+            self.label = lbl
+        else:
+            try:
+                self.label.configure(text=str(tooltip["text"]))
+                self.tipwindow.deiconify()
+                self.tipwindow.attributes("-topmost", True)
+            except tk.TclError:
+                self.tipwindow = None
+                self.label = None
+                return self._show(widget)
+
+        try:
+            x = self.root.winfo_pointerx() + 10
+            y = self.root.winfo_pointery() + 10
+            self.tipwindow.geometry(f"+{x}+{y}")
+        except tk.TclError:
+            self._hide()
+
+    def _hide(self) -> None:
+        self._active_widget = None
+        tw = self.tipwindow
+        self.tipwindow = None
+        self.label = None
+        if tw is not None:
+            try:
+                tw.destroy()
+            except tk.TclError:
+                pass
+
+
 class AlertGui:
     def _handle_tkinter_exception(self, exc_type, exc_value, exc_traceback) -> None:
         """Capturador global defensivo para la GUI del Servidor."""
@@ -283,6 +468,7 @@ class AlertGui:
         api_base_url: str | None = None,
     ) -> None:
         self.root = root
+        self._tooltip_manager = TooltipManager(self.root)
         self.root.report_callback_exception = self._handle_tkinter_exception
         self.config = config
         self.config_path = config_path
@@ -400,6 +586,7 @@ class AlertGui:
         self.schedule_dispatch_mode_var = tk.StringVar(value="local")
         self.schedule_date_var = tk.StringVar()
         self.schedule_time_var = tk.StringVar()
+        self.schedule_summary_var = tk.StringVar(value="")
         self.schedule_filter_var = tk.StringVar(value="Todos los Estados")
         self._title_updating = False
         self._event_id_auto = True
@@ -645,14 +832,87 @@ class AlertGui:
         style = ttk.Style()
         self.colors, self.fonts = apply_theme(style, self.root)
         self.root.configure(background=self.colors["bg"])
+        self._tooltip_manager.set_palette(self.colors, self.fonts["small"])
 
-        style.configure("StatusOk.TButton", background=self.colors.get("lan_soft", "#163526"), foreground=self.colors.get("lan", "#16A34A"), font=self.fonts["small_bold"])
-        style.configure("StatusHelp.TButton", background=self.colors.get("operational_soft", "#3A2D1D"), foreground=self.colors.get("operational", "#D97706"), font=self.fonts["small_bold"])
-        style.configure("StatusRisk.TButton", background=self.colors.get("emergency_soft", "#3A1D2A"), foreground=self.colors.get("emergency", "#DC2626"), font=self.fonts["small_bold"])
-        style.configure("StatusAll.TButton", background=self.colors.get("accent_soft", "#142D52"), foreground=self.colors.get("accent_glow", "#60A5FA"), font=self.fonts["small_bold"])
+        is_light = getattr(self, "is_light_mode", False)
+        if is_light:
+            ok_bg, ok_fg = "#DCFCE7", "#15803D"
+            help_bg, help_fg = "#FEF3C7", "#B45309"
+            risk_bg, risk_fg = "#FEE2E2", "#B91C1C"
+            all_bg, all_fg = "#DBEAFE", "#1D4ED8"
+        else:
+            ok_bg, ok_fg = "#064E3B", "#34D399"
+            help_bg, help_fg = "#3A2D1D", "#FBBF24"
+            risk_bg, risk_fg = "#3A1D2A", "#F87171"
+            all_bg, all_fg = "#1E3A8A", "#60A5FA"
+
+        style.configure("StatusOk.TButton", background=ok_bg, foreground=ok_fg, font=self.fonts["small_bold"])
+        style.map("StatusOk.TButton", background=[("active", ok_bg), ("!active", ok_bg)], foreground=[("active", ok_fg), ("!active", ok_fg)])
+
+        style.configure("StatusHelp.TButton", background=help_bg, foreground=help_fg, font=self.fonts["small_bold"])
+        style.map("StatusHelp.TButton", background=[("active", help_bg), ("!active", help_bg)], foreground=[("active", help_fg), ("!active", help_fg)])
+
+        style.configure("StatusRisk.TButton", background=risk_bg, foreground=risk_fg, font=self.fonts["small_bold"])
+        style.map("StatusRisk.TButton", background=[("active", risk_bg), ("!active", risk_bg)], foreground=[("active", risk_fg), ("!active", risk_fg)])
+
+        style.configure("StatusAll.TButton", background=all_bg, foreground=all_fg, font=self.fonts["small_bold"])
+        style.map("StatusAll.TButton", background=[("active", all_bg), ("!active", all_bg)], foreground=[("active", all_fg), ("!active", all_fg)])
 
         style.configure("AllClearButton.TButton", background="#065F46", foreground="#34D399", font=self.fonts["small_bold"])
         style.map("AllClearButton.TButton", background=[("active", "#047857"), ("disabled", "#1F2937")], foreground=[("active", "#FFFFFF"), ("disabled", "#6B7280")])
+
+    def _check_and_render_backup_banner(self) -> None:
+        last_str = read_full_system_backup_at() or getattr(self.config, "last_backup_at", "") or ""
+        days = 999
+        if last_str:
+            try:
+                raw = last_str.strip()
+                if raw.endswith("Z"):
+                    raw = raw[:-1] + "+00:00"
+                dt = datetime.fromisoformat(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                days = (datetime.now(timezone.utc) - dt).days
+            except Exception:
+                days = 999
+
+        if days < 30:
+            if hasattr(self, "_backup_banner_frame"):
+                self._backup_banner_frame.pack_forget()
+            return
+
+        if not hasattr(self, "_backup_banner_frame"):
+            return
+
+        for w in self._backup_banner_frame.winfo_children():
+            w.destroy()
+
+        days_text = "nunca se ha realizado" if days >= 999 else f"hace {days} días"
+        msg = f"⚠️ AVISO DE RESPALDO COMPLETO: {days_text.capitalize()} un respaldo completo del sistema (.AGBACKUP). Te sugerimos exportar una copia de seguridad a un pendrive o disco externo."
+
+        ttk.Label(
+            self._backup_banner_frame,
+            text=msg,
+            style="Muted.TLabel",
+            font=self.fonts["small_bold"],
+            foreground=self.colors.get("operational", "#D97706"),
+            wraplength=700,
+            justify="left",
+        ).pack(side="left", padx=(0, 10))
+
+        btn_do_backup = ttk.Button(
+            self._backup_banner_frame,
+            text="📦 Crear Respaldo Completo (.AGBACKUP)",
+            style="Accent.TButton",
+            command=self._export_full_system_backup_action,
+        )
+        btn_do_backup.pack(side="right")
+        self._tooltip_manager.bind(
+            btn_do_backup,
+            "Exporta de inmediato un respaldo completo e integral (.AGBACKUP) con la Base de Datos PostgreSQL, Configuración, Plantillas y Mapas al pendrive o disco elegido"
+        )
+
+        self._backup_banner_frame.pack(fill="x", side="top")
 
     def _build_layout(self) -> None:
         main_container = ttk.Frame(self.root, style="Main.TFrame")
@@ -672,6 +932,10 @@ class AlertGui:
         # Contenedor para Sidebar + Contenido v8.2
         body_container = ttk.Frame(main_container, style="Main.TFrame")
         body_container.pack(fill="both", expand=True)
+
+        # Banner Preventivo de Copia de Seguridad (> 30 días)
+        self._backup_banner_frame = ttk.Frame(main_container, padding=(12, 6), style="Card.TFrame")
+        self._check_and_render_backup_banner()
 
         self._views = {}
         self._view_canvases = {} # v8.2.1 Fix: Inicialización faltante
@@ -851,14 +1115,23 @@ class AlertGui:
 
         content = ttk.Frame(canvas, style="Main.TFrame")
         window_id = canvas.create_window((0, 0), window=content, anchor="nw")
-        content.bind(
-            "<Configure>",
-            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
-        )
-        canvas.bind(
-            "<Configure>",
-            lambda event: canvas.itemconfigure(window_id, width=event.width),
-        )
+
+        def _update_scrollregion(_event=None) -> None:
+            canvas.update_idletasks()
+            c_w = canvas.winfo_width()
+            c_h = canvas.winfo_height()
+            if c_w > 1:
+                canvas.itemconfigure(window_id, width=c_w)
+            bbox = canvas.bbox("all")
+            if bbox:
+                req_h = bbox[3] - bbox[1]
+                max_h = max(req_h, c_h)
+                canvas.configure(scrollregion=(0, 0, max(bbox[2], c_w), max_h))
+                if req_h <= c_h:
+                    canvas.yview_moveto(0)
+
+        content.bind("<Configure>", _update_scrollregion)
+        canvas.bind("<Configure>", _update_scrollregion)
         return wrapper, content, canvas
 
     def _create_view(self, key: str, scrollable: bool, padding: int) -> ttk.Frame:
@@ -1159,6 +1432,51 @@ class AlertGui:
             self._dashboard_request_in_flight = False
 
     @staticmethod
+    def _ar_to_iso_date(ar_str: str) -> str:
+        clean = (ar_str or "").strip()
+        if "/" in clean:
+            parts = clean.split("/")
+            if len(parts) == 3:
+                return f"{parts[2]}-{parts[1].zfill(2)}-{parts[0].zfill(2)}"
+        return clean
+
+    @staticmethod
+    def _iso_to_ar_date(iso_str: str) -> str:
+        clean = (iso_str or "").strip()
+        if "T" in clean:
+            clean = clean.split("T")[0]
+        if "-" in clean:
+            parts = clean.split("-")
+            if len(parts) == 3:
+                return f"{parts[2].zfill(2)}/{parts[1].zfill(2)}/{parts[0]}"
+        return clean
+
+    @staticmethod
+    def _parse_any_date(date_str: str) -> datetime:
+        clean = (date_str or "").strip()
+        if "/" in clean:
+            parts = clean.split("/")
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
+                return datetime(int(parts[2]), int(parts[1]), int(parts[0]))
+        elif "-" in clean:
+            parts = clean.split("-")
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
+                return datetime(int(parts[0]), int(parts[1]), int(parts[2]))
+        return datetime.now()
+
+    def _bind_mousewheel_date_stepper(self, widget: tk.Widget, step_callback: callable) -> None:
+        def _on_mousewheel(event: tk.Event) -> str:
+            if getattr(event, "num", None) == 4 or (getattr(event, "delta", 0) > 0):
+                step_callback(1)
+            elif getattr(event, "num", None) == 5 or (getattr(event, "delta", 0) < 0):
+                step_callback(-1)
+            return "break"
+
+        widget.bind("<MouseWheel>", _on_mousewheel)
+        widget.bind("<Button-4>", _on_mousewheel)
+        widget.bind("<Button-5>", _on_mousewheel)
+
+    @staticmethod
     def _parse_dashboard_datetime(value: object) -> datetime | None:
         if not isinstance(value, str) or not value.strip():
             return None
@@ -1279,18 +1597,18 @@ class AlertGui:
         hosting_sync = status_data.get("hosting_sync") if isinstance(status_data, dict) else None
         if not isinstance(hosting_sync, dict):
             self._set_dashboard_service(
-                "Nube PHP",
+                "Nube PHP (cPanel)",
                 "Sin estado",
-                "La API no informó el estado del sincronizador.",
+                "La API no informó el estado de la Nube. (La API LAN local la aloja este Servidor Central en :8717)",
                 "DashboardUnknown.TLabel",
             )
         else:
             hosting_state = hosting_sync.get("state")
             health_display = {
-                "connected": ("Operativa", "DashboardConnected.TLabel"),
+                "connected": ("En línea", "DashboardConnected.TLabel"),
                 "checking": ("Verificando", "DashboardWarning.TLabel"),
                 "starting": ("Iniciando", "DashboardWarning.TLabel"),
-                "degraded": ("Degradada", "DashboardError.TLabel"),
+                "degraded": ("🛡️ Mando Local Autónomo", "DashboardWarning.TLabel"),
                 "rate_limited": ("Espera solicitada", "DashboardWarning.TLabel"),
                 "configuration_error": ("Revisar configuración", "DashboardError.TLabel"),
                 "response_error": ("Respuesta inválida", "DashboardError.TLabel"),
@@ -1310,16 +1628,12 @@ class AlertGui:
                     hosting_sync["last_success_at"],
                     only_time=True,
                 )
-                detail_parts.append(f"Último ciclo correcto: {last_success[:5]}")
+                detail_parts.append(f"Última sync: {last_success[:5]} hs")
             if isinstance(retry_seconds, int) and retry_seconds > 0:
                 detail_parts.append(f"Próximo intento en {retry_seconds}s")
             if hosting_sync.get("consecutive_failures"):
                 detail_parts.append(
-                    f"{hosting_sync['consecutive_failures']} fallos consecutivos"
-                )
-            if hosting_sync.get("consecutive_local_failures"):
-                detail_parts.append(
-                    f"{hosting_sync['consecutive_local_failures']} fallos locales consecutivos"
+                    f"{hosting_sync['consecutive_failures']} fallos de Nube"
                 )
             if hosting_sync.get("last_error_code"):
                 detail_parts.append(f"HTTP {hosting_sync['last_error_code']}")
@@ -1329,12 +1643,12 @@ class AlertGui:
                 )
             if not detail_parts:
                 state_details = {
-                    "starting": "El sondeo todavía no inició.",
+                    "starting": "El sondeo de Nube cPanel todavía no inició.",
                     "checking": "Consulta de Nube PHP en curso.",
-                    "disabled": "Sincronización deshabilitada por configuración.",
-                    "stopped": "El servicio de sincronización está detenido.",
-                    "worker_stopped": "El proceso terminó; requiere atención del administrador.",
-                    "connected": "Sin fallos recientes reportados.",
+                    "disabled": "Sincronización con Nube PHP deshabilitada.",
+                    "stopped": "El servicio de sincronización con la Nube está detenido.",
+                    "worker_stopped": "El proceso de sincronización terminó.",
+                    "connected": "Enlace con Nube cPanel funcionando sin errores.",
                 }
                 detail_parts.append(
                     state_details.get(hosting_state, "No hay detalles disponibles.")
@@ -1342,8 +1656,11 @@ class AlertGui:
             recommendation = _hosting_sync_action(hosting_sync)
             if recommendation:
                 detail_parts.append(recommendation)
+
+            detail_parts.append("(API LAN local alojada por este Servidor en :8717)")
+
             self._set_dashboard_service(
-                "Nube PHP",
+                "Nube PHP (cPanel)",
                 display,
                 " · ".join(detail_parts),
                 style,
@@ -1573,17 +1890,24 @@ class AlertGui:
         toolbar.columnconfigure(0, weight=1)
 
         ttk.Label(date_controls, text="Fecha", style="Muted.TLabel").pack(side="left")
-        self.audit_date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
+        self.audit_date_var = tk.StringVar(value=datetime.now().strftime("%d/%m/%Y"))
         date_entry = ttk.Entry(date_controls, textvariable=self.audit_date_var, width=12)
         date_entry.pack(side="left", padx=(6, 4))
 
-        ttk.Button(date_controls, text="📅", width=3, style="Ghost.TButton", command=lambda: self._open_calendar_picker(self.audit_date_var, on_select=self._refresh_forensic_data)).pack(side="left", padx=(0, 6))
+        btn_cal = ttk.Button(date_controls, text="📅", width=3, style="Ghost.TButton", command=lambda: self._open_calendar_picker(self.audit_date_var, on_select=self._refresh_forensic_data))
+        btn_cal.pack(side="left", padx=(0, 6))
 
         date_entry.bind("<Return>", lambda _e: self._refresh_forensic_data())
         date_entry.bind("<FocusOut>", lambda _e: self._refresh_forensic_data())
 
+        self._bind_mousewheel_date_stepper(date_entry, self._step_audit_date)
+        self._bind_mousewheel_date_stepper(date_controls, self._step_audit_date)
+        self._bind_mousewheel_date_stepper(btn_cal, self._step_audit_date)
+        self._tooltip_manager.bind(date_entry, "Desliza la rueda del ratón para avanzar o retroceder de día al instante")
+        self._tooltip_manager.bind(btn_cal, "Seleccionar fecha o deslizar rueda del ratón para cambiar de día")
+
         ttk.Button(date_controls, text="< Ant.", width=6, style="Ghost.TButton", command=lambda: self._step_audit_date(-1)).pack(side="left", padx=(0, 4))
-        ttk.Button(date_controls, text="Hoy", style="Ghost.TButton", command=lambda: [self.audit_date_var.set(datetime.now().strftime("%Y-%m-%d")), self._refresh_forensic_data()]).pack(side="left", padx=(0, 4))
+        ttk.Button(date_controls, text="Hoy", style="Ghost.TButton", command=lambda: [self.audit_date_var.set(datetime.now().strftime("%d/%m/%Y")), self._refresh_forensic_data()]).pack(side="left", padx=(0, 4))
         ttk.Button(date_controls, text="Sig. >", width=6, style="Ghost.TButton", command=lambda: self._step_audit_date(1)).pack(side="left")
 
         ttk.Label(role_controls, text="Rol", style="Muted.TLabel").pack(side="left")
@@ -1820,10 +2144,7 @@ class AlertGui:
             )
             return
 
-        if category in ("EMERGENCY", "SIMULACRO"):
-            self._show_panic_confirmation_modal(category, default_title, default_msg)
-        else:
-            self._execute_panic_dispatch(category, default_title, default_msg)
+        self._show_panic_confirmation_modal(category, default_title, default_msg)
 
     def _show_panic_confirmation_modal(self, category: str, default_title: str, default_msg: str) -> None:
         modal = tk.Toplevel(self.root)
@@ -1863,50 +2184,42 @@ class AlertGui:
             style="PageMuted.TLabel",
             wraplength=440,
             justify="left"
-        ).pack(anchor="w", pady=(0, 15))
+        ).pack(anchor="w", pady=(0, 10))
 
-        count_var = tk.IntVar(value=3)
-        lbl_timer = ttk.Label(
+        ttk.Label(
             frame,
-            text="DISPARO AUTOMÁTICO EN 3 SEGUNDOS...",
+            text="⚠️ ATENCIÓN: El disparo afectará a todos los receptores de la institución.",
             style="PageSection.TLabel",
-            font=("JetBrains Mono", 10, "bold"),
+            font=("JetBrains Mono", 9, "bold"),
             foreground=accent_color
-        )
-        lbl_timer.pack(anchor="center", pady=(0, 15))
+        ).pack(anchor="center", pady=(0, 15))
 
-        cancelled = [False]
-
-        def cancel_panic():
-            cancelled[0] = True
+        def cancel_panic(_event=None):
             modal.destroy()
 
         def confirm_panic():
-            cancelled[0] = True
             modal.destroy()
             self._execute_panic_dispatch(category, default_title, default_msg)
 
         btn_frame = ttk.Frame(frame, style="Panel.TFrame")
         btn_frame.pack(fill="x")
+        btn_frame.columnconfigure(0, weight=1, uniform="panic_btn")
+        btn_frame.columnconfigure(1, weight=1, uniform="panic_btn")
 
-        btn_cancel = ttk.Button(btn_frame, text="🛑 CANCELAR DISPARO", style="EmergencyActive.TButton", command=cancel_panic)
-        btn_cancel.pack(side="left", fill="x", expand=True, padx=(0, 5))
+        btn_cancel = ttk.Button(btn_frame, text="🛑 CANCELAR DISPARO", style="Ghost.TButton", command=cancel_panic)
+        btn_cancel.grid(row=0, column=0, sticky="ew", padx=(0, 4))
 
-        btn_now = ttk.Button(btn_frame, text="⚡ DISPARAR AHORA", style="OperationalActive.TButton", command=confirm_panic)
-        btn_now.pack(side="right", fill="x", expand=True, padx=(5, 0))
+        dispatch_btn_style = (
+            "EmergencyActive.TButton" if category == "EMERGENCY"
+            else "SimulacroActive.TButton" if category == "SIMULACRO"
+            else "OperationalActive.TButton"
+        )
+        btn_now = ttk.Button(btn_frame, text="⚡ DISPARAR AHORA", style=dispatch_btn_style, command=confirm_panic)
+        btn_now.grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
-        def update_timer():
-            if cancelled[0]:
-                return
-            c = count_var.get()
-            if c <= 1:
-                confirm_panic()
-            else:
-                count_var.set(c - 1)
-                lbl_timer.config(text=f"DISPARO AUTOMÁTICO EN {c - 1} SEGUNDOS...")
-                modal.after(1000, update_timer)
-
-        modal.after(1000, update_timer)
+        # Cerrojo de Seguridad: El botón Cancelar tiene el foco por defecto
+        btn_cancel.focus_set()
+        modal.bind("<Escape>", cancel_panic)
 
     def _execute_panic_dispatch(self, category: str, default_title: str, default_msg: str) -> None:
         if category == "EMERGENCY":
@@ -2014,7 +2327,7 @@ class AlertGui:
     </div>
     <div class="meta">
         <strong>Fecha de Consulta:</strong> {date_val} &nbsp;|&nbsp;
-        <strong>Generado el:</strong> {datetime.now().strftime("%Y-%m-%d %H:%M:%S")} &nbsp;|&nbsp;
+        <strong>Generado el:</strong> {datetime.now().strftime("%d/%m/%Y %H:%M:%S")} &nbsp;|&nbsp;
         <strong>Total de Registros:</strong> {len(events)}
     </div>
     <h3>1. Línea de Tiempo Cronológica de Eventos (Timeline Forense)</h3>
@@ -2140,12 +2453,21 @@ class AlertGui:
 
     def _step_audit_date(self, delta_days: int) -> None:
         try:
-            curr = datetime.strptime(self.audit_date_var.get().strip(), "%Y-%m-%d")
+            curr = parse_flexible_date(self.audit_date_var.get().strip())
         except ValueError:
             curr = datetime.now()
         new_dt = curr + timedelta(days=delta_days)
-        self.audit_date_var.set(new_dt.strftime("%Y-%m-%d"))
+        self.audit_date_var.set(new_dt.strftime("%d/%m/%Y"))
         self._refresh_forensic_data()
+
+    def _step_schedule_date(self, delta_days: int) -> None:
+        try:
+            curr = parse_flexible_date(self.schedule_date_var.get().strip())
+        except ValueError:
+            curr = datetime.now()
+        new_dt = curr + timedelta(days=delta_days)
+        self.schedule_date_var.set(new_dt.strftime("%d/%m/%Y"))
+        self._update_schedule_summary()
 
     def _build_maps_view(self, frame: ttk.Frame) -> None:
         self._build_page_heading(
@@ -2352,22 +2674,52 @@ class AlertGui:
             if delta:
                 tree.yview_scroll(delta, "units")
 
-    def _on_mousewheel(self, event: tk.Event) -> None:
+    def _on_mousewheel(self, event: tk.Event) -> str | None:
         canvas = getattr(self, "_scroll_canvas", None)
         if canvas is None:
-            return
+            return None
+
+        # Si todo el contenido del canvas cabe holgadamente en pantalla, fijar en top y no hacer scroll
+        try:
+            canvas.update_idletasks()
+            c_h = canvas.winfo_height()
+            bbox = canvas.bbox("all")
+            if bbox:
+                content_h = bbox[3] - bbox[1]
+                if content_h <= c_h:
+                    canvas.yview_moveto(0)
+                    return "break"
+        except Exception:
+            pass
+
         target = self._widget_under_pointer(event)
-        for schedule_tree in getattr(self, "_schedule_trees", []):
-            if target and self._is_descendant(target, schedule_tree):
-                self._scroll_treeview(schedule_tree, event)
-                return "break"
-        for schedule_tree, schedule_scrollbar in zip(
-            getattr(self, "_schedule_trees", []),
-            getattr(self, "_schedule_scrollbars", []),
-        ):
-            if target and self._is_descendant(target, schedule_scrollbar):
-                self._scroll_treeview(schedule_tree, event)
-                return "break"
+        if target:
+            for schedule_tree in getattr(self, "_schedule_trees", []):
+                if self._is_descendant(target, schedule_tree):
+                    self._scroll_treeview(schedule_tree, event)
+                    return "break"
+            for schedule_tree, schedule_scrollbar in zip(
+                getattr(self, "_schedule_trees", []),
+                getattr(self, "_schedule_scrollbars", []),
+            ):
+                if self._is_descendant(target, schedule_scrollbar):
+                    self._scroll_treeview(schedule_tree, event)
+                    return "break"
+
+            # Prevenir que la ventana haga scroll si el puntero está sobre Combobox, Spinbox, Listbox o Steppers
+            current = target
+            while current is not None:
+                if getattr(current, "_is_stepper", False):
+                    return "break"
+                c_class = ""
+                try:
+                    c_class = current.winfo_class().lower()
+                except Exception:
+                    pass
+                if "combobox" in c_class or "spinbox" in c_class or "listbox" in c_class:
+                    return "break"
+                current = getattr(current, "master", None)
+
         if getattr(event, "num", None) == 4:
             canvas.yview_scroll(-1, "units")
         elif getattr(event, "num", None) == 5:
@@ -2376,6 +2728,7 @@ class AlertGui:
             delta = int(-1 * (event.delta / 120)) if event.delta else 0
             if delta:
                 canvas.yview_scroll(delta, "units")
+        return None
 
     def _on_global_mouse_press(self, _event: tk.Event) -> None:
         self._mouse_down = True
@@ -2407,10 +2760,10 @@ class AlertGui:
 
         cat_header = ttk.Frame(cat_card, style="Card.TFrame")
         cat_header.pack(fill="x")
-        ttk.Label(cat_header, text="⚡ Categoría de Alerta", style="Section.TLabel").pack(side="left")
+        ttk.Label(cat_header, text="✦ Categoría de Alerta", style="Section.TLabel").pack(side="left")
         ttk.Button(
             cat_header,
-            text="ℹ️",
+            text="ℹ",
             width=3,
             style="Ghost.TButton",
             command=self._show_category_info,
@@ -2450,18 +2803,21 @@ class AlertGui:
         self._category_buttons["EMERGENCY"].grid(row=0, column=1, sticky="ew", padx=(3, 3))
         self._category_buttons["SIMULACRO"].grid(row=0, column=2, sticky="ew", padx=(3, 0))
 
-        # --- 2. MENSAJES RÁPIDOS PREDEFINIDOS (FILA ANCHA COMPLETA DEBAJO DE CATEGORÍA) ---
-        qm_card = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        qm_card.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        # --- 2. HERRAMIENTAS DE REDACCIÓN (MENSAJES PREDEFINIDOS Y BORRADORES EN 2 COLUMNAS RESPONSIVAS) ---
+        tools_grid = ttk.Frame(frame, style="Main.TFrame")
+        tools_grid.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+
+        # CARD A: MENSAJES RÁPIDOS PREDEFINIDOS
+        qm_card = ttk.Frame(tools_grid, padding=12, style="Card.TFrame")
         qm_card.columnconfigure(0, weight=1)
 
         qm_hdr = ttk.Frame(qm_card, style="Card.TFrame")
         qm_hdr.pack(fill="x", pady=(0, 6))
-        ttk.Label(qm_hdr, text="⚡ Mensajes Rápidos Predefinidos", style="Section.TLabel").pack(side="left")
+        ttk.Label(qm_hdr, text="★ Mensajes Predefinidos", style="Section.TLabel").pack(side="left")
 
         ttk.Checkbutton(
             qm_hdr,
-            text="🧪 Modo Pruebas (Sandbox)",
+            text="Modo Pruebas",
             variable=self.show_test_messages_var,
             command=self._refresh_quick_messages_combo,
         ).pack(side="right")
@@ -2476,44 +2832,32 @@ class AlertGui:
             textvariable=self.quick_message_var,
             state="readonly",
         )
-        self.quick_message_combo.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.quick_message_combo.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.quick_message_combo.bind("<<ComboboxSelected>>", lambda _e: self._apply_quick_message())
 
-        ttk.Button(qm_controls, text="Predeterminado", style="Ghost.TButton", command=self._set_quick_message_as_default).grid(
-            row=0, column=1, padx=3
-        )
-        ttk.Button(qm_controls, text="⚙️ Plantillas", style="Ghost.TButton", command=self._open_quick_messages_manager).grid(
-            row=0, column=2, padx=(3, 0)
+        ttk.Button(qm_controls, text="⚙ Plantillas", style="Ghost.TButton", command=self._open_quick_messages_manager).grid(
+            row=0, column=1, padx=(4, 0)
         )
 
-        # --- 3. BARRA DE AUDIENCIA & BORRADORES POR TÓPICO ---
-        draft_card = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        draft_card.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        # CARD B: AUDIENCIA & BORRADOR POR TÓPICO
+        draft_card = ttk.Frame(tools_grid, padding=12, style="Card.TFrame")
         draft_card.columnconfigure(0, weight=1)
 
         draft_bar_top = ttk.Frame(draft_card, style="Card.TFrame")
         draft_bar_top.pack(fill="x", pady=(0, 6))
 
-        lbl_draft_title = ttk.Label(draft_bar_top, text="🎯 Audiencia & Borrador por Tópico", style="Section.TLabel")
-        lbl_draft_title.pack(side="left")
-
-        self._draft_status_lbl = ttk.Label(
-            draft_bar_top,
-            text="Borrador activo: 🌐 Todos (Toda la comunidad)",
-            style="Muted.TLabel",
-            font=self.fonts["small_bold"],
-        )
-        self._draft_status_lbl.pack(side="right")
+        lbl_draft_title = ttk.Label(draft_bar_top, text="✦ Borrador por Tópico", style="Section.TLabel")
+        lbl_draft_title.pack(anchor="w")
 
         draft_btns_frame = ttk.Frame(draft_card, style="Card.TFrame")
         draft_btns_frame.pack(fill="x")
 
         self._gui_draft_buttons = {}
         draft_roles = [
-            ("todos", "🌐 Todos"),
-            ("estudiante", "🎓 Estudiantes"),
-            ("personal", "🏫 Personal"),
-            ("familiar", "👨‍👩‍👧 Familias"),
+            ("todos", "👥 Todos"),
+            ("estudiante", "👤 Estudiantes"),
+            ("personal", "🏢 Personal"),
+            ("familiar", "👥 Familias"),
         ]
 
         for index, (r_key, r_label) in enumerate(draft_roles):
@@ -2527,17 +2871,23 @@ class AlertGui:
             draft_btns_frame.columnconfigure(index, weight=1)
             self._gui_draft_buttons[r_key] = btn
 
+        self._draft_status_lbl = ttk.Label(
+            draft_card,
+            text="Borrador activo: 👥 Todos (Toda la comunidad)",
+            style="Muted.TLabel",
+            font=self.fonts["small"],
+        )
+        self._draft_status_lbl.pack(anchor="w", pady=(6, 0))
+
         self._active_gui_draft_role = "todos"
         self._update_gui_draft_buttons()
 
         def _reflow_draft_buttons(event: tk.Event) -> None:
             width = event.width
-            if width < 320:
+            if width < 300:
                 cols = 1
-            elif width < 480:
-                cols = 2
             else:
-                cols = 4
+                cols = 2
 
             for i in range(4):
                 draft_btns_frame.columnconfigure(i, weight=1 if i < cols else 0)
@@ -2550,69 +2900,60 @@ class AlertGui:
 
         draft_card.bind("<Configure>", _reflow_draft_buttons)
 
-        # --- 4. EDITOR PRINCIPAL DE ALERTA (UNIFICADO) ---
+        def _reflow_tools_grid(event: tk.Event) -> None:
+            width = event.width
+            if width < 540:
+                tools_grid.columnconfigure(0, weight=1, uniform="")
+                tools_grid.columnconfigure(1, weight=0, uniform="")
+                qm_card.grid_configure(row=0, column=0, columnspan=2, sticky="ew", padx=0, pady=(0, 8))
+                draft_card.grid_configure(row=1, column=0, columnspan=2, sticky="ew", padx=0, pady=0)
+            else:
+                tools_grid.columnconfigure(0, weight=1, uniform="tools_cols")
+                tools_grid.columnconfigure(1, weight=1, uniform="tools_cols")
+                qm_card.grid_configure(row=0, column=0, columnspan=1, sticky="nsew", padx=(0, 4), pady=0)
+                draft_card.grid_configure(row=0, column=1, columnspan=1, sticky="nsew", padx=(4, 0), pady=0)
+
+        tools_grid.bind("<Configure>", _reflow_tools_grid)
+
+        # --- 3. EDITOR PRINCIPAL DE ALERTA (UNIFICADO) ---
         editor_card = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        editor_card.grid(row=5, column=0, columnspan=3, sticky="nsew", pady=(0, 10))
+        editor_card.grid(row=4, column=0, columnspan=3, sticky="nsew", pady=(0, 10))
         editor_card.columnconfigure(0, weight=1)
         editor_card.rowconfigure(4, weight=1)
 
-        # Header del Editor con Toolbar de Acciones Apiladas en 2 Filas
+        # Header del Editor con Toolbar de Acciones Simétricas y Responsivas
         editor_hdr = ttk.Frame(editor_card, style="Card.TFrame")
         editor_hdr.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        editor_hdr.columnconfigure(0, weight=1)
 
-        ttk.Label(editor_hdr, text="✏️ Redacción del Mensaje", style="Section.TLabel").pack(side="left", anchor="n", pady=4)
+        editor_title_bar = ttk.Frame(editor_hdr, style="Card.TFrame")
+        editor_title_bar.pack(fill="x", pady=(0, 6))
 
-        # Lado Derecho: Bloque de Acciones Apiladas (2 Filas)
-        editor_actions_frame = ttk.Frame(editor_hdr, style="Card.TFrame")
-        editor_actions_frame.pack(side="right")
+        ttk.Label(editor_title_bar, text="📄 Redacción del Mensaje", style="Section.TLabel").pack(side="left")
 
-        # Fila 1 de Acciones (Plantilla & Borrador)
-        actions_row1 = ttk.Frame(editor_actions_frame, style="Card.TFrame")
-        actions_row1.pack(anchor="e", pady=(0, 4))
+        # Grilla de Acciones del Editor con Ancho Uniforme
+        editor_actions_grid = ttk.Frame(editor_hdr, style="Card.TFrame")
+        editor_actions_grid.pack(fill="x")
+        editor_actions_grid.columnconfigure(0, weight=1)
+        editor_actions_grid.columnconfigure(1, weight=1)
 
         btn_save_tpl = ttk.Button(
-            actions_row1,
-            text="⭐ Guardar Plantilla",
+            editor_actions_grid,
+            text="★ Guardar como Plantilla",
             style="Ghost.TButton",
             command=self._save_current_draft_as_quick_message,
         )
-        btn_save_tpl.pack(side="left", padx=(0, 4))
-
-        btn_clear_drf = ttk.Button(
-            actions_row1,
-            text="🗑️ Vaciar Borrador Tópico",
-            style="Ghost.TButton",
-            command=self._clear_gui_draft,
-        )
-        btn_clear_drf.pack(side="left")
-
-        # Fila 2 de Acciones (Limpiezas específicas)
-        actions_row2 = ttk.Frame(editor_actions_frame, style="Card.TFrame")
-        actions_row2.pack(anchor="e")
-
-        btn_clear_title = ttk.Button(
-            actions_row2,
-            text="❌ Limpiar Título",
-            style="Ghost.TButton",
-            command=self._clear_title_input,
-        )
-        btn_clear_title.pack(side="left", padx=(0, 4))
-
-        btn_clear_msg = ttk.Button(
-            actions_row2,
-            text="❌ Limpiar Mensaje",
-            style="Ghost.TButton",
-            command=self._clear_message_input,
-        )
-        btn_clear_msg.pack(side="left", padx=(0, 4))
+        btn_save_tpl.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self._tooltip_manager.bind(btn_save_tpl, "Guarda el título y mensaje actual en la lista de plantillas predefinidas")
 
         btn_clear_all = ttk.Button(
-            actions_row2,
-            text="🧹 Limpiar Todo",
+            editor_actions_grid,
+            text="🧹 Limpiar Campos",
             style="Ghost.TButton",
             command=self._clear_all_editor_inputs,
         )
-        btn_clear_all.pack(side="left")
+        btn_clear_all.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self._tooltip_manager.bind(btn_clear_all, "Vacía el título y cuerpo del mensaje del editor actual")
 
         # Título de la Alerta
         title_header = ttk.Frame(editor_card, style="Card.TFrame")
@@ -2661,59 +3002,10 @@ class AlertGui:
         self.message_text.bind("<<Modified>>", self._on_message_change)
 
         self._limit_hint_label = ttk.Label(editor_card, text="", style="Muted.TLabel")
-        self._limit_hint_label.grid(row=6, column=0, sticky="w")
-
-        # --- 5. TARJETA DE VISTA PREVIA EN VIVO (CELULAR ANDROID) ---
-        preview_card = ttk.Frame(frame, padding=10, style="Card.TFrame")
-        preview_card.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        preview_card.columnconfigure(0, weight=1)
-
-        prev_hdr = ttk.Frame(preview_card, style="Card.TFrame")
-        prev_hdr.pack(fill="x")
-        ttk.Label(prev_hdr, text="📱 VISTA PREVIA EN CELULAR ANDROID", style="Muted.TLabel", font=("JetBrains Mono", 8, "bold")).pack(side="left")
-
-        self.preview_body_lbl = ttk.Label(
-            preview_card,
-            text="🚨 Título de la Alerta\nCuerpo de la notificación de ejemplo...",
-            style="Muted.TLabel",
-            wraplength=420,
-            justify="left",
-            font=("Segoe UI", 9, "italic")
-        )
-        self.preview_body_lbl.pack(anchor="w", pady=(4, 0))
-
-        # --- 6. OPCIONES AVANZADAS (COLLAPSIBLE / OCULTO POR DEFECTO) ---
-        adv_card = ttk.Frame(frame, style="Card.TFrame", padding=8)
-        adv_card.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(0, 0))
-
-        self._adv_open_var = tk.BooleanVar(value=False)
-
-        adv_header = ttk.Frame(adv_card, style="Card.TFrame")
-        adv_header.pack(fill="x")
-
-        adv_body = ttk.Frame(adv_card, style="Card.TFrame")
-
-        def _toggle_adv():
-            if self._adv_open_var.get():
-                adv_body.pack(fill="x", pady=(6, 0))
-            else:
-                adv_body.pack_forget()
-
-        adv_chk = ttk.Checkbutton(
-            adv_header,
-            text="⚙️ Parámetros Avanzados (Event ID)",
-            variable=self._adv_open_var,
-            command=_toggle_adv,
-        )
-        adv_chk.pack(side="left")
-
-        ttk.Label(adv_body, text="Event ID:").pack(side="left")
-        event_entry = ttk.Entry(adv_body, textvariable=self.event_id_var, width=28)
-        event_entry.pack(side="left", padx=(6, 6))
-        ttk.Button(adv_body, text="Generar", style="Ghost.TButton", command=self._generate_event_id).pack(side="left")
+        self._limit_hint_label.grid_remove()
 
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(5, weight=1)
+        frame.rowconfigure(4, weight=1)
 
         self.title_var.trace_add("write", self._on_title_change)
         self.event_id_var.trace_add("write", self._on_event_id_change)
@@ -2739,9 +3031,31 @@ class AlertGui:
         channel_controls.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 10))
         self._build_channel_controls(channel_controls)
 
-        # CARDS DE DETALLES POR ROL (ENVÍOS RÁPIDOS 1 A 1)
-        cards = ttk.Frame(frame, style="Card.TFrame")
-        cards.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        # UNIFICACIÓN: TARJETA ÚNICA INTEGRADA DE DESTINATARIOS
+        target_card = ttk.Frame(frame, padding=10, style="Card.TFrame")
+        target_card.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+
+        ts_hdr = ttk.Frame(target_card, style="Card.TFrame")
+        ts_hdr.pack(fill="x", pady=(0, 6))
+        ttk.Label(ts_hdr, text="✦ Destinatarios de la Alerta", style="Section.TLabel").pack(side="left")
+
+        def _sel_all_targets():
+            self.target_personal_var.set(True)
+            self.target_estudiantes_var.set(True)
+            self.target_familiar_var.set(True)
+            self._update_smart_send_button()
+
+        def _sel_none_targets():
+            self.target_personal_var.set(False)
+            self.target_estudiantes_var.set(False)
+            self.target_familiar_var.set(False)
+            self._update_smart_send_button()
+
+        ttk.Button(ts_hdr, text="Limpiar", style="Ghost.TButton", command=_sel_none_targets).pack(side="right", padx=(2, 0))
+        ttk.Button(ts_hdr, text="Todos", style="Ghost.TButton", command=_sel_all_targets).pack(side="right")
+
+        cards = ttk.Frame(target_card, style="Card.TFrame")
+        cards.pack(fill="x", pady=(4, 2))
         for col in range(3):
             cards.columnconfigure(col, weight=1, uniform="roles")
 
@@ -2754,7 +3068,7 @@ class AlertGui:
                 "card_style": "PersonalCard.TFrame",
                 "header_style": "PersonalHeader.TLabel",
                 "body_style": "PersonalBody.TLabel",
-                "button_style": "Personal.TButton",
+                "button_style": "PersonalSelected.TButton",
             },
             {
                 "key": "estudiantes",
@@ -2764,7 +3078,7 @@ class AlertGui:
                 "card_style": "EstudianteCard.TFrame",
                 "header_style": "EstudianteHeader.TLabel",
                 "body_style": "EstudianteBody.TLabel",
-                "button_style": "Estudiante.TButton",
+                "button_style": "EstudianteSelected.TButton",
             },
             {
                 "key": "familiar",
@@ -2774,7 +3088,7 @@ class AlertGui:
                 "card_style": "FamiliarCard.TFrame",
                 "header_style": "FamiliarHeader.TLabel",
                 "body_style": "FamiliarBody.TLabel",
-                "button_style": "Familiar.TButton",
+                "button_style": "FamiliarSelected.TButton",
             },
         ]
 
@@ -2801,92 +3115,10 @@ class AlertGui:
 
         cards.bind("<Configure>", _reflow_target_cards)
 
-        # --- SELECCIÓN MULTI-ROL DE DESTINATARIOS PARA BOTÓN PRINCIPAL ---
-        target_select_card = ttk.Frame(frame, padding=10, style="Card.TFrame")
-        target_select_card.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-
-        ts_hdr = ttk.Frame(target_select_card)
-        ts_hdr.pack(fill="x", pady=(0, 4))
-        ttk.Label(ts_hdr, text="Selección de Destinatarios para Botón Principal", style="Section.TLabel").pack(side="left")
-
-        def _sel_all_targets():
-            self.target_personal_var.set(True)
-            self.target_estudiantes_var.set(True)
-            self.target_familiar_var.set(True)
-            self._update_smart_send_button()
-
-        def _sel_none_targets():
-            self.target_personal_var.set(False)
-            self.target_estudiantes_var.set(False)
-            self.target_familiar_var.set(False)
-            self._update_smart_send_button()
-
-        ttk.Button(ts_hdr, text="Limpiar", style="Ghost.TButton", command=_sel_none_targets).pack(side="right", padx=(2, 0))
-        ttk.Button(ts_hdr, text="Todos", style="Ghost.TButton", command=_sel_all_targets).pack(side="right")
-
-        chk_box = ttk.Frame(target_select_card)
-        chk_box.pack(fill="x", pady=(2, 2))
-        chk_box.columnconfigure(0, weight=1)
-        chk_box.columnconfigure(1, weight=1)
-        chk_box.columnconfigure(2, weight=1)
-
-        def _toggle_target(role_key: str) -> None:
-            if role_key == "personal":
-                self.target_personal_var.set(not self.target_personal_var.get())
-            elif role_key == "estudiantes":
-                self.target_estudiantes_var.set(not self.target_estudiantes_var.get())
-            elif role_key == "familiar":
-                self.target_familiar_var.set(not self.target_familiar_var.get())
-            self._update_smart_send_button()
-
-        self._target_toggle_buttons = {}
-
-        btn_personal = ttk.Button(
-            chk_box,
-            text="  Personal",
-            command=lambda: _toggle_target("personal"),
-        )
-        btn_personal.grid(row=0, column=0, sticky="ew", padx=3)
-        self._target_toggle_buttons["personal"] = btn_personal
-
-        btn_estudiantes = ttk.Button(
-            chk_box,
-            text="  Estudiantes",
-            command=lambda: _toggle_target("estudiantes"),
-        )
-        btn_estudiantes.grid(row=0, column=1, sticky="ew", padx=3)
-        self._target_toggle_buttons["estudiantes"] = btn_estudiantes
-
-        btn_familiar = ttk.Button(
-            chk_box,
-            text="  Familia",
-            command=lambda: _toggle_target("familiar"),
-        )
-        btn_familiar.grid(row=0, column=2, sticky="ew", padx=3)
-        self._target_toggle_buttons["familiar"] = btn_familiar
-
-        def _reflow_target_toggles(event: tk.Event) -> None:
-            compact = event.width < 480
-            for col in range(3):
-                chk_box.columnconfigure(
-                    col,
-                    weight=1 if (compact and col == 0) or not compact else 0,
-                    uniform="" if compact else "target_roles",
-                )
-            for index, button in enumerate(self._target_toggle_buttons.values()):
-                button.grid_configure(
-                    row=index if compact else 0,
-                    column=0 if compact else index,
-                    padx=0 if compact else 3,
-                    pady=(0, 4) if compact and index < 2 else 0,
-                )
-
-        chk_box.bind("<Configure>", _reflow_target_toggles)
-
         if include_schedule_controls:
             self.schedule_controls_frame = ttk.Frame(frame, padding=10, style="Card.TFrame")
             self.schedule_controls_frame.grid(
-                row=5, column=0, columnspan=3, sticky="ew", pady=(8, 0)
+                row=4, column=0, columnspan=3, sticky="ew", pady=(8, 0)
             )
             self._build_schedule_controls(self.schedule_controls_frame)
 
@@ -2898,7 +3130,7 @@ class AlertGui:
             command=self._submit_current_alert,
         )
         self.smart_send_button.grid(
-            row=6, column=0, columnspan=3, sticky="ew", pady=(10, 8)
+            row=5, column=0, columnspan=3, sticky="ew", pady=(10, 8)
         )
         self._register_action_button(self.smart_send_button)
 
@@ -2909,7 +3141,7 @@ class AlertGui:
             command=self._guard_action(self._send_global_all_clear),
         )
         self.clear_crisis_button.grid(
-            row=7, column=0, columnspan=3, sticky="ew", pady=(4, 0)
+            row=6, column=0, columnspan=3, sticky="ew", pady=(4, 0)
         )
         self._register_action_button(self.clear_crisis_button)
 
@@ -3018,24 +3250,119 @@ class AlertGui:
         fields.columnconfigure(0, weight=1)
         fields.columnconfigure(1, weight=1)
 
+        # Cargar fecha/hora por defecto en formato argentino si está vacía
+        if not self.schedule_date_var.get():
+            self._set_schedule_in(5)
+
+        # Box 1: Fecha (DD/MM/AAAA)
         date_box = ttk.Frame(fields, padding=8, style="Inset.TFrame")
         date_box.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        ttk.Label(date_box, text="Fecha", style="Inset.TLabel").pack(anchor="w")
-        ttk.Entry(date_box, textvariable=self.schedule_date_var, width=14).pack(fill="x", pady=(4, 0))
-        ttk.Label(date_box, text="Formato: AAAA-MM-DD", style="InsetMuted.TLabel").pack(
-            anchor="w", pady=(4, 0)
-        )
 
+        date_hdr = ttk.Frame(date_box, style="Inset.TFrame")
+        date_hdr.pack(fill="x")
+        ttk.Label(date_hdr, text="Fecha (DD/MM/AAAA)", style="Inset.TLabel").pack(side="left")
+
+        btn_pick_date = ttk.Button(
+            date_hdr,
+            text="📅 Calendario y Hora",
+            style="Ghost.TButton",
+            command=self._open_date_picker_dialog,
+        )
+        btn_pick_date.pack(side="right")
+        self._tooltip_manager.bind(btn_pick_date, "Abre el selector visual 2-en-1 para elegir fecha y hora exactas")
+
+        entry_date = ttk.Entry(date_box, textvariable=self.schedule_date_var, width=14)
+        entry_date.pack(fill="x", pady=(4, 2))
+        entry_date.bind("<KeyRelease>", self._update_schedule_summary)
+        self._bind_mousewheel_date_stepper(entry_date, self._step_schedule_date)
+
+        # Box 2: Hora (HH:MM 24h)
         time_box = ttk.Frame(fields, padding=8, style="Inset.TFrame")
         time_box.grid(row=0, column=1, sticky="ew", padx=(6, 0))
-        ttk.Label(time_box, text="Hora", style="Inset.TLabel").pack(anchor="w")
-        ttk.Entry(time_box, textvariable=self.schedule_time_var, width=10).pack(fill="x", pady=(4, 0))
-        ttk.Label(time_box, text="Formato: HH:MM (24h)", style="InsetMuted.TLabel").pack(
-            anchor="w", pady=(4, 0)
-        )
+
+        time_hdr = ttk.Frame(time_box, style="Inset.TFrame")
+        time_hdr.pack(fill="x")
+        ttk.Label(time_hdr, text="Hora de Ejecución (24h)", style="Inset.TLabel").pack(side="left")
+
+        time_combo_frame = ttk.Frame(time_box, style="Inset.TFrame")
+        time_combo_frame.pack(fill="x", pady=(4, 2))
+
+        hh_values = [f"{h:02d}" for h in range(24)]
+        mm_values = [f"{m:02d}" for m in range(0, 60, 5)]
+
+        hh_combo = ttk.Combobox(time_combo_frame, values=hh_values, width=4, state="readonly")
+        hh_combo.set("12")
+        hh_combo.pack(side="left")
+
+        ttk.Label(time_combo_frame, text=":", style="Section.TLabel").pack(side="left", padx=2)
+
+        mm_combo = ttk.Combobox(time_combo_frame, values=mm_values, width=4, state="readonly")
+        mm_combo.set("00")
+        mm_combo.pack(side="left")
+
+        def _sync_time_combos_from_var() -> None:
+            raw_t = self.schedule_time_var.get().strip()
+            if ":" in raw_t:
+                parts = raw_t.split(":")
+                if len(parts) == 2 and parts[0] in hh_values and parts[1] in mm_values:
+                    hh_combo.set(parts[0])
+                    mm_combo.set(parts[1])
+
+        def _on_time_combos_changed(_event=None) -> None:
+            self.schedule_time_var.set(f"{hh_combo.get()}:{mm_combo.get()}")
+            self._update_schedule_summary()
+
+        def _step_time_combo(combo: ttk.Combobox, event: tk.Event, values: list[str]) -> str:
+            if not values:
+                return "break"
+            curr = combo.get()
+            try:
+                idx = values.index(curr)
+            except ValueError:
+                idx = 0
+            num = getattr(event, "num", None)
+            delta = getattr(event, "delta", 0)
+            if num == 4 or delta > 0:
+                idx = (idx - 1) % len(values)
+            elif num == 5 or delta < 0:
+                idx = (idx + 1) % len(values)
+            combo.set(values[idx])
+            _on_time_combos_changed()
+            return "break"
+
+        hh_combo.bind("<<ComboboxSelected>>", _on_time_combos_changed)
+        mm_combo.bind("<<ComboboxSelected>>", _on_time_combos_changed)
+
+        hh_combo.bind("<Key>", lambda _e: "break")
+        mm_combo.bind("<Key>", lambda _e: "break")
+
+        hh_combo.bind("<MouseWheel>", lambda e: _step_time_combo(hh_combo, e, hh_values))
+        hh_combo.bind("<Button-4>", lambda e: _step_time_combo(hh_combo, e, hh_values))
+        hh_combo.bind("<Button-5>", lambda e: _step_time_combo(hh_combo, e, hh_values))
+
+        mm_combo.bind("<MouseWheel>", lambda e: _step_time_combo(mm_combo, e, mm_values))
+        mm_combo.bind("<Button-4>", lambda e: _step_time_combo(mm_combo, e, mm_values))
+        mm_combo.bind("<Button-5>", lambda e: _step_time_combo(mm_combo, e, mm_values))
+
+        self._tooltip_manager.bind(hh_combo, "Selecciona o gira la rueda del ratón para cambiar la hora de 00 a 23 hs")
+        self._tooltip_manager.bind(mm_combo, "Selecciona o gira la rueda del ratón para cambiar los minutos en pasos de 5 min")
+
+        # Fila Única de Presets Rápidos de 1-Toque (Relativos y Fijos)
+        presets_panel = ttk.Frame(frame, style="Card.TFrame")
+        presets_panel.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(0, 6))
+        for col in range(7):
+            presets_panel.columnconfigure(col, weight=1, uniform="sched_pre")
+
+        ttk.Button(presets_panel, text="⚡ +5m", style="Ghost.TButton", command=lambda: [self._set_schedule_in(5), _sync_time_combos_from_var()]).grid(row=0, column=0, sticky="ew", padx=1)
+        ttk.Button(presets_panel, text="⚡ +15m", style="Ghost.TButton", command=lambda: [self._set_schedule_in(15), _sync_time_combos_from_var()]).grid(row=0, column=1, sticky="ew", padx=1)
+        ttk.Button(presets_panel, text="⚡ +30m", style="Ghost.TButton", command=lambda: [self._set_schedule_in(30), _sync_time_combos_from_var()]).grid(row=0, column=2, sticky="ew", padx=1)
+        ttk.Button(presets_panel, text="⚡ +1h", style="Ghost.TButton", command=lambda: [self._set_schedule_in(60), _sync_time_combos_from_var()]).grid(row=0, column=3, sticky="ew", padx=1)
+        ttk.Button(presets_panel, text="⏰ Hoy 12:00", style="Ghost.TButton", command=lambda: [self._set_schedule_date_preset(0), self._set_schedule_time_preset(12, 0), _sync_time_combos_from_var()]).grid(row=0, column=4, sticky="ew", padx=1)
+        ttk.Button(presets_panel, text="📅 Mañana 08:00", style="Ghost.TButton", command=lambda: [self._set_schedule_date_preset(1), self._set_schedule_time_preset(8, 0), _sync_time_combos_from_var()]).grid(row=0, column=5, sticky="ew", padx=1)
+        ttk.Button(presets_panel, text="📅 En 7 Días", style="Ghost.TButton", command=lambda: [self._set_schedule_date_preset(7), _sync_time_combos_from_var()]).grid(row=0, column=6, sticky="ew", padx=1)
 
         def _reflow_schedule_fields(event: tk.Event) -> None:
-            compact = event.width < 500
+            compact = event.width < 540
             date_box.grid_configure(row=0, column=0, padx=(0, 6) if not compact else 0, pady=0 if not compact else (0, 6))
             time_box.grid_configure(row=1 if compact else 0, column=0 if compact else 1, padx=(0, 6) if not compact else 0, pady=0)
             fields.columnconfigure(0, weight=1)
@@ -3043,37 +3370,21 @@ class AlertGui:
 
         fields.bind("<Configure>", _reflow_schedule_fields)
 
-        quick = ttk.Frame(frame, padding=8, style="Card.TFrame")
-        quick.grid(row=3, column=0, columnspan=4, sticky="ew")
-        ttk.Label(quick, text="Atajos", style="Muted.TLabel").pack(side="left")
-        ttk.Button(
-            quick,
-            text="Ahora",
-            style="Ghost.TButton",
-            command=lambda: self._set_schedule_in(0),
-        ).pack(side="left", padx=(8, 6))
-        ttk.Button(
-            quick,
-            text="+5m",
-            style="Ghost.TButton",
-            command=lambda: self._set_schedule_in(5),
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(
-            quick,
-            text="+15m",
-            style="Ghost.TButton",
-            command=lambda: self._set_schedule_in(15),
-        ).pack(side="left", padx=(0, 6))
-        ttk.Button(
-            quick,
-            text="+30m",
-            style="Ghost.TButton",
-            command=lambda: self._set_schedule_in(30),
-        ).pack(side="left")
+        # Banner de Resumen Legible en Tiempo Real
+        self._schedule_summary_label = ttk.Label(
+            frame,
+            textvariable=self.schedule_summary_var,
+            style="Muted.TLabel",
+            font=self.fonts["small_bold"],
+            foreground=self.colors.get("accent_glow", "#60A5FA"),
+        )
+        self._schedule_summary_label.grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 6))
+
+        self._update_schedule_summary()
 
         # --- SELECCIÓN DE VÍA DE EJECUCIÓN (LOCAL VS NUBE) ---
         dispatch_header = ttk.Frame(frame, style="Card.TFrame")
-        dispatch_header.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(12, 6))
+        dispatch_header.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(12, 6))
 
         ttk.Label(dispatch_header, text="🌐 Motor de Ejecución (¿Dónde se despachará?)", style="Section.TLabel").pack(anchor="w")
         ttk.Label(
@@ -3083,7 +3394,7 @@ class AlertGui:
         ).pack(anchor="w", pady=(2, 0))
 
         dispatch_cards_frame = ttk.Frame(frame, style="Card.TFrame")
-        dispatch_cards_frame.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(0, 4))
+        dispatch_cards_frame.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(0, 4))
         dispatch_cards_frame.columnconfigure(0, weight=1)
         dispatch_cards_frame.columnconfigure(1, weight=1)
 
@@ -3200,19 +3511,30 @@ class AlertGui:
         frame.columnconfigure(0, weight=1)
 
     def _build_target_card(self, frame: ttk.Frame, column: int, role: dict) -> None:
-        card = ttk.Frame(frame, padding=10, style=role["card_style"])
+        card = ttk.Frame(frame, padding=12, style=role["card_style"])
         card.grid(row=0, column=column, sticky="nsew", padx=4)
 
         header = ttk.Label(card, text=f"{role['label']}", style=role["header_style"], anchor="center")
         header.pack(fill="x")
 
         status_box = ttk.Frame(card, style=role["card_style"])
-        status_box.pack(fill="x", pady=(6, 4))
+        status_box.pack(fill="x", pady=(8, 6))
 
-        lan_lbl = ttk.Label(status_box, text="Vía LAN: ACTIVA", style=role["body_style"])
-        lan_lbl.pack(anchor="w", pady=(1, 0))
-        fcm_lbl = ttk.Label(status_box, text="Vía FCM: ACTIVA", style=role["body_style"])
-        fcm_lbl.pack(anchor="w", pady=(1, 0))
+        lan_lbl = ttk.Label(
+            status_box,
+            text="🟢 Vía LAN: ACTIVA",
+            style=role["body_style"],
+            font=self.fonts["small_bold"],
+        )
+        lan_lbl.pack(anchor="w", pady=(1, 1))
+
+        fcm_lbl = ttk.Label(
+            status_box,
+            text="🟢 Vía FCM: ACTIVA",
+            style=role["body_style"],
+            font=self.fonts["small_bold"],
+        )
+        fcm_lbl.pack(anchor="w", pady=(1, 1))
 
         if not hasattr(self, "_role_card_status_labels"):
             self._role_card_status_labels = []
@@ -3220,23 +3542,41 @@ class AlertGui:
 
         direct_action_frame = ttk.Frame(card, style=role["card_style"])
         direct_action_frame.pack(fill="x", pady=(6, 0))
-        send_button = ttk.Button(
-            direct_action_frame,
-            text=f"Solo {role['label']}",
-            style=role["button_style"],
-            command=lambda key=role["key"]: self._send_alert_to_role(key),
-        )
-        send_button.pack(fill="x", pady=(0, 2))
-        self._register_action_button(send_button)
 
-        send_hint = ttk.Label(
+        def _toggle_this_role(rk=role["key"]):
+            if rk == "personal":
+                self.target_personal_var.set(not self.target_personal_var.get())
+            elif rk == "estudiantes":
+                self.target_estudiantes_var.set(not self.target_estudiantes_var.get())
+            elif rk == "familiar":
+                self.target_familiar_var.set(not self.target_familiar_var.get())
+            self._update_smart_send_button()
+
+        toggle_button = ttk.Button(
             direct_action_frame,
-            text="(Envío directo exclusivo)",
-            style=role["body_style"],
-            anchor="center",
+            text="+ Agregarlo al envio",
+            style=role["button_style"],
+            command=_toggle_this_role,
         )
-        send_hint.pack(fill="x")
-        self._role_send_controls.append(direct_action_frame)
+        toggle_button.pack(fill="x")
+        self._register_action_button(toggle_button)
+
+        if not hasattr(self, "_target_toggle_buttons"):
+            self._target_toggle_buttons = {}
+        self._target_toggle_buttons[role["key"]] = toggle_button
+
+        if not hasattr(self, "_role_cards_widgets"):
+            self._role_cards_widgets = {}
+        self._role_cards_widgets[role["key"]] = {
+            "card": card,
+            "header": header,
+            "status_box": status_box,
+            "lan_lbl": lan_lbl,
+            "fcm_lbl": fcm_lbl,
+            "action_frame": direct_action_frame,
+            "button": toggle_button,
+            "role": role,
+        }
 
     def _open_calendar_picker(self, target_var: tk.StringVar, on_select=None) -> None:
         """
@@ -3249,10 +3589,7 @@ class AlertGui:
         dialog.transient(self.root)
         dialog.grab_set()
 
-        try:
-            curr_dt = datetime.strptime(target_var.get().strip(), "%Y-%m-%d")
-        except Exception:
-            curr_dt = datetime.now()
+        curr_dt = self._parse_any_date(target_var.get())
 
         view_year = tk.IntVar(value=curr_dt.year)
         view_month = tk.IntVar(value=curr_dt.month)
@@ -3281,20 +3618,23 @@ class AlertGui:
 
             import calendar
             cal = calendar.monthcalendar(y, m)
-            today_str = datetime.now().strftime("%Y-%m-%d")
+            today_ar_str = datetime.now().strftime("%d/%m/%Y")
+            current_var_ar = target_var.get().strip()
+            if "-" in current_var_ar:
+                current_var_ar = self._iso_to_ar_date(current_var_ar)
 
             for r_idx, week in enumerate(cal, start=1):
                 for c_idx, day_num in enumerate(week):
                     if day_num == 0:
                         continue
-                    date_str = f"{y:04d}-{m:02d}-{day_num:02d}"
-                    is_today = (date_str == today_str)
-                    is_selected = (date_str == target_var.get().strip())
+                    date_ar_str = f"{day_num:02d}/{m:02d}/{y:04d}"
+                    is_today = (date_ar_str == today_ar_str)
+                    is_selected = (date_ar_str == current_var_ar)
 
                     btn_style = "Accent.TButton" if is_selected else ("Ghost.TButton" if is_today else "TButton")
 
-                    def _select_day(ds=date_str):
-                        target_var.set(ds)
+                    def _select_day(dar=date_ar_str):
+                        target_var.set(dar)
                         dialog.destroy()
                         if on_select:
                             on_select()
@@ -3333,7 +3673,7 @@ class AlertGui:
         footer.pack(fill="x", side="bottom")
 
         def _select_today():
-            target_var.set(datetime.now().strftime("%Y-%m-%d"))
+            target_var.set(datetime.now().strftime("%d/%m/%Y"))
             dialog.destroy()
             if on_select:
                 on_select()
@@ -3355,17 +3695,24 @@ class AlertGui:
         header.columnconfigure(0, weight=1)
 
         ttk.Label(date_controls, text="Fecha", style="Muted.TLabel").pack(side="left", padx=(0, 4))
-        self.readings_date_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
+        self.readings_date_var = tk.StringVar(value=datetime.now().strftime("%d/%m/%Y"))
         date_entry = ttk.Entry(date_controls, textvariable=self.readings_date_var, width=12)
         date_entry.pack(side="left", padx=(0, 4))
 
-        ttk.Button(date_controls, text="📅", width=3, style="Ghost.TButton", command=lambda: self._open_calendar_picker(self.readings_date_var, on_select=self._refresh_readings_data)).pack(side="left", padx=(0, 6))
+        btn_cal = ttk.Button(date_controls, text="📅", width=3, style="Ghost.TButton", command=lambda: self._open_calendar_picker(self.readings_date_var, on_select=self._refresh_readings_data))
+        btn_cal.pack(side="left", padx=(0, 6))
 
         date_entry.bind("<Return>", lambda _e: self._refresh_readings_data())
         date_entry.bind("<FocusOut>", lambda _e: self._refresh_readings_data())
 
+        self._bind_mousewheel_date_stepper(date_entry, self._step_readings_date)
+        self._bind_mousewheel_date_stepper(date_controls, self._step_readings_date)
+        self._bind_mousewheel_date_stepper(btn_cal, self._step_readings_date)
+        self._tooltip_manager.bind(date_entry, "Desliza la rueda del ratón para avanzar o retroceder de día al instante")
+        self._tooltip_manager.bind(btn_cal, "Seleccionar fecha o deslizar rueda del ratón para cambiar de día")
+
         ttk.Button(date_controls, text="< Ant.", width=6, style="Ghost.TButton", command=lambda: self._step_readings_date(-1)).pack(side="left", padx=(0, 4))
-        ttk.Button(date_controls, text="Hoy", style="Ghost.TButton", command=lambda: [self.readings_date_var.set(datetime.now().strftime("%Y-%m-%d")), self._refresh_readings_data()]).pack(side="left", padx=(0, 4))
+        ttk.Button(date_controls, text="Hoy", style="Ghost.TButton", command=lambda: [self.readings_date_var.set(datetime.now().strftime("%d/%m/%Y")), self._refresh_readings_data()]).pack(side="left", padx=(0, 4))
         ttk.Button(date_controls, text="Sig. >", width=6, style="Ghost.TButton", command=lambda: self._step_readings_date(1)).pack(side="left")
 
         ttk.Button(
@@ -3503,23 +3850,47 @@ class AlertGui:
             title_var = tk.StringVar(value="-")
             body_var = tk.StringVar(value="-")
 
-            ttk.Label(card, text="Título", style=role["body_style"]).grid(row=5, column=0, sticky="w")
-            ttk.Label(
-                card,
-                textvariable=title_var,
-                style=role["body_style"],
-                wraplength=260,
-                justify="left",
-            ).grid(row=6, column=0, columnspan=2, sticky="w")
+            # --- BLOQUE TÍTULO DESTACADO ---
+            title_box = ttk.Frame(card, padding=(8, 6), style="Inset.TFrame")
+            title_box.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 6))
 
-            ttk.Label(card, text="Mensaje", style=role["body_style"]).grid(row=7, column=0, sticky="w", pady=(6, 0))
             ttk.Label(
-                card,
-                textvariable=body_var,
-                style=role["body_style"],
-                wraplength=260,
+                title_box,
+                text="📌 TÍTULO DE LA ALERTA",
+                style="Muted.TLabel",
+                font=self.fonts["small_bold"],
+            ).pack(anchor="w")
+
+            lbl_title_val = ttk.Label(
+                title_box,
+                textvariable=title_var,
+                font=self.fonts["section"],
+                foreground=self.colors["text"],
+                wraplength=350,
                 justify="left",
-            ).grid(row=8, column=0, columnspan=2, sticky="w")
+            )
+            lbl_title_val.pack(fill="x", expand=True, anchor="w", pady=(2, 0))
+
+            # --- BLOQUE CUERPO DEL MENSAJE ---
+            body_box = ttk.Frame(card, padding=(8, 6), style="Inset.TFrame")
+            body_box.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+
+            ttk.Label(
+                body_box,
+                text="💬 CUERPO DEL MENSAJE",
+                style="Muted.TLabel",
+                font=self.fonts["small_bold"],
+            ).pack(anchor="w")
+
+            lbl_body_val = ttk.Label(
+                body_box,
+                textvariable=body_var,
+                font=self.fonts["body"],
+                foreground=self.colors["text"],
+                wraplength=350,
+                justify="left",
+            )
+            lbl_body_val.pack(fill="x", expand=True, anchor="w", pady=(2, 0))
 
             columns = ("DNI", "Nombre", "Curso", "Hora", "Batería", "Estado")
             tree = ttk.Treeview(card, columns=columns, show="headings", height=8)
@@ -3540,11 +3911,11 @@ class AlertGui:
             scrollbar = ttk.Scrollbar(card, orient="vertical", command=tree.yview)
             h_scrollbar = ttk.Scrollbar(card, orient="horizontal", command=tree.xview)
             tree.configure(yscroll=scrollbar.set, xscroll=h_scrollbar.set)
-            tree.grid(row=9, column=0, sticky="nsew", pady=(8, 0))
-            scrollbar.grid(row=9, column=1, sticky="ns", pady=(8, 0))
-            h_scrollbar.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+            tree.grid(row=7, column=0, sticky="nsew", pady=(8, 0))
+            scrollbar.grid(row=7, column=1, sticky="ns", pady=(8, 0))
+            h_scrollbar.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(2, 0))
             card.columnconfigure(0, weight=1)
-            card.rowconfigure(9, weight=1)
+            card.rowconfigure(7, weight=1)
 
             self._readings_role_views[role["key"]] = {
                 "alert_var": alert_var,
@@ -3554,32 +3925,44 @@ class AlertGui:
                 "percent_var": percent_var,
                 "title_var": title_var,
                 "body_var": body_var,
+                "lbl_title_val": lbl_title_val,
+                "lbl_body_val": lbl_body_val,
                 "tree": tree,
                 "selected_id": None,
             }
 
         def _on_readings_resize(event: tk.Event) -> None:
-            if event.width < 980:
+            width = event.width
+            if width < 980:
+                cols = 1
                 content.columnconfigure(0, weight=1, uniform="")
                 content.columnconfigure(1, weight=0, uniform="")
                 content.columnconfigure(2, weight=0, uniform="")
                 for row, card in enumerate(role_cards):
                     card.grid_configure(row=row, column=0, padx=0, pady=(0, 8))
             else:
+                cols = 3
                 for col in range(3):
                     content.columnconfigure(col, weight=1, uniform="readings")
                 for col, card in enumerate(role_cards):
                     card.grid_configure(row=0, column=col, padx=(0 if col == 0 else 8, 0), pady=0)
 
+            wrap_w = max(220, (width // cols) - 48)
+            for role_view in self._readings_role_views.values():
+                if role_view.get("lbl_title_val"):
+                    role_view["lbl_title_val"].configure(wraplength=wrap_w)
+                if role_view.get("lbl_body_val"):
+                    role_view["lbl_body_val"].configure(wraplength=wrap_w)
+
         content.bind("<Configure>", _on_readings_resize)
 
     def _step_readings_date(self, delta_days: int) -> None:
         try:
-            curr = datetime.strptime(self.readings_date_var.get().strip(), "%Y-%m-%d")
+            curr = parse_flexible_date(self.readings_date_var.get().strip())
         except ValueError:
             curr = datetime.now()
         new_dt = curr + timedelta(days=delta_days)
-        self.readings_date_var.set(new_dt.strftime("%Y-%m-%d"))
+        self.readings_date_var.set(new_dt.strftime("%d/%m/%Y"))
         self._refresh_readings_data()
 
     def _refresh_readings_data(self) -> None:
@@ -4031,11 +4414,11 @@ class AlertGui:
             text=f"Auto refresco cada {SCHEDULE_AUTO_REFRESH_SECONDS}s",
             style="Muted.TLabel",
         ).pack(side="right")
-        self.schedule_summary_var = tk.StringVar(value="Esperando datos de programaciones…")
-        self._schedule_summary_vars.append(self.schedule_summary_var)
+        schedules_history_summary_var = tk.StringVar(value="Esperando datos de programaciones…")
+        self._schedule_summary_vars.append(schedules_history_summary_var)
         ttk.Label(
             frame,
-            textvariable=self.schedule_summary_var,
+            textvariable=schedules_history_summary_var,
             style="Muted.TLabel",
             wraplength=900,
             justify="left",
@@ -4544,11 +4927,13 @@ class AlertGui:
         if self._limit_hint_label is None:
             return
         self._limit_hint_label.configure(text=text, foreground=self.colors["warning"])
+        self._limit_hint_label.grid(row=6, column=0, sticky="w", pady=(2, 0))
 
     def _clear_limit_hint(self) -> None:
         if self._limit_hint_label is None:
             return
         self._limit_hint_label.configure(text="", foreground=self.colors["muted"])
+        self._limit_hint_label.grid_remove()
 
     def _enforce_payload_limit(self) -> bool:
         _title, message = self._current_payload()
@@ -4622,6 +5007,8 @@ class AlertGui:
             self._apply_quick_message()
 
     def _get_current_category_key(self) -> str:
+        if not hasattr(self, "alert_category_var"):
+            return "OPERATIONAL"
         cat = (self.alert_category_var.get() or "OPERATIONAL").strip().upper()
         if cat not in {"EMERGENCY", "SIMULACRO", "OPERATIONAL"}:
             cat = "OPERATIONAL"
@@ -4977,39 +5364,6 @@ class AlertGui:
                 return
             if messagebox.askyesno("Eliminar", f"¿Eliminar la plantilla '{msgs[orig_idx].get('title')}'?", parent=dialog):
                 msgs.pop(orig_idx)
-                save_config(self.config, self.config_path)
-                self._refresh_quick_messages_combo()
-                _refresh_dialog_list(0)
-                self._apply_quick_message()
-            sel = list_box.curselection()
-            if not sel:
-                messagebox.showwarning("Selección Requerida", "Selecciona una plantilla para marcar como predeterminada.", parent=dialog)
-                return
-            idx = sel[0]
-            msgs = self.config.quick_messages.get(cat, [])
-            if idx == 0 or idx >= len(msgs):
-                return
-            item = msgs.pop(idx)
-            msgs.insert(0, item)
-            self.config.quick_messages[cat] = msgs
-            save_config(self.config, self.config_path)
-            self._refresh_quick_messages_combo()
-            _refresh_dialog_list(0)
-            self._apply_quick_message()
-            messagebox.showinfo("Predeterminado Guardado", f"'{item.get('title')}' guardado como predeterminado para {cat_label}.", parent=dialog)
-
-        def _dlg_delete():
-            sel = list_box.curselection()
-            if not sel:
-                messagebox.showwarning("Selección Requerida", "Selecciona una plantilla para eliminar.", parent=dialog)
-                return
-            idx = sel[0]
-            msgs = self.config.quick_messages.get(cat, [])
-            if len(msgs) <= 1:
-                messagebox.showwarning("Aviso", "Debe conservar al menos 1 plantilla rápida por categoría.", parent=dialog)
-                return
-            if messagebox.askyesno("Eliminar", f"¿Eliminar la plantilla '{msgs[idx].get('title')}'?", parent=dialog):
-                msgs.pop(idx)
                 save_config(self.config, self.config_path)
                 self._refresh_quick_messages_combo()
                 _refresh_dialog_list(0)
@@ -5468,14 +5822,14 @@ class AlertGui:
         active = (self.alert_category_var.get() or "OPERATIONAL").strip().upper()
 
         labels = {
-            "OPERATIONAL": ("⚠️ AVISO OPERATIVO", "⚠️ Aviso Operativo"),
-            "EMERGENCY": ("🚨 EMERGENCIA", "🚨 Emergencia"),
-            "SIMULACRO": ("📋 SIMULACRO", "📋 Simulacro"),
+            "OPERATIONAL": ("▲ AVISO OPERATIVO", "▲ Aviso Operativo"),
+            "EMERGENCY": ("🛑 EMERGENCIA CRÍTICA", "🛑 Emergencia"),
+            "SIMULACRO": ("🚨 SIMULACRO TÁCTICO", "🚨 Simulacro"),
         }
         styles = {
-            "OPERATIONAL": ("OperationalActive.TButton", "OperationalInactive.TButton"),
-            "EMERGENCY": ("EmergencyActive.TButton", "EmergencyInactive.TButton"),
-            "SIMULACRO": ("SimulacroActive.TButton", "SimulacroInactive.TButton"),
+            "OPERATIONAL": ("OperationalActive.TButton", "Ghost.TButton"),
+            "EMERGENCY": ("EmergencyActive.TButton", "Ghost.TButton"),
+            "SIMULACRO": ("SimulacroActive.TButton", "Ghost.TButton"),
         }
 
         for key, button in self._category_buttons.items():
@@ -5655,12 +6009,23 @@ class AlertGui:
                 button.configure(text=inactive_text, style="ChannelInactive.TButton")
 
         # Actualizar dinámicamente el estado en las tarjetas de roles
-        lan_card_str = "Vía LAN: ACTIVA" if enable_lan else "Vía LAN: Inactiva"
-        fcm_card_str = "Vía FCM: ACTIVA" if (enable_fcm and fcm_allowed) else "Vía FCM: Inactiva"
+        lan_active = enable_lan
+        fcm_active = enable_fcm and fcm_allowed
+
+        success_color = self.colors.get("success", "#34D399")
+        danger_color = self.colors.get("danger", "#F87171")
+
         if getattr(self, "_role_card_status_labels", None):
             for lan_lbl, fcm_lbl in self._role_card_status_labels:
-                lan_lbl.configure(text=lan_card_str)
-                fcm_lbl.configure(text=fcm_card_str)
+                if lan_active:
+                    lan_lbl.configure(text="🟢 Vía LAN: ACTIVA", foreground=success_color)
+                else:
+                    lan_lbl.configure(text="🔴 Vía LAN: INACTIVA", foreground=danger_color)
+
+                if fcm_active:
+                    fcm_lbl.configure(text="🟢 Vía FCM: ACTIVA", foreground=success_color)
+                else:
+                    fcm_lbl.configure(text="🔴 Vía FCM: INACTIVA", foreground=danger_color)
 
     def _sync_mode_toggles(self) -> None:
         if getattr(self, "lan_status_label", None):
@@ -5762,16 +6127,196 @@ class AlertGui:
 
     def _set_schedule_in(self, minutes: int) -> None:
         target = datetime.now().astimezone() + timedelta(minutes=minutes)
-        self.schedule_date_var.set(target.strftime("%Y-%m-%d"))
+        self.schedule_date_var.set(target.strftime("%d/%m/%Y"))
         self.schedule_time_var.set(target.strftime("%H:%M"))
+        self._update_schedule_summary()
+
+    def _set_schedule_date_preset(self, days: int) -> None:
+        target = datetime.now().astimezone() + timedelta(days=days)
+        self.schedule_date_var.set(target.strftime("%d/%m/%Y"))
+        self._update_schedule_summary()
+
+    def _set_schedule_time_preset(self, hour: int, minute: int) -> None:
+        self.schedule_time_var.set(f"{hour:02d}:{minute:02d}")
+        self._update_schedule_summary()
+
+    def _open_date_picker_dialog(self) -> None:
+        """Abre un diálogo modal interactivo 2-en-1 para seleccionar Día, Mes, Año, Hora y Minutos."""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("📅 Seleccionar Fecha y Hora de Ejecución")
+        dialog.geometry("420x310")
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.configure(background=self.colors["bg"])
+
+        now = datetime.now()
+        current_date_str = self.schedule_date_var.get().strip()
+        current_time_str = self.schedule_time_var.get().strip()
+
+        day_val, month_val, year_val = now.day, now.month, now.year
+        if "/" in current_date_str:
+            parts = current_date_str.split("/")
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
+                day_val, month_val, year_val = int(parts[0]), int(parts[1]), int(parts[2])
+
+        hour_val, min_val = 12, 0
+        if ":" in current_time_str:
+            t_parts = current_time_str.split(":")
+            if len(t_parts) == 2 and t_parts[0].isdigit() and t_parts[1].isdigit():
+                hour_val, min_val = int(t_parts[0]), int(t_parts[1])
+
+        body = ttk.Frame(dialog, padding=16, style="Card.TFrame")
+        body.pack(fill="both", expand=True)
+
+        ttk.Label(body, text="📅 Selecciona la Fecha y Hora Exactas", style="Section.TLabel").pack(anchor="w", pady=(0, 10))
+
+        # --- SECTOR FECHA ---
+        date_sec = ttk.Frame(body, style="Card.TFrame")
+        date_sec.pack(fill="x", pady=(0, 10))
+        date_sec.columnconfigure(0, weight=1)
+        date_sec.columnconfigure(1, weight=2)
+        date_sec.columnconfigure(2, weight=1)
+
+        ttk.Label(date_sec, text="Día", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        day_cb = ttk.Combobox(date_sec, values=[f"{d:02d}" for d in range(1, 32)], state="readonly", width=4)
+        day_cb.set(f"{day_val:02d}")
+        day_cb.grid(row=1, column=0, sticky="ew", padx=(0, 4))
+
+        months_es = ["01 - Enero", "02 - Febrero", "03 - Marzo", "04 - Abril", "05 - Mayo", "06 - Junio",
+                     "07 - Julio", "08 - Agosto", "09 - Septiembre", "10 - Octubre", "11 - Noviembre", "12 - Diciembre"]
+        ttk.Label(date_sec, text="Mes", style="Muted.TLabel").grid(row=0, column=1, sticky="w")
+        month_cb = ttk.Combobox(date_sec, values=months_es, state="readonly", width=14)
+        month_cb.set(months_es[max(0, min(11, month_val - 1))])
+        month_cb.grid(row=1, column=1, sticky="ew", padx=4)
+
+        years = [str(y) for y in range(now.year, now.year + 10)]
+        ttk.Label(date_sec, text="Año", style="Muted.TLabel").grid(row=0, column=2, sticky="w")
+        year_cb = ttk.Combobox(date_sec, values=years, state="readonly", width=6)
+        year_cb.set(str(year_val))
+        year_cb.grid(row=1, column=2, sticky="ew", padx=(4, 0))
+
+        # --- SECTOR HORA ---
+        time_sec = ttk.Frame(body, style="Card.TFrame")
+        time_sec.pack(fill="x", pady=(0, 10))
+        time_sec.columnconfigure(0, weight=1)
+        time_sec.columnconfigure(1, weight=1)
+
+        ttk.Label(time_sec, text="Hora (24h)", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        hh_cb = ttk.Combobox(time_sec, values=[f"{h:02d}" for h in range(24)], state="readonly", width=6)
+        hh_cb.set(f"{hour_val:02d}")
+        hh_cb.grid(row=1, column=0, sticky="w", padx=(0, 4))
+
+        ttk.Label(time_sec, text="Minuto", style="Muted.TLabel").grid(row=0, column=1, sticky="w")
+        mm_cb = ttk.Combobox(time_sec, values=[f"{m:02d}" for m in range(0, 60, 5)], state="readonly", width=6)
+        mm_cb.set(f"{(min_val // 5) * 5:02d}")
+        mm_cb.grid(row=1, column=1, sticky="w")
+
+        # --- PRESETS RÁPIDOS DENTRO DEL MODAL ---
+        modal_presets = ttk.Frame(body, style="Card.TFrame")
+        modal_presets.pack(fill="x", pady=(0, 10))
+        modal_presets.columnconfigure(0, weight=1)
+        modal_presets.columnconfigure(1, weight=1)
+        modal_presets.columnconfigure(2, weight=1)
+
+        def _preset_modal_in(mins: int) -> None:
+            t = datetime.now().astimezone() + timedelta(minutes=mins)
+            day_cb.set(f"{t.day:02d}")
+            month_cb.set(months_es[t.month - 1])
+            year_cb.set(str(t.year))
+            hh_cb.set(f"{t.hour:02d}")
+            mm_cb.set(f"{(t.minute // 5) * 5:02d}")
+
+        ttk.Button(modal_presets, text="⚡ +5 min", style="Ghost.TButton", command=lambda: _preset_modal_in(5)).grid(row=0, column=0, sticky="ew", padx=2)
+        ttk.Button(modal_presets, text="⚡ +15 min", style="Ghost.TButton", command=lambda: _preset_modal_in(15)).grid(row=0, column=1, sticky="ew", padx=2)
+        ttk.Button(modal_presets, text="⏰ Mañana 08:00", style="Ghost.TButton", command=lambda: [
+            _preset_modal_in(1440),
+            hh_cb.set("08"),
+            mm_cb.set("00")
+        ]).grid(row=0, column=2, sticky="ew", padx=2)
+
+        def _apply_date_and_time() -> None:
+            d_str = day_cb.get().split()[0].zfill(2)
+            m_str = month_cb.get().split()[0].zfill(2)
+            y_str = year_cb.get().strip()
+            self.schedule_date_var.set(f"{d_str}/{m_str}/{y_str}")
+            self.schedule_time_var.set(f"{hh_cb.get()}:{mm_cb.get()}")
+            if hasattr(self, "_sync_time_combos") and callable(self._sync_time_combos):
+                try:
+                    self._sync_time_combos()
+                except Exception:
+                    pass
+            self._update_schedule_summary()
+            dialog.destroy()
+
+        btns_frame = ttk.Frame(body, style="Card.TFrame")
+        btns_frame.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns_frame, text="✓ Aplicar Fecha y Hora", style="Accent.TButton", command=_apply_date_and_time).pack(side="right")
+        ttk.Button(btns_frame, text="Cancelar", style="Ghost.TButton", command=dialog.destroy).pack(side="right", padx=(0, 6))
+
+    def _update_schedule_summary(self, _event=None) -> None:
+        is_valid_future = False
+        summary = ""
+        try:
+            target_dt = self._parse_schedule_datetime()
+            now_dt = datetime.now().astimezone()
+            diff_sec = int((target_dt - now_dt).total_seconds())
+
+            days_es = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+            day_name = days_es[target_dt.weekday()]
+            formatted_date_ar = target_dt.strftime("%d/%m/%Y a las %H:%M hs")
+
+            if diff_sec <= 0:
+                summary = "⚠️ La fecha y hora ingresada ya ha pasado (debe seleccionar una fecha futura)."
+                is_valid_future = False
+            else:
+                hours = diff_sec // 3600
+                mins = (diff_sec % 3600) // 60
+                if hours >= 24:
+                    days_rem = hours // 24
+                    hrs_rem = hours % 24
+                    rel_time = f"en {days_rem} día(s) y {hrs_rem} hora(s)"
+                elif hours > 0:
+                    rel_time = f"en {hours} hora(s) y {mins} minuto(s)"
+                else:
+                    rel_time = f"en {mins} minuto(s)"
+
+                summary = f"🗓️ Se ejecutará el {day_name} {formatted_date_ar} ({rel_time})."
+                is_valid_future = True
+
+        except Exception:
+            summary = "⚠️ Ingrese una fecha u hora válida (DD/MM/AAAA y HH:MM)."
+            is_valid_future = False
+
+        self.schedule_summary_var.set(summary)
+
+        lbl = getattr(self, "_schedule_summary_label", None)
+        if lbl:
+            if is_valid_future:
+                lbl.configure(foreground=self.colors.get("accent_glow", "#60A5FA"))
+            else:
+                lbl.configure(foreground=self.colors.get("emergency", "#EF4444"))
+
+        btn_sched = getattr(self, "schedule_submit_button", None)
+        if btn_sched:
+            if not is_valid_future:
+                btn_sched.configure(state="disabled")
+            elif not getattr(self, "_action_in_progress", False):
+                btn_sched.configure(state="normal")
 
     def _parse_schedule_datetime(self) -> datetime:
         date_raw = self.schedule_date_var.get().strip()
         time_raw = self.schedule_time_var.get().strip()
         if not date_raw:
-            raise ValueError("La fecha es obligatoria (YYYY-MM-DD).")
+            raise ValueError("La fecha es obligatoria (DD/MM/AAAA).")
         if not time_raw:
             raise ValueError("La hora es obligatoria (HH:MM).")
+
+        if "/" in date_raw:
+            parts = date_raw.split("/")
+            if len(parts) == 3:
+                day, month, year = parts[0].zfill(2), parts[1].zfill(2), parts[2]
+                date_raw = f"{year}-{month}-{day}"
 
         if "T" in date_raw:
             combined = date_raw
@@ -6857,10 +7402,10 @@ class AlertGui:
         cat = self._get_current_category_key()
 
         labels = {
-            "todos": "🌐 Todos",
-            "estudiante": "🎓 Estudiantes",
-            "personal": "🏫 Personal",
-            "familiar": "👨‍👩‍👧 Familias",
+            "todos": "👥 Todos",
+            "estudiante": "👤 Estudiantes",
+            "personal": "🏢 Personal",
+            "familiar": "👥 Familias",
         }
 
         for r_key, btn in self._gui_draft_buttons.items():
@@ -6887,10 +7432,10 @@ class AlertGui:
 
         if hasattr(self, "_draft_status_lbl") and self._draft_status_lbl:
             role_names = {
-                "todos": "🌐 Todos (Toda la comunidad)",
-                "estudiante": "🎓 Estudiantes",
-                "personal": "🏫 Personal / Docentes",
-                "familiar": "👨‍👩‍👧 Familias / Tutores",
+                "todos": "👥 Todos (Toda la comunidad)",
+                "estudiante": "👤 Estudiantes",
+                "personal": "🏢 Personal / Docentes",
+                "familiar": "👥 Familias / Tutores",
             }
             active_desc = role_names.get(active_role, active_role)
             self._draft_status_lbl.configure(text=f"Borrador activo: {active_desc}")
@@ -7225,15 +7770,12 @@ class AlertGui:
             return
 
         channels = "LAN + FCM" if send_lan and send_fcm else "LAN" if send_lan else "FCM"
-        confirmed = messagebox.askyesno(
-            "Confirmar despacho inmediato",
-            f"¿Emitir esta alerta ahora?\n\n"
-            f"Título: {alert.title}\n"
-            f"Destinatarios: {label}\n"
-            f"Canales: {channels}\n\n"
-            f"{alert.message}\n\n"
-            "El despacho puede no ser reversible.",
-            parent=self.root,
+        confirmed = self._show_dispatch_confirmation_dialog(
+            title=alert.title,
+            body=alert.message,
+            target_label=label,
+            channels=channels,
+            category=self.alert_category_var.get(),
         )
         if not confirmed:
             return
@@ -7252,6 +7794,137 @@ class AlertGui:
             category=alert_category,
         )
 
+    def _show_dispatch_confirmation_dialog(
+        self,
+        title: str,
+        body: str,
+        target_label: str,
+        channels: str,
+        category: str | None = None,
+    ) -> bool:
+        """
+        Diálogo modal de confirmación táctica previa a la emisión de una alerta.
+        Muestra metadatos, título y mensaje en cajas estructuradas.
+        El botón Cancelar recibe el foco inicial por defecto para evitar disparos por error.
+        """
+        result = [False]
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("🛡️ CONFIRMAR TRANSMISIÓN DE ALERTA")
+        dialog.geometry("520x440")
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+
+        cat_upper = (category or "OPERATIONAL").strip().upper()
+        cat_meta = {
+            "EMERGENCY": ("🚨 ALERTA CRÍTICA DE EMERGENCIA", "#DC2626", "EmergencyActive.TButton"),
+            "SIMULACRO": ("📋 SIMULACRO INSTITUCIONAL", "#7C3AED", "SimulacroActive.TButton"),
+            "OPERATIONAL": ("▲ AVISO OPERATIVO INSTITUCIONAL", "#D97706", "OperationalActive.TButton"),
+        }
+        cat_title, cat_color, btn_style = cat_meta.get(cat_upper, cat_meta["OPERATIONAL"])
+
+        main_frame = ttk.Frame(dialog, padding=16, style="Panel.TFrame")
+        main_frame.pack(fill="both", expand=True)
+
+        # 1. Encabezado por Categoría
+        header_box = ttk.Frame(main_frame, padding=(10, 6), style="Card.TFrame")
+        header_box.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            header_box,
+            text=cat_title,
+            font=("Segoe UI", 11, "bold"),
+            foreground=cat_color,
+        ).pack(anchor="w")
+
+        # 2. Metadatos Inset (Audiencia + Canales)
+        meta_box = ttk.Frame(main_frame, padding=(10, 8), style="Inset.TFrame")
+        meta_box.pack(fill="x", pady=(0, 8))
+        meta_box.columnconfigure(0, weight=1)
+        meta_box.columnconfigure(1, weight=1)
+
+        ttk.Label(meta_box, text=f"👥 Destinatarios: {target_label}", style="Section.TLabel", font=self.fonts["small_bold"]).grid(row=0, column=0, sticky="w")
+        ttk.Label(meta_box, text=f"🌐 Canales: {channels}", style="Section.TLabel", font=self.fonts["small_bold"]).grid(row=0, column=1, sticky="w")
+
+        # 3. Caja Inset de Título
+        title_box = ttk.Frame(main_frame, padding=(10, 6), style="Inset.TFrame")
+        title_box.pack(fill="x", pady=(0, 8))
+        ttk.Label(title_box, text="📌 TÍTULO DE LA ALERTA", style="Muted.TLabel", font=self.fonts["small_bold"]).pack(anchor="w")
+        ttk.Label(
+            title_box,
+            text=title or "(Sin título)",
+            font=self.fonts["section"],
+            foreground=self.colors["text"],
+            wraplength=460,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+
+        # 4. Caja Inset de Mensaje
+        body_box = ttk.Frame(main_frame, padding=(10, 6), style="Inset.TFrame")
+        body_box.pack(fill="both", expand=True, pady=(0, 10))
+        ttk.Label(body_box, text="💬 CUERPO DEL MENSAJE", style="Muted.TLabel", font=self.fonts["small_bold"]).pack(anchor="w")
+
+        msg_scroll = scrolledtext.ScrolledText(
+            body_box,
+            height=4,
+            wrap="word",
+            font=self.fonts["body"],
+            background=self.colors["input_bg"],
+            foreground=self.colors["text"],
+            relief="flat",
+            borderwidth=0,
+        )
+        msg_scroll.insert("1.0", body or "(Sin contenido)")
+        msg_scroll.configure(state="disabled")
+        self._style_text_surface(msg_scroll)
+        msg_scroll.pack(fill="both", expand=True, pady=(4, 0))
+
+        # 5. Advertencia de Seguridad
+        ttk.Label(
+            main_frame,
+            text="⚠️ Esta acción transmitirá la alerta de forma inmediata. El despacho no se puede revertir.",
+            style="Muted.TLabel",
+            font=self.fonts["small"],
+            wraplength=480,
+        ).pack(anchor="w", pady=(0, 10))
+
+        # 6. Botones de Acción Simétricos con Cerrojo de Seguridad
+        btn_box = ttk.Frame(main_frame, style="Panel.TFrame")
+        btn_box.pack(fill="x", side="bottom")
+        btn_box.columnconfigure(0, weight=1, uniform="dlg_btn")
+        btn_box.columnconfigure(1, weight=1, uniform="dlg_btn")
+
+        def _on_cancel(_event=None) -> None:
+            result[0] = False
+            dialog.destroy()
+
+        def _on_confirm() -> None:
+            result[0] = True
+            dialog.destroy()
+
+        btn_cancel = ttk.Button(
+            btn_box,
+            text="🛑 CANCELAR / DETENER",
+            style="Ghost.TButton",
+            command=_on_cancel,
+        )
+        btn_cancel.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+
+        btn_confirm = ttk.Button(
+            btn_box,
+            text="⚡ TRANSMITIR AHORA",
+            style=btn_style,
+            command=_on_confirm,
+        )
+        btn_confirm.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+        # Cerrojo de Seguridad: El botón Cancelar tiene el foco inicial
+        btn_cancel.focus_set()
+        dialog.bind("<Escape>", _on_cancel)
+
+        self.root.wait_window(dialog)
+        return result[0]
+
     def _submit_current_alert(self) -> None:
         self._send_smart_alert()
 
@@ -7260,38 +7933,51 @@ class AlertGui:
         e = self.target_estudiantes_var.get()
         f = self.target_familiar_var.get()
 
-        # Actualizar aspecto táctil y colores de las tarjetas de selección
-        if getattr(self, "_target_toggle_buttons", None):
-            btn_p = self._target_toggle_buttons.get("personal")
-            if btn_p:
-                btn_p.configure(
-                    text="PERSONAL" if p else "Personal",
-                    style="PersonalSelected.TButton" if p else "ChannelInactive.TButton"
-                )
-            btn_e = self._target_toggle_buttons.get("estudiantes")
-            if btn_e:
-                btn_e.configure(
-                    text="ESTUDIANTES" if e else "Estudiantes",
-                    style="EstudianteSelected.TButton" if e else "ChannelInactive.TButton"
-                )
-            btn_f = self._target_toggle_buttons.get("familiar")
-            if btn_f:
-                btn_f.configure(
-                    text="FAMILIA" if f else "Familia",
-                    style="FamiliarSelected.TButton" if f else "ChannelInactive.TButton"
-                )
+        # Actualizar aspecto táctil y colores de las tarjetas completas de selección
+        roles_states = {
+            "personal": p,
+            "estudiantes": e,
+            "familiar": f,
+        }
+        if getattr(self, "_role_cards_widgets", None):
+            for r_key, is_selected in roles_states.items():
+                w = self._role_cards_widgets.get(r_key)
+                if not w:
+                    continue
+                role_def = w["role"]
+                cap_key = "Personal" if r_key == "personal" else ("Estudiante" if r_key == "estudiantes" else "Familiar")
+
+                if is_selected:
+                    w["card"].configure(style=role_def["card_style"])
+                    w["header"].configure(style=role_def["header_style"])
+                    w["status_box"].configure(style=role_def["card_style"])
+                    w["lan_lbl"].configure(style=role_def["body_style"])
+                    w["fcm_lbl"].configure(style=role_def["body_style"])
+                    w["action_frame"].configure(style=role_def["card_style"])
+                    w["button"].configure(text="- Quitarlo del envio", style=role_def["button_style"])
+                else:
+                    w["card"].configure(style=f"{cap_key}CardInactive.TFrame")
+                    w["header"].configure(style=f"{cap_key}HeaderInactive.TLabel")
+                    w["status_box"].configure(style=f"{cap_key}CardInactive.TFrame")
+                    w["lan_lbl"].configure(style=f"{cap_key}BodyInactive.TLabel")
+                    w["fcm_lbl"].configure(style=f"{cap_key}BodyInactive.TLabel")
+                    w["action_frame"].configure(style=f"{cap_key}CardInactive.TFrame")
+                    w["button"].configure(text="+ Agregarlo al envio", style="Ghost.TButton")
 
         active_cat = (self.alert_category_var.get() or "OPERATIONAL").strip().upper()
         if active_cat == "EMERGENCY":
             btn_style = "EmergencyActive.TButton"
+            cat_label = "EMERGENCIA CRÍTICA"
         elif active_cat == "SIMULACRO":
             btn_style = "SimulacroActive.TButton"
+            cat_label = "SIMULACRO TÁCTICO"
         else:
             btn_style = "OperationalActive.TButton"
+            cat_label = "AVISO OPERATIVO"
 
         count = sum([p, e, f])
         label = (
-            f"EMITIR ALERTA AHORA · {count}/3 roles"
+            f"⚡ EMITIR {cat_label} · {count}/3 roles"
             if count > 0
             else "SELECCIONE AL MENOS 1 DESTINATARIO"
         )
@@ -7427,6 +8113,14 @@ class AlertGui:
             return
 
         send_at = self._parse_schedule_datetime()
+        now_dt = datetime.now().astimezone()
+        if (send_at - now_dt).total_seconds() <= 0:
+            messagebox.showerror(
+                "Fecha y Hora Inválida",
+                "No se puede programar una alerta para una fecha u hora que ya ha pasado o es de ejecución inmediata. Por favor seleccione una fecha y hora futura.",
+                parent=self.root,
+            )
+            return
         channels = []
         if cloud_enabled:
             channels.append("FCM vía Nube PHP")
@@ -7635,6 +8329,176 @@ class AlertGui:
             "Configuración Cargada",
             f"✅ Configuración cargada correctamente desde:\n{filename}",
             parent=self.root,
+        )
+
+    def _export_full_system_backup_action(self) -> None:
+        destination = filedialog.asksaveasfilename(
+            title="Exportar Respaldo Completo e Integral del Sistema",
+            defaultextension=".agbackup",
+            filetypes=[("Respaldo Ángel Guardián (.agbackup)", "*.agbackup"), ("Paquete ZIP (.zip)", "*.zip"), ("Todos los archivos", "*.*")],
+            initialfile=f"angel_guardian_respaldo_completo_{datetime.now().strftime('%Y%m%d_%H%M%S')}.agbackup",
+            parent=self.root,
+        )
+        if not destination:
+            return
+
+        try:
+            current_config = self._build_current_config()
+            save_config(current_config, self.config_path)
+            self.config = current_config
+            database_url = self._database_url_for_backup()
+        except Exception as exc:
+            messagebox.showerror(
+                "Error de preparación",
+                f"No se pudo preparar la configuración o base de datos: {exc}",
+                parent=self.root,
+            )
+            return
+
+        def exported(path: Path) -> None:
+            timestamp = datetime.now(timezone.utc).isoformat()
+            self.config.last_backup_at = timestamp
+            marker_saved = True
+            try:
+                mark_full_system_backup(timestamp)
+            except Exception as exc:
+                marker_saved = False
+                logger.warning("No se pudo guardar la marca persistente del respaldo: %s", exc)
+            try:
+                save_config(self.config, Path(self.config_path))
+            except Exception as exc:
+                messagebox.showwarning(
+                    "Fecha de respaldo no guardada",
+                    "El respaldo completo se creó, pero no se pudo registrar la fecha "
+                    f"en config.json:\n{exc}",
+                    parent=self.root,
+                )
+            else:
+                marker_saved = True
+            if marker_saved and hasattr(self, "_backup_banner_frame"):
+                self._backup_banner_frame.pack_forget()
+            messagebox.showinfo(
+                "Respaldo Completo Completado",
+                f"Se exportó exitosamente el paquete de respaldo completo del sistema:\n{path}\n\n"
+                "El paquete incluye la Base de Datos completa, configuraciones, plantillas oficiales y datos geográficos.\n"
+                "Se recomienda conservar una copia de este archivo en un pendrive o unidad externa.",
+                parent=self.root,
+            )
+
+        from app.services.system_backup import export_full_system_backup
+        self._submit_ui_task(
+            "export-full-backup",
+            lambda: export_full_system_backup(self.config_path, database_url, destination),
+            on_success=exported,
+            on_error=lambda exc: messagebox.showerror(
+                "Error al exportar respaldo completo", str(exc), parent=self.root
+            ),
+        )
+
+    def _trigger_server_update_action(self) -> None:
+        """Ejecuta actualizar_servidor.bat en un subproceso independiente."""
+        base_dir = Path(self.config_path).expanduser().resolve().parent
+        bat_path = base_dir / "actualizar_servidor.bat"
+        if not bat_path.is_file():
+            bat_path = Path("C:/AngelGuardian/PanelAlertasEscolares/actualizar_servidor.bat")
+
+        if not bat_path.is_file():
+            messagebox.showwarning(
+                "Script No Encontrado",
+                f"No se encontró el script de actualización en:\n{bat_path}\n\n"
+                "Asegúrate de que la aplicación esté instalada en la estructura oficial (C:\\AngelGuardian).",
+                parent=self.root,
+            )
+            return
+
+        confirm = messagebox.askyesno(
+            "Actualizar Servidor Central",
+            "¿Deseas ejecutar la actualización del Servidor Central desde GitHub?\n\n"
+            "• Se descargará el último código fuente corregido desde GitHub.\n"
+            "• Se actualizarán las librerías del entorno virtual.\n"
+            "• El servicio de fondo AngelGuardianServer se reiniciará automáticamente.\n\n"
+            "Frecuencia recomendada: Ocasional / Tras meses (Desarrollo por 1 sola persona).",
+            parent=self.root,
+        )
+        if not confirm:
+            return
+
+        try:
+            import subprocess
+            if sys.platform == "win32":
+                subprocess.Popen(
+                    f'cmd.exe /c start "Actualizando Servidor Angel Guardian" "{bat_path}"',
+                    cwd=str(base_dir),
+                    shell=True,
+                )
+            else:
+                subprocess.Popen(["bash", str(bat_path)], cwd=str(base_dir))
+
+            messagebox.showinfo(
+                "Actualización Iniciada",
+                "El actualizador se está ejecutando en una consola externa.\n\n"
+                "1. Espera a que la consola complete la descarga y se cierre sola.\n"
+                "2. El servicio de fondo AngelGuardianServer se reiniciará con el nuevo código.\n"
+                "3. Para ver cambios visuales en este panel, cierra y vuelve a abrir la aplicación.",
+                parent=self.root,
+            )
+        except Exception as exc:
+            messagebox.showerror(
+                "Error al Iniciar Actualizador",
+                f"No se pudo ejecutar el script de actualización: {exc}",
+                parent=self.root,
+            )
+
+    def _import_full_system_backup_action(self) -> None:
+        filename = filedialog.askopenfilename(
+            title="Restaurar Respaldo Completo e Integral",
+            filetypes=[("Respaldo Ángel Guardián (.agbackup / .zip)", "*.agbackup *.zip"), ("Todos los archivos", "*.*")],
+            parent=self.root,
+        )
+        if not filename:
+            return
+
+        confirmed = messagebox.askyesno(
+            "Confirmar Restauración Completa",
+            "Se reemplazarán la Base de Datos, las plantillas oficiales y los archivos de configuración de este servidor.\n\n"
+            "El sistema generará una copia de seguridad automática pre-restauración antes de procesar los cambios.\n\n"
+            "¿Desea continuar?",
+            parent=self.root,
+        )
+        if not confirmed:
+            return
+
+        try:
+            database_url = self._database_url_for_backup()
+            safety_dir = get_user_data_dir() / "backups"
+        except Exception as exc:
+            messagebox.showerror("Error de preparación", str(exc), parent=self.root)
+            return
+
+        def imported(result_tuple: tuple[Path, Path]) -> None:
+            safety_path, _ = result_tuple
+            self.config.last_backup_at = datetime.now(timezone.utc).isoformat()
+            try:
+                save_config(self.config, Path(self.config_path))
+            except Exception:
+                pass
+            if hasattr(self, "_backup_banner_frame"):
+                self._backup_banner_frame.pack_forget()
+            messagebox.showinfo(
+                "Restauración Completa Exitosa",
+                "Se ha restaurado exitosamente todo el sistema (Base de Datos + Configuración + Plantillas).\n\n"
+                f"Respaldo de seguridad previo conservado en:\n{safety_path}",
+                parent=self.root,
+            )
+
+        from app.services.system_backup import import_full_system_backup
+        self._submit_ui_task(
+            "import-full-backup",
+            lambda: import_full_system_backup(filename, self.config_path, database_url, safety_dir),
+            on_success=imported,
+            on_error=lambda exc: messagebox.showerror(
+                "Error al restaurar respaldo completo", str(exc), parent=self.root
+            ),
         )
 
     def _export_config_bundle(self) -> None:
@@ -7885,6 +8749,31 @@ class AlertGui:
                 parent=self.root
             )
 
+    def _test_lan_broadcast(self) -> None:
+        """Emite una ráfaga UDP de prueba por la red escolar para verificar puertos 5005, 5006 y 5007."""
+        try:
+            from app.services.lan import send_lan_broadcast_message
+            cfg = self._build_current_config()
+            count = send_lan_broadcast_message(
+                cfg,
+                title="PRUEBA TÁCTICA DE RED LAN",
+                body="Verificación de conectividad en puertos 5005, 5006 y 5007",
+                category="OPERATIONAL",
+                target_roles=["estudiante", "personal", "familiar"],
+            )
+            messagebox.showinfo(
+                "📡 Prueba UDP Lanzada",
+                f"Se emitieron ráfagas de prueba por la red WiFi local (Broadcast: {cfg.broadcast_address}).\n\n"
+                f"Paquetes de prueba enviados a los puertos:\n"
+                f"• {cfg.lan_port_estudiante} (Estudiantes)\n"
+                f"• {cfg.lan_port_personal} (Personal)\n"
+                f"• {cfg.lan_port_familiar} (Familias)\n\n"
+                f"Total de ráfagas emitidas: {count}",
+                parent=self.root,
+            )
+        except Exception as exc:
+            messagebox.showerror("Error en Prueba LAN", f"No se pudo realizar la prueba UDP:\n{exc}", parent=self.root)
+
     def _build_right(self, frame: ttk.Frame) -> None:
         self._credentials_entry = None
         self._browse_button = None
@@ -7895,96 +8784,123 @@ class AlertGui:
         self.lan_status_label = None
         self.fcm_status_label = None
 
-        ttk.Label(frame, text="Canales y configuracion", style="Section.TLabel").grid(
+        ttk.Label(frame, text="Canales y Configuración del Servidor Central", style="Section.TLabel").grid(
             row=0, column=0, columnspan=3, sticky="w"
         )
         ttk.Label(
             frame,
-            text="Configura LAN, FCM y credenciales. El canal se controla en Enviar.",
+            text="Gestión unificada de red LAN, Firebase FCM, API local, rendimiento y copias de respaldo.",
             style="Muted.TLabel",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 12))
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 10))
 
-        lan_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        lan_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        ttk.Label(lan_frame, text="LAN", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(
-            lan_frame,
-            text="Envio local por broadcast. El canal se controla en Enviar.",
-            style="Muted.TLabel",
-        ).grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
-        )
+        # CONTENEDOR PRINCIPAL EN 2 COLUMNAS RESPONSIVAS
+        cfg_grid = ttk.Frame(frame, style="Main.TFrame")
+        cfg_grid.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 0))
+
+        col_left = ttk.Frame(cfg_grid, style="Main.TFrame")
+        col_right = ttk.Frame(cfg_grid, style="Main.TFrame")
+
+        # ==========================================
+        # COLUMNA IZQUIERDA: TARJETA 1 (SERVICIOS DE RED) + TARJETA 2 (RENDIMIENTO)
+        # ==========================================
+
+        # MASTER CARD 1: CONECTIVIDAD Y SERVICIOS DE RED
+        net_card = ttk.Frame(col_left, padding=14, style="Card.TFrame")
+        net_card.pack(fill="x", pady=(0, 10))
+
+        ttk.Label(net_card, text="🔌 Conectividad y Servicios de Red", style="Section.TLabel").pack(anchor="w", pady=(0, 2))
+        ttk.Label(net_card, text="Configura las vías de transmisión LAN, API local y Firebase FCM.", style="Muted.TLabel").pack(anchor="w", pady=(0, 8))
+
+        # --- LAN Broadcast ---
+        lan_box = ttk.Frame(net_card, style="Card.TFrame")
+        lan_box.pack(fill="x", pady=(0, 8))
+        lan_box.columnconfigure(0, weight=1)
+
+        lan_hdr = ttk.Frame(lan_box, style="Card.TFrame")
+        lan_hdr.pack(fill="x")
+        ttk.Label(lan_hdr, text="🖥️ Red Escolar LAN (Broadcast)", style="Section.TLabel", font=self.fonts["small_bold"]).pack(side="left")
+
         self.lan_status_label = ttk.Label(
-            lan_frame,
-            text="LAN DESACTIVADO (se controla en Enviar)",
+            lan_hdr,
+            text="LAN DESACTIVADO",
             style="Muted.TLabel",
+            font=self.fonts["small"],
         )
-        self.lan_status_label.grid(row=2, column=0, columnspan=3, sticky="w")
-        ttk.Label(lan_frame, text="Broadcast").grid(row=3, column=0, sticky="w", pady=(8, 0))
-        self._broadcast_entry = ttk.Entry(lan_frame, textvariable=self.broadcast_var)
-        self._broadcast_entry.grid(row=4, column=0, columnspan=3, sticky="ew")
-        ttk.Label(lan_frame, textvariable=self.broadcast_detected_var, style="Muted.TLabel").grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=(4, 0)
-        )
-        lan_frame.columnconfigure(0, weight=1)
+        self.lan_status_label.pack(side="right")
 
-        api_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        api_frame.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        ttk.Label(api_frame, text="API interna", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(api_frame, text="URL usada para programar envíos y consultar estado.", style="Muted.TLabel").grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
-        )
-        ttk.Label(api_frame, text="API URL").grid(row=2, column=0, sticky="w")
-        self._api_url_entry = ttk.Entry(api_frame, textvariable=self.api_base_url_var)
-        self._api_url_entry.grid(row=3, column=0, columnspan=2, sticky="ew")
+        ttk.Label(lan_box, text="Broadcast", style="Muted.TLabel").pack(anchor="w", pady=(4, 0))
+        self._broadcast_entry = ttk.Entry(lan_box, textvariable=self.broadcast_var)
+        self._broadcast_entry.pack(fill="x", pady=(2, 2))
+        ttk.Label(lan_box, textvariable=self.broadcast_detected_var, style="Muted.TLabel").pack(anchor="w", pady=(0, 4))
 
-        btn_box = ttk.Frame(api_frame)
-        btn_box.grid(row=3, column=2, sticky="w", padx=(8, 0))
-        self._btn_detect_local = ttk.Button(btn_box, text="Usar Localhost (127.0.0.1)", style="Ghost.TButton", command=self._fill_local_ip_api)
+        btn_lan_test = ttk.Button(
+            lan_box,
+            text="📡 Probar Transmisión LAN (UDP)",
+            style="Ghost.TButton",
+            command=self._test_lan_broadcast,
+        )
+        btn_lan_test.pack(anchor="w", pady=(2, 0))
+        self._tooltip_manager.bind(btn_lan_test, "Envía un paquete UDP de prueba por la red WiFi escolar para verificar que los switches/APs no bloqueen los puertos 5005-5007")
+
+        ttk.Separator(net_card, orient="horizontal").pack(fill="x", pady=8)
+
+        # --- API URL ---
+        api_box = ttk.Frame(net_card, style="Card.TFrame")
+        api_box.pack(fill="x", pady=(0, 8))
+        api_box.columnconfigure(0, weight=1)
+
+        ttk.Label(api_box, text="🌐 API URL Local", style="Section.TLabel", font=self.fonts["small_bold"]).pack(anchor="w", pady=(0, 2))
+        self._api_url_entry = ttk.Entry(api_box, textvariable=self.api_base_url_var)
+        self._api_url_entry.pack(fill="x", pady=(2, 6))
+
+        btn_box = ttk.Frame(api_box, style="Card.TFrame")
+        btn_box.pack(fill="x")
+        self._btn_detect_local = ttk.Button(btn_box, text="Localhost (127.0.0.1)", style="Ghost.TButton", command=self._fill_local_ip_api)
         self._btn_detect_local.pack(side="left", padx=(0, 4))
-        self._btn_detect_network = ttk.Button(btn_box, text="Detectar IP de Red", style="Ghost.TButton", command=self._fill_network_ip_api)
+        self._btn_detect_network = ttk.Button(btn_box, text="Detectar IP Red", style="Ghost.TButton", command=self._fill_network_ip_api)
         self._btn_detect_network.pack(side="left", padx=(0, 4))
         ttk.Button(btn_box, text="🩺 Diagnóstico BD", style="Ghost.TButton", command=self._test_database_connection).pack(side="left")
-        api_frame.columnconfigure(0, weight=1)
 
-        fcm_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        fcm_frame.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        ttk.Label(fcm_frame, text="FCM", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(
-            fcm_frame,
-            text="Envio remoto via Firebase. El canal se controla en Enviar.",
-            style="Muted.TLabel",
-        ).grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(0, 6)
-        )
+        ttk.Separator(net_card, orient="horizontal").pack(fill="x", pady=8)
+
+        # --- Firebase Push FCM ---
+        fcm_box = ttk.Frame(net_card, style="Card.TFrame")
+        fcm_box.pack(fill="x")
+        fcm_box.columnconfigure(0, weight=1)
+
+        fcm_hdr = ttk.Frame(fcm_box, style="Card.TFrame")
+        fcm_hdr.pack(fill="x")
+        ttk.Label(fcm_hdr, text="☁️ Firebase Push FCM", style="Section.TLabel", font=self.fonts["small_bold"]).pack(side="left")
+
         self.fcm_status_label = ttk.Label(
-            fcm_frame,
-            text="FCM DESACTIVADO (se controla en Enviar)",
+            fcm_hdr,
+            text="FCM DESACTIVADO",
             style="Muted.TLabel",
+            font=self.fonts["small"],
         )
-        self.fcm_status_label.grid(row=2, column=0, columnspan=3, sticky="w")
-        ttk.Label(fcm_frame, text="Credenciales (JSON)").grid(row=3, column=0, sticky="w", pady=(8, 0))
-        self._credentials_entry = ttk.Entry(fcm_frame, textvariable=self.credentials_var)
-        self._credentials_entry.grid(row=4, column=0, columnspan=2, sticky="ew")
+        self.fcm_status_label.pack(side="right")
+
+        ttk.Label(fcm_box, text="Credenciales (JSON)", style="Muted.TLabel").pack(anchor="w", pady=(4, 0))
+
+        cred_box = ttk.Frame(fcm_box, style="Card.TFrame")
+        cred_box.pack(fill="x", pady=(2, 0))
+        cred_box.columnconfigure(0, weight=1)
+
+        self._credentials_entry = ttk.Entry(cred_box, textvariable=self.credentials_var)
+        self._credentials_entry.grid(row=0, column=0, sticky="ew")
         self._browse_button = ttk.Button(
-            fcm_frame, text="Buscar", style="Ghost.TButton", command=self._browse_credentials
+            cred_box, text="Buscar", style="Ghost.TButton", command=self._browse_credentials
         )
-        self._browse_button.grid(row=4, column=2, sticky="ew", padx=(8, 0))
-        fcm_frame.columnconfigure(0, weight=1)
-        fcm_frame.columnconfigure(1, weight=1)
+        self._browse_button.grid(row=0, column=1, sticky="w", padx=(6, 0))
 
-        # CARD: PERFIL DE RENDIMIENTO Y MEMORIA RAM TÁCTICA
-        ram_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        ram_frame.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        ram_frame.columnconfigure(0, weight=1)
+        # MASTER CARD 2: RENDIMIENTO Y PURGA DE RECURSOS
+        perf_card = ttk.Frame(col_left, padding=14, style="Card.TFrame")
+        perf_card.pack(fill="x", pady=(0, 0))
 
-        ttk.Label(ram_frame, text="⚡ Perfil de Rendimiento y Memoria RAM", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(
-            ram_frame,
-            text="Ajusta el consumo de recursos y la velocidad de refresco según la memoria RAM física disponible.",
-            style="Muted.TLabel",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        ttk.Label(perf_card, text="⚡ Rendimiento y Purga de Recursos", style="Section.TLabel").pack(anchor="w", pady=(0, 2))
+        ttk.Label(perf_card, text="Ajusta el perfil de memoria RAM y limpia dispositivos inactivos.", style="Muted.TLabel").pack(anchor="w", pady=(0, 8))
 
+        # Slider RAM
         ram_keys = ["4gb", "8gb", "12gb", "16gb", "auto"]
         initial_ram_key = getattr(self.config, "ram_profile", "auto") or "auto"
         initial_slider_pos = ram_keys.index(initial_ram_key) if initial_ram_key in ram_keys else 4
@@ -7992,9 +8908,8 @@ class AlertGui:
         self.ram_slider_var = tk.IntVar(value=initial_slider_pos)
         self.ram_status_var = tk.StringVar(value="Calculando perfil de RAM...")
 
-        slider_container = ttk.Frame(ram_frame, style="Card.TFrame")
-        slider_container.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 6))
-        slider_container.columnconfigure(0, weight=1)
+        slider_container = ttk.Frame(perf_card, style="Card.TFrame")
+        slider_container.pack(fill="x", pady=(2, 4))
 
         ram_scale = tk.Scale(
             slider_container,
@@ -8003,7 +8918,7 @@ class AlertGui:
             orient="horizontal",
             variable=self.ram_slider_var,
             showvalue=0,
-            length=480,
+            length=360,
             bg=self.colors["card_alt"],
             fg=self.colors["text"],
             troughcolor=self.colors["bg"],
@@ -8015,61 +8930,125 @@ class AlertGui:
         ram_scale.pack(fill="x", expand=True)
 
         ticks_frame = ttk.Frame(slider_container, style="Card.TFrame")
-        ticks_frame.pack(fill="x", pady=(2, 6))
+        ticks_frame.pack(fill="x", pady=(2, 4))
         for col_idx, tick_txt in enumerate(["4GB", "8GB", "12GB", "16GB+", "AUTO 🤖"]):
             ticks_frame.columnconfigure(col_idx, weight=1)
             ttk.Label(ticks_frame, text=tick_txt, style="Muted.TLabel", font=("JetBrains Mono", 8, "bold"), anchor="center" if col_idx < 4 else "e").grid(row=0, column=col_idx, sticky="ew")
 
         self.lbl_ram_status = ttk.Label(
-            ram_frame,
+            perf_card,
             textvariable=self.ram_status_var,
             style="Muted.TLabel",
-            font=("JetBrains Mono", 9, "bold"),
+            font=("JetBrains Mono", 8, "bold"),
             foreground=self.colors["accent_glow"],
+            wraplength=380,
         )
-        self.lbl_ram_status.grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
-
+        self.lbl_ram_status.pack(anchor="w", pady=(2, 6))
         self._update_ram_status_display(ram_keys[initial_slider_pos])
 
-        # CARD 1: HERRAMIENTAS TÁCTICAS Y MANTENIMIENTO
-        tools_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        tools_frame.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        ttk.Label(tools_frame, text="🧹 Mantenimiento y Purga de Tokens FCM", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Separator(perf_card, orient="horizontal").pack(fill="x", pady=6)
+
+        # Purga FCM
+        ttk.Label(perf_card, text="🧹 Mantenimiento de Tokens FCM", style="Section.TLabel", font=self.fonts["small_bold"]).pack(anchor="w", pady=(4, 2))
+        ttk.Button(perf_card, text="🧹 Purgar Dispositivos y Tokens Obsoletos", style="Ghost.TButton", command=self._open_fcm_topic_cleaner_dialog).pack(fill="x", pady=(4, 0))
+
+        # ==========================================
+        # COLUMNA DERECHA: MASTER CARD 3 (CONFIGURACIÓN, RESPALDOS Y SISTEMA)
+        # ==========================================
+
+        sys_card = ttk.Frame(col_right, padding=14, style="Card.TFrame")
+        sys_card.pack(fill="x", pady=(0, 0))
+
+        ttk.Label(sys_card, text="📦 Configuración, Respaldos y Sistema", style="Section.TLabel").pack(anchor="w", pady=(0, 2))
+        ttk.Label(sys_card, text="Guarda config.json, gestiona respaldos del sistema y actualiza.", style="Muted.TLabel").pack(anchor="w", pady=(0, 8))
+
+        # --- BLOQUE 1: GUARDAR Y CARGAR CONFIGURACIÓN (config.json) ---
+        ttk.Label(sys_card, text="💾 Guardado de Configuración (config.json)", style="Section.TLabel", font=self.fonts["small_bold"]).pack(anchor="w", pady=(0, 4))
+
+        cfg_actions_box = ttk.Frame(sys_card, style="Card.TFrame")
+        cfg_actions_box.pack(fill="x", pady=(0, 6))
+        cfg_actions_box.columnconfigure(0, weight=1)
+        cfg_actions_box.columnconfigure(1, weight=1)
+
+        btn_save_cfg = ttk.Button(cfg_actions_box, text="💾 Guardar Configuración", style="Accent.TButton", command=self._save_config)
+        btn_save_cfg.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self._tooltip_manager.bind(btn_save_cfg, "Guarda todos los cambios realizados en config.json")
+
+        btn_load_cfg = ttk.Button(cfg_actions_box, text="📂 Cargar Configuración", style="Ghost.TButton", command=self._load_config)
+        btn_load_cfg.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self._tooltip_manager.bind(btn_load_cfg, "Carga la configuración almacenada en el archivo config.json")
+
+        ttk.Separator(sys_card, orient="horizontal").pack(fill="x", pady=8)
+
+        # --- BLOQUE 2: RESPALDOS Y MIGRACIÓN (.AGBACKUP / .ZIP / .DUMP) ---
+        ttk.Label(sys_card, text="📦 Copias de Seguridad y Migración (.AGBACKUP)", style="Section.TLabel", font=self.fonts["small_bold"]).pack(anchor="w", pady=(0, 2))
         ttk.Label(
-            tools_frame,
-            text="Limpieza en lote de dispositivos obsoletos, sin token o sin actividad por más de 60 días para optimizar cuotas Push.",
+            sys_card,
+            text="Exporta e importa paquetes completos con Base de Datos, plantillas y mapas.",
             style="Muted.TLabel",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+            wraplength=380,
+        ).pack(anchor="w", pady=(0, 6))
 
-        ttk.Button(tools_frame, text="🧹 Purgar Dispositivos y Tokens Inactivos", style="Ghost.TButton", command=self._open_fcm_topic_cleaner_dialog).grid(row=2, column=0, columnspan=2, sticky="ew")
-        tools_frame.columnconfigure(0, weight=1)
+        # Respaldos Completos (.AGBACKUP)
+        backup_btns_box = ttk.Frame(sys_card, style="Card.TFrame")
+        backup_btns_box.pack(fill="x", pady=(0, 4))
+        backup_btns_box.columnconfigure(0, weight=1)
+        backup_btns_box.columnconfigure(1, weight=1)
 
-        # CARD 2: PAQUETES Y RESPALDOS POSTGRESQL
-        backup_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        backup_frame.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        ttk.Label(backup_frame, text="📦 Respaldos y Migración de Datos", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(backup_btns_box, text="📦 Exportar Respaldo (.AGBACKUP)", style="Accent.TButton", command=self._export_full_system_backup_action).grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 4))
+        ttk.Button(backup_btns_box, text="📥 Restaurar Respaldo (.AGBACKUP)", style="Ghost.TButton", command=self._import_full_system_backup_action).grid(row=0, column=1, sticky="ew", padx=(4, 0), pady=(0, 4))
+
+        # Respaldos Secundarios
+        ttk.Button(backup_btns_box, text="📄 Exportar Config (.ZIP)", style="Ghost.TButton", command=self._export_config_bundle).grid(row=1, column=0, sticky="ew", padx=(0, 4), pady=(0, 4))
+        ttk.Button(backup_btns_box, text="📥 Importar Config (.ZIP)", style="Ghost.TButton", command=self._import_config_bundle).grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(0, 4))
+        ttk.Button(backup_btns_box, text="🗄️ Exportar PostgreSQL (.DUMP)", style="Ghost.TButton", command=self._export_database_backup).grid(row=2, column=0, sticky="ew", padx=(0, 4))
+        ttk.Button(backup_btns_box, text="🔄 Restaurar PostgreSQL (.DUMP)", style="Ghost.TButton", command=self._import_database_backup).grid(row=2, column=1, sticky="ew", padx=(4, 0))
+
+        ttk.Separator(sys_card, orient="horizontal").pack(fill="x", pady=8)
+
+        # --- BLOQUE 3: ACTUALIZACIÓN REMOTA DESDE GITHUB ---
+        ttk.Label(sys_card, text="🔄 Actualizaciones del Servidor Central", style="Section.TLabel", font=self.fonts["small_bold"]).pack(anchor="w", pady=(0, 2))
         ttk.Label(
-            backup_frame,
-            text=(
-                "Exportación e importación de paquetes comprimidos .ZIP y respaldos "
-                "de la base de datos PostgreSQL (.dump)."
-            ),
+            sys_card,
+            text="Descarga código actualizado de GitHub y reinicia el servicio AngelGuardianServer.",
             style="Muted.TLabel",
-            wraplength=760,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+            wraplength=380,
+        ).pack(anchor="w", pady=(0, 6))
 
-        ttk.Button(backup_frame, text="📦 Exportar Paquete (.ZIP)", style="Ghost.TButton", command=self._export_config_bundle).grid(row=2, column=0, sticky="ew", padx=(0, 6), pady=(0, 6))
-        ttk.Button(backup_frame, text="📥 Importar Paquete (.ZIP)", style="Ghost.TButton", command=self._import_config_bundle).grid(row=2, column=1, sticky="ew", pady=(0, 6))
-        ttk.Button(backup_frame, text="📄 Exportar PostgreSQL (.DUMP)", style="Ghost.TButton", command=self._export_database_backup).grid(row=3, column=0, sticky="ew", padx=(0, 6))
-        ttk.Button(backup_frame, text="🔄 Restaurar PostgreSQL (.DUMP)", style="Ghost.TButton", command=self._import_database_backup).grid(row=3, column=1, sticky="ew")
-        backup_frame.columnconfigure(0, weight=1)
-        backup_frame.columnconfigure(1, weight=1)
+        btn_update_srv = ttk.Button(
+            sys_card,
+            text="🔄 Actualizar Servidor desde GitHub",
+            style="Ghost.TButton",
+            command=self._trigger_server_update_action,
+        )
+        btn_update_srv.pack(anchor="w")
+        self._tooltip_manager.bind(
+            btn_update_srv,
+            "Ejecuta actualizar_servidor.bat, descarga el último código de GitHub y reinicia el servicio de fondo NSSM"
+        )
 
-        # CARD 3: GUARDAR / CARGAR CONFIGURACIÓN
-        actions_frame = ttk.Frame(frame, padding=12, style="Card.TFrame")
-        actions_frame.grid(row=8, column=0, columnspan=3, sticky="ew")
-        ttk.Button(actions_frame, text="💾 Guardar configuración (config.json)", style="Accent.TButton", command=self._save_config).pack(side="left", fill="x", expand=True)
-        ttk.Button(actions_frame, text="📂 Cargar configuración", style="Ghost.TButton", command=self._load_config).pack(side="left", fill="x", expand=True, padx=(8, 0))
+        # REFLOW RESPONSIVO DEL CONTENEDOR DE CONFIGURACIÓN
+        def _reflow_config_grid(event: tk.Event) -> None:
+            width = event.width
+            if width < 720:
+                cfg_grid.columnconfigure(0, weight=1, uniform="")
+                cfg_grid.columnconfigure(1, weight=0, uniform="")
+                col_left.grid_configure(row=0, column=0, columnspan=2, sticky="ew", padx=0, pady=(0, 10))
+                col_right.grid_configure(row=1, column=0, columnspan=2, sticky="ew", padx=0, pady=0)
+            else:
+                cfg_grid.columnconfigure(0, weight=1, uniform="cfg_cols")
+                cfg_grid.columnconfigure(1, weight=1, uniform="cfg_cols")
+                col_left.grid_configure(row=0, column=0, columnspan=1, sticky="nsew", padx=(0, 6), pady=0)
+                col_right.grid_configure(row=0, column=1, columnspan=1, sticky="nsew", padx=(6, 0), pady=0)
+
+        cfg_grid.bind("<Configure>", _reflow_config_grid)
+
+        frame.columnconfigure(0, weight=1)
+
+        self._update_fcm_availability()
+        self._toggle_lan()
+        self._toggle_fcm()
+        self._update_detected_broadcast()
 
         frame.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=1)

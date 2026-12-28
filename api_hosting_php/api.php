@@ -11,7 +11,7 @@ require_once __DIR__ . '/config.php';
 date_default_timezone_set('America/Argentina/Buenos_Aires');
 
 header('Access-Control-Allow-Origin: *');
-header('Access-Control-Allow-Methods: GET, POST, OPTIONS, DELETE, PUT');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS, DELETE, PUT, PATCH');
 header('Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, X-Cron-Token');
 header('Content-Type: application/json; charset=utf-8');
 
@@ -86,15 +86,30 @@ elseif ($method === 'DELETE' && match_route('users/status', $path)) {
 elseif ($method === 'POST' && match_route('alerts/sync', $path)) {
     receive_alert();
 }
-// --- NUEVOS ENDPOINTS DE MAPA HÍBRIDO v7.6 ---
+// --- ENDPOINTS DE MAPA HÍBRIDO v8.0 ---
 elseif ($method === 'GET' && match_route('geo/profiles', $path)) {
     get_geo_profiles_cloud();
 }
-elseif ($method === 'POST' && match_route('geo/profiles', $path)) {
-    create_geo_profile_cloud();
+elseif ($method === 'POST' && match_route('geo/profiles/import', $path)) {
+    import_geo_profile_cloud();
+}
+elseif ($method === 'GET' && preg_match('#geo/profiles/(\d+)/export$#', $path, $m)) {
+    export_geo_profile_cloud(intval($m[1]));
+}
+elseif ($method === 'POST' && preg_match('#geo/profiles/(\d+)/activate$#', $path, $m)) {
+    activate_geo_profile_cloud(intval($m[1]));
 }
 elseif ($method === 'POST' && match_route('geo/profiles/activate', $path)) {
-    activate_geo_profile_cloud();
+    activate_geo_profile_cloud(null);
+}
+elseif ($method === 'PATCH' && preg_match('#geo/profiles/(\d+)$#', $path, $m)) {
+    update_geo_profile_cloud(intval($m[1]));
+}
+elseif ($method === 'DELETE' && preg_match('#geo/profiles/(\d+)$#', $path, $m)) {
+    delete_geo_profile_cloud(intval($m[1]));
+}
+elseif ($method === 'POST' && match_route('geo/profiles', $path)) {
+    create_geo_profile_cloud();
 }
 elseif ($method === 'GET' && match_route('geo/zones', $path)) {
     get_geo_zones_cloud();
@@ -102,8 +117,17 @@ elseif ($method === 'GET' && match_route('geo/zones', $path)) {
 elseif ($method === 'POST' && match_route('geo/zones', $path)) {
     save_geo_zone_cloud();
 }
+elseif (($method === 'PATCH' || $method === 'PUT') && preg_match('#geo/zones/(\d+)$#', $path, $m)) {
+    update_geo_zone_cloud(intval($m[1]));
+}
+elseif (($method === 'PATCH' || $method === 'PUT') && match_route('geo/zones', $path)) {
+    update_geo_zone_cloud(null);
+}
+elseif ($method === 'DELETE' && preg_match('#geo/zones/(\d+)$#', $path, $m)) {
+    delete_geo_zone_cloud(intval($m[1]));
+}
 elseif ($method === 'DELETE' && match_route('geo/zones', $path)) {
-    delete_geo_zone_cloud();
+    delete_geo_zone_cloud(null);
 }
 elseif ($method === 'POST' && match_route('geo/import', $path)) {
     import_geo_config_cloud();
@@ -872,6 +896,7 @@ function process_cloud_schedules() {
                 $fcm_url = 'https://fcm.googleapis.com/v1/projects/' . rawurlencode($project_id) . '/messages:send';
 
                 foreach ($topics_arr as $topic) {
+                    $ttl_sec = (strtoupper($category) === 'OPERATIONAL' || strtoupper($category) === 'AVISO') ? '172800s' : '86400s';
                     $fcm_payload = [
                         'message' => [
                             'topic' => $topic,
@@ -884,7 +909,7 @@ function process_cloud_schedules() {
                                 'source' => 'CLOUD_RELAY',
                                 'sent_time' => date('c')
                             ],
-                            'android' => ['priority' => 'high']
+                            'android' => ['priority' => 'high', 'ttl' => $ttl_sec]
                         ]
                     ];
 
@@ -1005,6 +1030,7 @@ function relay_alert_to_firebase() {
         $resolved_topics = resolve_fcm_topics($targets);
 
         foreach ($resolved_topics as $topic) {
+            $ttl_sec = (strtoupper($category) === 'OPERATIONAL' || strtoupper($category) === 'AVISO') ? '172800s' : '86400s';
             $payload = [
                 'message' => [
                     'topic' => $topic,
@@ -1018,7 +1044,7 @@ function relay_alert_to_firebase() {
                         'sent_time' => date('c'),
                         'source' => 'CLOUD_RELAY'
                     ],
-                    'android' => ['priority' => 'high', 'ttl' => '86400s']
+                    'android' => ['priority' => 'high', 'ttl' => $ttl_sec]
                 ]
             ];
 
@@ -1475,159 +1501,558 @@ function acknowledge_alerts() {
 }
 
 // ============================================================================
-// GEO-FENCING CLOUD FUNCTIONS (v7.6)
+// GEO-FENCING CLOUD FUNCTIONS (v8.0)
 // ============================================================================
+
+function normalize_zone_color_cloud($value, $default = '#2563EB') {
+    if (!is_string($value) || trim($value) === '') {
+        return $default;
+    }
+    $candidate = strtoupper(trim($value));
+    if (preg_match('/^#[0-9A-F]{6}$/', $candidate)) {
+        return $candidate;
+    }
+    return null;
+}
+
+function normalize_zone_description_cloud($value) {
+    if ($value === null) return '';
+    if (!is_string($value)) return null;
+    $trimmed = trim($value);
+    if (function_exists('mb_substr')) {
+        return mb_substr($trimmed, 0, 200, 'UTF-8');
+    }
+    return substr($trimmed, 0, 200);
+}
+
+function is_valid_geojson_polygon_cloud($geometry) {
+    if (!is_array($geometry)) return false;
+    $type = $geometry['type'] ?? '';
+    $coords = $geometry['coordinates'] ?? null;
+    if (!is_array($coords)) return false;
+    if ($type === 'Polygon') {
+        $polygons = [$coords];
+    } elseif ($type === 'MultiPolygon') {
+        $polygons = $coords;
+    } else {
+        return false;
+    }
+    if (empty($polygons)) return false;
+    foreach ($polygons as $rings) {
+        if (!is_array($rings) || empty($rings)) return false;
+        foreach ($rings as $ring) {
+            if (!is_array($ring) || count($ring) < 4) return false;
+            $first = $ring[0] ?? null;
+            $last = $ring[count($ring) - 1] ?? null;
+            if (!is_array($first) || !is_array($last) || count($first) < 2 || count($last) < 2) return false;
+            foreach ($ring as $pos) {
+                if (!is_array($pos) || count($pos) < 2) return false;
+                if (!is_numeric($pos[0]) || !is_numeric($pos[1]) || !is_finite((float)$pos[0]) || !is_finite((float)$pos[1])) return false;
+            }
+            if ((float)$first[0] !== (float)$last[0] || (float)$first[1] !== (float)$last[1]) return false;
+        }
+    }
+    return true;
+}
+
+function serialize_zone_row_cloud($row) {
+    $isMaster = !empty($row['is_master_perimeter']);
+    $color = !empty($row['color']) ? $row['color'] : ($isMaster ? '#2563EB' : '#16A34A');
+    $coords = $row['coordinates'] ?? '[]';
+    if (is_string($coords)) {
+        $coords = json_decode($coords, true);
+    }
+    return [
+        'id' => intval($row['id'] ?? 0),
+        'profile_id' => intval($row['profile_id'] ?? 0),
+        'name' => $row['name'] ?? '',
+        'description' => $row['description'] ?? '',
+        'is_master_perimeter' => $isMaster,
+        'is_master' => $isMaster,
+        'color' => $color,
+        'coordinates' => $coords,
+        'created_at' => $row['created_at'] ?? null,
+    ];
+}
 
 function get_geo_profiles_cloud() {
     try {
         $pdo = get_db();
-        $stmt = $pdo->query("SELECT * FROM tb_geo_profiles ORDER BY created_at DESC");
-        json_response(['status' => 'success', 'data' => ['profiles' => $stmt->fetchAll()]], 200);
+        $stmt = $pdo->query("
+            SELECT p.id, p.name, p.is_active, p.created_at,
+                   COUNT(z.id) AS zone_count
+            FROM tb_geo_profiles p
+            LEFT JOIN tb_school_zones z ON z.profile_id = p.id
+            GROUP BY p.id, p.name, p.is_active, p.created_at
+            ORDER BY p.id ASC
+        ");
+        $profiles = [];
+        while ($row = $stmt->fetch()) {
+            $profiles[] = [
+                'id' => intval($row['id']),
+                'name' => $row['name'],
+                'is_active' => !empty($row['is_active']),
+                'zone_count' => intval($row['zone_count'] ?? 0),
+                'created_at' => $row['created_at'] ?? null,
+            ];
+        }
+        json_response(['status' => 'success', 'data' => ['profiles' => $profiles]], 200);
     } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
 }
 
 function create_geo_profile_cloud() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $name = (is_array($input) && !empty($input['name'])) ? $input['name'] : 'Nuevo Mapa';
+        $name = (is_array($input) && isset($input['name']) && is_string($input['name'])) ? trim($input['name']) : 'Nuevo Mapa';
+        if ($name === '' || strlen($name) > 100) {
+            json_response(['error' => 'El nombre del perfil debe tener entre 1 y 100 caracteres.'], 400);
+        }
+        $activate = is_array($input) && !empty($input['activate']);
         $pdo = get_db();
         $stCount = $pdo->query("SELECT COUNT(*) FROM tb_geo_profiles");
-        $isActive = ($stCount->fetchColumn() == 0) ? 1 : 0;
+        $isFirst = (intval($stCount->fetchColumn()) === 0);
+        $isActive = ($isFirst || $activate) ? 1 : 0;
 
+        if ($isActive === 1) {
+            $pdo->query("UPDATE tb_geo_profiles SET is_active = 0");
+        }
         $stmt = $pdo->prepare("INSERT INTO tb_geo_profiles (name, is_active) VALUES (?, ?)");
         $stmt->execute([$name, $isActive]);
-        json_response(['status' => 'success', 'id' => $pdo->lastInsertId()], 201);
+        $newId = intval($pdo->lastInsertId());
+        json_response([
+            'status' => 'success',
+            'id' => $newId,
+            'data' => ['id' => $newId, 'name' => $name, 'is_active' => ($isActive === 1), 'zone_count' => 0]
+        ], 201);
     } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
 }
 
-function activate_geo_profile_cloud() {
+function update_geo_profile_cloud($profile_id) {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        $profile_id = (is_array($input) && isset($input['profile_id'])) ? $input['profile_id'] : null;
+        $name = (is_array($input) && isset($input['name']) && is_string($input['name'])) ? trim($input['name']) : '';
+        if ($name === '' || strlen($name) > 100) {
+            json_response(['error' => 'El nombre del perfil debe tener entre 1 y 100 caracteres.'], 400);
+        }
+        $pdo = get_db();
+        $stCheck = $pdo->prepare("SELECT id, is_active FROM tb_geo_profiles WHERE id = ?");
+        $stCheck->execute([$profile_id]);
+        $profile = $stCheck->fetch();
+        if (!$profile) {
+            json_response(['error' => 'Perfil de mapa no encontrado.'], 404);
+        }
+        $pdo->prepare("UPDATE tb_geo_profiles SET name = ? WHERE id = ?")->execute([$name, $profile_id]);
+        json_response(['status' => 'success', 'data' => ['id' => $profile_id, 'name' => $name, 'is_active' => !empty($profile['is_active'])]], 200);
+    } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
+}
+
+function delete_geo_profile_cloud($profile_id) {
+    try {
+        $pdo = get_db();
+        $stCheck = $pdo->prepare("SELECT id, is_active FROM tb_geo_profiles WHERE id = ?");
+        $stCheck->execute([$profile_id]);
+        $profile = $stCheck->fetch();
+        if (!$profile) {
+            json_response(['error' => 'Perfil de mapa no encontrado.'], 404);
+        }
+        $total = intval($pdo->query("SELECT COUNT(*) FROM tb_geo_profiles")->fetchColumn());
+        if ($total <= 1) {
+            json_response(['error' => 'No se puede eliminar el único perfil existente.'], 400);
+        }
+        $pdo->beginTransaction();
+        $pdo->prepare("DELETE FROM tb_geo_profiles WHERE id = ?")->execute([$profile_id]);
+        $newActiveId = null;
+        if (!empty($profile['is_active'])) {
+            $nextId = $pdo->query("SELECT id FROM tb_geo_profiles ORDER BY id ASC LIMIT 1")->fetchColumn();
+            if ($nextId) {
+                $pdo->prepare("UPDATE tb_geo_profiles SET is_active = 1 WHERE id = ?")->execute([$nextId]);
+                $newActiveId = intval($nextId);
+            }
+        }
+        $pdo->commit();
+        json_response(['status' => 'success', 'data' => ['deleted_id' => $profile_id, 'new_active_id' => $newActiveId]], 200);
+    } catch (Exception $e) {
+        if (isset($pdo) && $pdo->inTransaction()) $pdo->rollBack();
+        json_response(['error' => $e->getMessage()], 500);
+    }
+}
+
+function activate_geo_profile_cloud($profile_id = null) {
+    try {
+        if ($profile_id === null) {
+            $input = json_decode(file_get_contents('php://input'), true);
+            $profile_id = (is_array($input) && isset($input['profile_id'])) ? intval($input['profile_id']) : null;
+        }
         if (!$profile_id) json_response(['error' => 'ID requerido'], 400);
         $pdo = get_db();
+        $stCheck = $pdo->prepare("SELECT id, name FROM tb_geo_profiles WHERE id = ?");
+        $stCheck->execute([$profile_id]);
+        $profile = $stCheck->fetch();
+        if (!$profile) json_response(['error' => 'Perfil de mapa no encontrado.'], 404);
+
+        $pdo->beginTransaction();
         $pdo->query("UPDATE tb_geo_profiles SET is_active = 0");
         $pdo->prepare("UPDATE tb_geo_profiles SET is_active = 1 WHERE id = ?")->execute([$profile_id]);
-        json_response(['status' => 'success'], 200);
-    } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
+        $pdo->commit();
+        json_response(['status' => 'success', 'data' => ['id' => intval($profile['id']), 'name' => $profile['name']]], 200);
+    } catch (Exception $e) {
+        if (isset($pdo) && $pdo->inTransaction()) $pdo->rollBack();
+        json_response(['error' => $e->getMessage()], 500);
+    }
 }
 
 function get_geo_zones_cloud() {
     try {
-        $profile_id = $_GET['profile_id'] ?? null;
+        $profile_id = isset($_GET['profile_id']) && $_GET['profile_id'] !== '' ? intval($_GET['profile_id']) : null;
         $pdo = get_db();
+        $profile = null;
         if ($profile_id) {
-            $stmt = $pdo->prepare("SELECT * FROM tb_school_zones WHERE profile_id = ?");
+            $stP = $pdo->prepare("SELECT id, name FROM tb_geo_profiles WHERE id = ?");
+            $stP->execute([$profile_id]);
+            $profile = $stP->fetch();
+            if (!$profile) {
+                json_response(['error' => 'Perfil de mapa no encontrado.'], 404);
+            }
+            $stmt = $pdo->prepare("SELECT * FROM tb_school_zones WHERE profile_id = ? ORDER BY id ASC");
             $stmt->execute([$profile_id]);
         } else {
-            $stmt = $pdo->query("SELECT * FROM tb_school_zones WHERE profile_id = (SELECT id FROM tb_geo_profiles WHERE is_active = 1 LIMIT 1)");
+            $profile = $pdo->query("SELECT id, name FROM tb_geo_profiles WHERE is_active = 1 LIMIT 1")->fetch();
+            if (!$profile) {
+                json_response(['status' => 'success', 'data' => ['zones' => [], 'profile_id' => null, 'profile_name' => null]], 200);
+            }
+            $stmt = $pdo->prepare("SELECT * FROM tb_school_zones WHERE profile_id = ? ORDER BY id ASC");
+            $stmt->execute([$profile['id']]);
         }
         $zones = [];
         while($row = $stmt->fetch()) {
-            $row['is_master_perimeter'] = (bool)($row['is_master_perimeter'] ?? false);
-            $row['coordinates'] = json_decode($row['coordinates'] ?? '[]', true);
-            $zones[] = $row;
+            $zones[] = serialize_zone_row_cloud($row);
         }
-        json_response(['status' => 'success', 'data' => ['zones' => $zones]], 200);
+        json_response([
+            'status' => 'success',
+            'data' => [
+                'zones' => $zones,
+                'profile_id' => intval($profile['id']),
+                'profile_name' => $profile['name'],
+            ]
+        ], 200);
     } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
 }
 
 function save_geo_zone_cloud() {
     try {
         $input = json_decode(file_get_contents('php://input'), true);
-        if (!is_array($input) || empty($input['profile_id']) || empty($input['name'])) {
-            json_response(['error' => 'profile_id y name requeridos'], 400);
+        if (!is_array($input) || empty($input['name']) || !is_string($input['name'])) {
+            json_response(['error' => 'name requerido'], 400);
         }
+        $name = trim($input['name']);
+        if ($name === '' || strlen($name) > 100) {
+            json_response(['error' => 'El nombre debe tener entre 1 y 100 caracteres.'], 400);
+        }
+        $description = normalize_zone_description_cloud($input['description'] ?? '');
+        if ($description === null) json_response(['error' => 'Descripción inválida.'], 400);
+        $isMaster = !empty($input['is_master']) || !empty($input['is_master_perimeter']);
+        $color = normalize_zone_color_cloud($input['color'] ?? null, $isMaster ? '#2563EB' : '#16A34A');
+        if ($color === null) json_response(['error' => 'Color inválido. Use formato #RRGGBB.'], 400);
+        $coords = $input['coordinates'] ?? null;
+        if (!is_valid_geojson_polygon_cloud($coords)) {
+            json_response(['error' => 'Geometría GeoJSON inválida.'], 400);
+        }
+
         $pdo = get_db();
+        $profile_id = !empty($input['profile_id']) ? intval($input['profile_id']) : null;
+        if ($profile_id) {
+            $stP = $pdo->prepare("SELECT id FROM tb_geo_profiles WHERE id = ?");
+            $stP->execute([$profile_id]);
+            if (!$stP->fetchColumn()) json_response(['error' => 'Perfil destino no existe.'], 404);
+        } else {
+            $profile_id = $pdo->query("SELECT id FROM tb_geo_profiles WHERE is_active = 1 LIMIT 1")->fetchColumn();
+            if (!$profile_id) json_response(['error' => 'Cree un perfil primero.'], 400);
+            $profile_id = intval($profile_id);
+        }
+
         $stmt = $pdo->prepare("INSERT INTO tb_school_zones (profile_id, name, description, is_master_perimeter, color, coordinates) VALUES (?, ?, ?, ?, ?, ?)");
-        $stmt->execute([
-            $input['profile_id'],
-            $input['name'],
-            $input['description'] ?? '',
-            !empty($input['is_master']) ? 1 : 0,
-            $input['color'] ?? '#2563EB',
-            json_encode($input['coordinates'] ?? [])
-        ]);
-        json_response(['status' => 'success', 'id' => $pdo->lastInsertId()], 201);
+        $stmt->execute([$profile_id, $name, $description, $isMaster ? 1 : 0, $color, json_encode($coords)]);
+        $newId = intval($pdo->lastInsertId());
+        $stRow = $pdo->prepare("SELECT * FROM tb_school_zones WHERE id = ?");
+        $stRow->execute([$newId]);
+        $created = $stRow->fetch();
+        json_response(['status' => 'success', 'id' => $newId, 'data' => serialize_zone_row_cloud($created)], 201);
     } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
 }
 
-function delete_geo_zone_cloud() {
+function update_geo_zone_cloud($zone_id = null) {
     try {
-        $zone_id = $_GET['id'] ?? null;
+        if ($zone_id === null) {
+            $zone_id = isset($_GET['id']) ? intval($_GET['id']) : null;
+        }
+        if (!$zone_id) json_response(['error' => 'ID requerido'], 400);
+        $input = json_decode(file_get_contents('php://input'), true);
+        if (!is_array($input)) json_response(['error' => 'JSON inválido'], 400);
+
+        $pdo = get_db();
+        $stCheck = $pdo->prepare("SELECT * FROM tb_school_zones WHERE id = ?");
+        $stCheck->execute([$zone_id]);
+        $existing = $stCheck->fetch();
+        if (!$existing) json_response(['error' => 'Zona no encontrada'], 404);
+
+        $sets = [];
+        $params = [];
+
+        if (array_key_exists('name', $input)) {
+            if (!is_string($input['name'])) json_response(['error' => 'Nombre inválido'], 400);
+            $name = trim($input['name']);
+            if ($name === '' || strlen($name) > 100) json_response(['error' => 'El nombre debe tener entre 1 y 100 caracteres.'], 400);
+            $sets[] = 'name = ?';
+            $params[] = $name;
+        }
+        if (array_key_exists('description', $input)) {
+            $description = normalize_zone_description_cloud($input['description']);
+            if ($description === null) json_response(['error' => 'Descripción inválida.'], 400);
+            $sets[] = 'description = ?';
+            $params[] = $description;
+        }
+        if (array_key_exists('is_master', $input) || array_key_exists('is_master_perimeter', $input)) {
+            $rawMaster = array_key_exists('is_master', $input) ? $input['is_master'] : $input['is_master_perimeter'];
+            $sets[] = 'is_master_perimeter = ?';
+            $params[] = !empty($rawMaster) ? 1 : 0;
+        }
+        if (array_key_exists('color', $input)) {
+            $color = normalize_zone_color_cloud($input['color'], null);
+            if ($color === null) json_response(['error' => 'Color inválido. Use formato #RRGGBB.'], 400);
+            $sets[] = 'color = ?';
+            $params[] = $color;
+        }
+        if (array_key_exists('coordinates', $input)) {
+            if (!is_valid_geojson_polygon_cloud($input['coordinates'])) {
+                json_response(['error' => 'Geometría GeoJSON inválida.'], 400);
+            }
+            $sets[] = 'coordinates = ?';
+            $params[] = json_encode($input['coordinates']);
+        }
+
+        if (empty($sets)) json_response(['error' => 'No se enviaron campos para actualizar.'], 400);
+        $params[] = $zone_id;
+        $pdo->prepare("UPDATE tb_school_zones SET " . implode(', ', $sets) . " WHERE id = ?")->execute($params);
+
+        $stRow = $pdo->prepare("SELECT * FROM tb_school_zones WHERE id = ?");
+        $stRow->execute([$zone_id]);
+        $updated = $stRow->fetch();
+        json_response(['status' => 'success', 'data' => serialize_zone_row_cloud($updated)], 200);
+    } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
+}
+
+function delete_geo_zone_cloud($zone_id = null) {
+    try {
+        if ($zone_id === null) {
+            $zone_id = isset($_GET['id']) ? intval($_GET['id']) : null;
+        }
         if (!$zone_id) json_response(['error' => 'ID requerido'], 400);
         $pdo = get_db();
-        $pdo->prepare("DELETE FROM tb_school_zones WHERE id = ?")->execute([$zone_id]);
-        json_response(['status' => 'success'], 200);
+        $st = $pdo->prepare("DELETE FROM tb_school_zones WHERE id = ?");
+        $st->execute([$zone_id]);
+        if ($st->rowCount() === 0) json_response(['error' => 'Zona no encontrada'], 404);
+        json_response(['status' => 'success', 'data' => ['id' => $zone_id]], 200);
+    } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
+}
+
+function export_geo_profile_cloud($profile_id) {
+    try {
+        $pdo = get_db();
+        $stP = $pdo->prepare("SELECT id, name FROM tb_geo_profiles WHERE id = ?");
+        $stP->execute([$profile_id]);
+        $profile = $stP->fetch();
+        if (!$profile) json_response(['error' => 'Perfil de mapa no encontrado.'], 404);
+
+        $stmt = $pdo->prepare("SELECT name, description, is_master_perimeter as is_master, color, coordinates FROM tb_school_zones WHERE profile_id = ? ORDER BY id ASC");
+        $stmt->execute([$profile_id]);
+        $zones = [];
+        while($row = $stmt->fetch()) {
+            $isMaster = !empty($row['is_master']);
+            $zones[] = [
+                'name' => $row['name'],
+                'description' => $row['description'] ?? '',
+                'is_master' => $isMaster,
+                'color' => !empty($row['color']) ? $row['color'] : ($isMaster ? '#2563EB' : '#16A34A'),
+                'coordinates' => json_decode($row['coordinates'] ?? '[]', true),
+            ];
+        }
+        json_response([
+            'status' => 'success',
+            'data' => [
+                'format' => 'angel-guardian-map',
+                'version' => 1,
+                'profile' => ['name' => $profile['name']],
+                'zones' => $zones,
+            ]
+        ], 200);
+    } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
+}
+
+function import_geo_profile_cloud() {
+    try {
+        $input = json_decode(file_get_contents('php://input'), true);
+        if (!is_array($input) || ($input['format'] ?? '') !== 'angel-guardian-map' || intval($input['version'] ?? 0) !== 1) {
+            json_response(['error' => 'Archivo de mapa Ángel Guardián incompatible.'], 400);
+        }
+        $input['mode'] = 'new_profile';
+        $input['allow_empty'] = true;
+        import_geo_config_cloud($input);
     } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
 }
 
 function export_geo_config_cloud() {
     try {
+        $profile_id = isset($_GET['profile_id']) && $_GET['profile_id'] !== '' ? intval($_GET['profile_id']) : null;
         $pdo = get_db();
-        $stmt = $pdo->query("SELECT name, description, is_master_perimeter as is_master, color, coordinates FROM tb_school_zones");
+        if ($profile_id) {
+            $stP = $pdo->prepare("SELECT id, name FROM tb_geo_profiles WHERE id = ?");
+            $stP->execute([$profile_id]);
+            $profile = $stP->fetch();
+            if (!$profile) json_response(['error' => 'Perfil de mapa no encontrado.'], 404);
+        } else {
+            $profile = $pdo->query("SELECT id, name FROM tb_geo_profiles WHERE is_active = 1 LIMIT 1")->fetch();
+        }
+        if (!$profile) {
+            json_response(['status' => 'success', 'data' => ['profile' => null, 'zones' => []]], 200);
+        }
+
+        $stmt = $pdo->prepare("SELECT name, description, is_master_perimeter as is_master, color, coordinates FROM tb_school_zones WHERE profile_id = ? ORDER BY id ASC");
+        $stmt->execute([$profile['id']]);
         $zones = [];
         while($row = $stmt->fetch()) {
-            $row['description'] = $row['description'] ?? '';
-            $row['is_master'] = (bool)($row['is_master'] ?? false);
-            $row['color'] = $row['color'] ?? '#2563EB';
-            $row['coordinates'] = json_decode($row['coordinates'] ?? '[]', true);
-            $zones[] = $row;
+            $isMaster = !empty($row['is_master']);
+            $zones[] = [
+                'name' => $row['name'],
+                'description' => $row['description'] ?? '',
+                'is_master' => $isMaster,
+                'color' => !empty($row['color']) ? $row['color'] : ($isMaster ? '#2563EB' : '#16A34A'),
+                'coordinates' => json_decode($row['coordinates'] ?? '[]', true),
+            ];
         }
-        json_response(['status' => 'success', 'data' => ['zones' => $zones]], 200);
+        json_response([
+            'status' => 'success',
+            'data' => [
+                'profile' => ['id' => intval($profile['id']), 'name' => $profile['name']],
+                'zones' => $zones,
+            ]
+        ], 200);
     } catch (Exception $e) { json_response(['error' => $e->getMessage()], 500); }
 }
 
-function import_geo_config_cloud() {
+function import_geo_config_cloud($overrideInput = null) {
     try {
-        $input = json_decode(file_get_contents('php://input'), true);
-        $zones = (is_array($input) && isset($input['zones']) && is_array($input['zones'])) ? $input['zones'] : [];
-        $pdo = get_db();
-
-        $pdo->beginTransaction();
-
-        $stP = $pdo->query("SELECT id FROM tb_geo_profiles WHERE is_active = 1 LIMIT 1");
-        $profile_id = $stP->fetchColumn();
-        if (!$profile_id) {
-            $pdo->query("INSERT INTO tb_geo_profiles (name, is_active) VALUES ('Mapa Importado', 1)");
-            $profile_id = $pdo->lastInsertId();
+        $input = is_array($overrideInput) ? $overrideInput : json_decode(file_get_contents('php://input'), true);
+        if (!is_array($input)) json_response(['error' => 'JSON inválido'], 400);
+        $zones = (isset($input['zones']) && is_array($input['zones'])) ? $input['zones'] : [];
+        $allowEmpty = !empty($input['allow_empty']);
+        if (empty($zones) && !$allowEmpty) {
+            json_response(['error' => 'La lista de zonas está vacía. Se canceló para evitar borrar el mapa en la nube.'], 400);
         }
 
-        $pdo->prepare("DELETE FROM tb_school_zones WHERE profile_id = ?")->execute([$profile_id]);
+        $profileName = '';
+        if (!empty($input['profile_name']) && is_string($input['profile_name'])) {
+            $profileName = trim($input['profile_name']);
+        } elseif (isset($input['profile']['name']) && is_string($input['profile']['name'])) {
+            $profileName = trim($input['profile']['name']);
+        }
+        if (strlen($profileName) > 100) $profileName = substr($profileName, 0, 100);
+
+        $validatedZones = [];
+        foreach ($zones as $idx => $z) {
+            if (!is_array($z)) continue;
+            $name = isset($z['name']) && is_string($z['name']) ? trim($z['name']) : '';
+            if ($name === '' || strlen($name) > 100) {
+                json_response(['error' => 'Nombre inválido en zona ' . ($idx + 1)], 400);
+            }
+            $isMaster = !empty($z['is_master']) || !empty($z['is_master_perimeter']);
+            $color = normalize_zone_color_cloud($z['color'] ?? null, $isMaster ? '#2563EB' : '#16A34A');
+            if ($color === null) {
+                json_response(['error' => 'Color inválido en zona ' . ($idx + 1)], 400);
+            }
+            $desc = normalize_zone_description_cloud($z['description'] ?? '');
+            if ($desc === null) {
+                json_response(['error' => 'Descripción inválida en zona ' . ($idx + 1)], 400);
+            }
+            $coords = $z['coordinates'] ?? null;
+            if (!is_valid_geojson_polygon_cloud($coords)) {
+                json_response(['error' => 'Geometría inválida en zona ' . ($idx + 1)], 400);
+            }
+            $validatedZones[] = [
+                'name' => $name,
+                'description' => $desc,
+                'is_master' => $isMaster ? 1 : 0,
+                'color' => $color,
+                'coordinates' => $coords,
+            ];
+        }
+
+        $mode = $input['mode'] ?? 'replace';
+        $pdo = get_db();
+        $pdo->beginTransaction();
+
+        if ($mode === 'new_profile') {
+            $pdo->query("UPDATE tb_geo_profiles SET is_active = 0");
+            $newName = $profileName !== '' ? $profileName : 'Mapa Importado';
+            $stNew = $pdo->prepare("INSERT INTO tb_geo_profiles (name, is_active) VALUES (?, 1)");
+            $stNew->execute([$newName]);
+            $profile_id = intval($pdo->lastInsertId());
+            $finalName = $newName;
+        } else {
+            $stP = $pdo->query("SELECT id, name FROM tb_geo_profiles WHERE is_active = 1 LIMIT 1");
+            $activeProfile = $stP->fetch();
+            if (!$activeProfile) {
+                $newName = $profileName !== '' ? $profileName : 'Mapa Importado';
+                $stNew = $pdo->prepare("INSERT INTO tb_geo_profiles (name, is_active) VALUES (?, 1)");
+                $stNew->execute([$newName]);
+                $profile_id = intval($pdo->lastInsertId());
+                $finalName = $newName;
+            } else {
+                $profile_id = intval($activeProfile['id']);
+                $finalName = $activeProfile['name'];
+                if ($profileName !== '') {
+                    $pdo->prepare("UPDATE tb_geo_profiles SET name = ? WHERE id = ?")->execute([$profileName, $profile_id]);
+                    $finalName = $profileName;
+                }
+            }
+            $pdo->prepare("DELETE FROM tb_school_zones WHERE profile_id = ?")->execute([$profile_id]);
+        }
 
         $stmt = $pdo->prepare("INSERT INTO tb_school_zones (profile_id, name, description, is_master_perimeter, color, coordinates) VALUES (?, ?, ?, ?, ?, ?)");
-        foreach($zones as $z) {
-            if (!is_array($z)) continue;
+        foreach ($validatedZones as $vz) {
             $stmt->execute([
                 $profile_id,
-                $z['name'] ?? 'Zona',
-                $z['description'] ?? '',
-                !empty($z['is_master']) ? 1 : 0,
-                $z['color'] ?? '#2563EB',
-                json_encode($z['coordinates'] ?? [])
+                $vz['name'],
+                $vz['description'],
+                $vz['is_master'],
+                $vz['color'],
+                json_encode($vz['coordinates']),
             ]);
         }
 
         $pdo->commit();
-        json_response(['status' => 'success'], 200);
+        json_response([
+            'status' => 'success',
+            'data' => ['id' => $profile_id, 'profile_id' => $profile_id, 'name' => $finalName, 'zones' => count($validatedZones)]
+        ], 200);
     } catch (Exception $e) {
-        if (isset($pdo)) $pdo->rollBack();
+        if (isset($pdo) && $pdo->inTransaction()) $pdo->rollBack();
         json_response(['error' => $e->getMessage()], 500);
     }
 }
 
 function purge_old_records() {
     try {
-        $days = isset($_GET['days']) ? intval($_GET['days']) : 30;
-        if ($days < 1) $days = 30;
+        $default_retention = defined('DEFAULT_RETENTION_DAYS') ? DEFAULT_RETENTION_DAYS : 180;
+        $days = isset($_GET['days']) ? intval($_GET['days']) : $default_retention;
+        if ($days < 1) $days = $default_retention;
         $pdo = get_db();
 
-        $st1 = $pdo->prepare("DELETE FROM tb_activations WHERE processed = TRUE AND received_at < DATE_SUB(NOW(), INTERVAL ? DAY)");
+        $st1 = $pdo->prepare("DELETE FROM tb_activations WHERE received_at < DATE_SUB(NOW(), INTERVAL ? DAY)");
         $st1->execute([$days]);
         $deleted_act = $st1->rowCount();
 
-        $st2 = $pdo->prepare("DELETE FROM tb_confirmations WHERE processed = TRUE AND received_at < DATE_SUB(NOW(), INTERVAL ? DAY)");
-        $st2->execute([$days]);
+        $st2 = $pdo->prepare("DELETE FROM tb_confirmations WHERE received_at < DATE_SUB(NOW(), INTERVAL ? DAY) OR timestamp < DATE_SUB(NOW(), INTERVAL ? DAY)");
+        $st2->execute([$days, $days]);
         $deleted_conf = $st2->rowCount();
 
         $st3 = $pdo->prepare("DELETE FROM tb_alerts WHERE processed = TRUE AND created_at < DATE_SUB(NOW(), INTERVAL ? DAY)");
@@ -1833,7 +2258,7 @@ function get_today_readings_cloud() {
 }
 
 function get_map_keys_config_cloud() {
-    $carto_key = defined('CARTO_MAP_KEY') ? CARTO_MAP_KEY : 'cb1_5da3_2_1db759671e3bef181bfa8782';
+    $carto_key = (defined('CARTO_MAP_KEY') && CARTO_MAP_KEY !== '') ? CARTO_MAP_KEY : '';
     json_response([
         'status' => 'success',
         'message' => 'Configuración de mapa obtenida desde Nube',

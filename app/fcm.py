@@ -1,4 +1,5 @@
 from __future__ import annotations
+from datetime import timedelta
 
 from app.utils import validate_topics
 from app.firebase_registry import (
@@ -88,10 +89,16 @@ def send_notification_to_topics(
         data_payload = {
             str(k): str(v) for k, v in data_payload.items() if v is not None
         }
+        category_clean = str(data_payload.get("category", "")).strip().upper()
+        ttl_seconds = 172800 if category_clean in ["OPERATIONAL", "AVISO"] else 86400
+
         message = messaging.Message(
             data=data_payload,
             topic=topic,
-            android=messaging.AndroidConfig(priority="high"),
+            android=messaging.AndroidConfig(
+                priority="high",
+                ttl=timedelta(seconds=ttl_seconds),
+            ),
         )
         response_id = messaging.send(message, app=app)
         responses.append({"topic": topic, "message_id": response_id})
@@ -144,10 +151,16 @@ def send_notification_to_token(
         else:
             data_payload[key] = str(data_payload[key])
 
+    category_clean = str(data_payload.get("category", "")).strip().upper()
+    ttl_seconds = 172800 if category_clean in ["OPERATIONAL", "AVISO"] else 86400
+
     message = messaging.Message(
         data=data_payload,
         token=token,
-        android=messaging.AndroidConfig(priority="high"),
+        android=messaging.AndroidConfig(
+            priority="high",
+            ttl=timedelta(seconds=ttl_seconds),
+        ),
     )
     response_id = messaging.send(message, app=app)
 
