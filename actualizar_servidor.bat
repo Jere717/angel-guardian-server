@@ -2,9 +2,6 @@
 chcp 65001 >nul
 color 0B
 title Actualizador Servidor Angel Guardian - Escuela Agrotecnica 717
-echo =======================================================================
-echo   🛡️ SISTEMA DE ACTUALIZACION REMOTA - PANEL ALERTAS ESCOLARES
-echo =======================================================================
 
 :: Cambiar al directorio del propio script (portabilidad total)
 cd /d "%~dp0"
@@ -12,10 +9,13 @@ cd /d "%~dp0"
 :: Auto-elevar a Administrador solo si la sesión actual no tiene privilegios
 net session >nul 2>&1
 if %errorlevel% neq 0 (
-    echo [INFO] Solicitando permisos de Administrador...
     powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
-    exit /b
+    exit
 )
+
+echo =======================================================================
+echo   🛡️ SISTEMA DE ACTUALIZACION REMOTA - PANEL ALERTAS ESCOLARES
+echo =======================================================================
 
 echo.
 echo ┌──────────────────────────────────────────────────────────────────┐
@@ -92,6 +92,7 @@ if "%SERVICE_OK%"=="1" (
     echo   La ventana se cerrará automáticamente en 10 segundos...
     echo =======================================================================
     timeout /t 10
+    exit
 ) else (
     echo =======================================================================
     echo   🛑 ERROR: NO SE PUDO REINICIAR AngelGuardianServer
