@@ -60,12 +60,22 @@ echo.
 echo ┌──────────────────────────────────────────────────────────────────┐
 echo │ [4/4] [████████████████] 100%% - Reiniciando Servicio NSSM...    │
 echo └──────────────────────────────────────────────────────────────────┘
-nssm restart AngelGuardianServer 2>nul
-if errorlevel 1 (
-    echo [INFORMACION] NSSM no disponible o servicio no registrado. Reiniciando vía SC...
-    sc stop AngelGuardianServer 2>nul
+set "NSSM_EXE=%~dp0..\tools\nssm.exe"
+if not exist "%NSSM_EXE%" set "NSSM_EXE=C:\AngelGuardian\tools\nssm.exe"
+
+if exist "%NSSM_EXE%" (
+    "%NSSM_EXE%" restart AngelGuardianServer
+    if errorlevel 1 (
+        echo [AVISO] NSSM falló al reiniciar. Intentando vía SC...
+        sc stop AngelGuardianServer
+        timeout /t 2 /nobreak >nul
+        sc start AngelGuardianServer
+    )
+) else (
+    echo [INFORMACION] NSSM no encontrado. Reiniciando vía SC...
+    sc stop AngelGuardianServer
     timeout /t 2 /nobreak >nul
-    sc start AngelGuardianServer 2>nul
+    sc start AngelGuardianServer
 )
 
 echo.
