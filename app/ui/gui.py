@@ -861,8 +861,28 @@ class AlertGui:
         style.configure("AllClearButton.TButton", background="#065F46", foreground="#34D399", font=self.fonts["small_bold"])
         style.map("AllClearButton.TButton", background=[("active", "#047857"), ("disabled", "#1F2937")], foreground=[("active", "#FFFFFF"), ("disabled", "#6B7280")])
 
+    def _latest_backup_iso(self) -> str:
+        def _parse(raw: str):
+            if not raw:
+                return None
+            try:
+                raw = raw.strip()
+                if raw.endswith("Z"):
+                    raw = raw[:-1] + "+00:00"
+                dt = datetime.fromisoformat(raw)
+                return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                return None
+
+        fechas = [
+            _parse(read_full_system_backup_at()),
+            _parse(getattr(self.config, "last_backup_at", "") or ""),
+        ]
+        validas = [f for f in fechas if f is not None]
+        return max(validas).isoformat() if validas else ""
+
     def _check_and_render_backup_banner(self) -> None:
-        last_str = read_full_system_backup_at() or getattr(self.config, "last_backup_at", "") or ""
+        last_str = self._latest_backup_iso()
         days = 999
         if last_str:
             try:
